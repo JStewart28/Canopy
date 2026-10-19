@@ -602,6 +602,21 @@ division and is cache-friendlier than the old host loop, which ran `t` outermost
 The table stays bitwise equal, so
 `DownwardSweepCaching.deviceOpTableAssemblyBitwise` remains the guard.
 
+### Read the demanded-key count off the dense merge (profiling builds)
+
+In a profiling build (`CANOPY_ENABLE_PROFILING`), stage 3 of
+`DownwardSweep::build_interaction_list_device` fills a `std::unordered_set` of
+every canonical M2L key it sees, only to report its size as
+`m2l_n_demanded_ops()`. With `FmmConfig::dense_key_classify` on, the merge
+already holds the distinct keys, each exactly once, sorted by first
+occurrence, so the count is that list's length capped at
+`M2L_DEMAND_COUNT_CAP`. Building the set anyway is 11–33 % of the dense
+stage 3 on Beatnik's measurement set (`ilist_s3_instrumentation`; Beatnik
+`tasks/canopy_profiling-progress-log.md` `## O9`), so a profiling build
+overstates production's stage 3 by about that much. A production build does
+not pay it. The hash-map path (`dense_key_classify` off) would keep the set,
+since its merge sees each key once per thread.
+
 ## Known Issues
 
 Tracked defects to be addressed in a later session. These are not introduced by
