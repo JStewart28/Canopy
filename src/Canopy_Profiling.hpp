@@ -138,6 +138,12 @@ static constexpr const char* TIMER_COMMPLAN_FINALIZE_P2P       = "commplan_final
 static constexpr const char* TIMER_ILIST_S1_COLLECT_ENTRIES   = "ilist_s1_collect_entries";
 static constexpr const char* TIMER_ILIST_S2_SORT_BY_DEPTH     = "ilist_s2_sort_by_depth";
 static constexpr const char* TIMER_ILIST_S3_CLASSIFY_PAIRS    = "ilist_s3_classify_pairs";
+// Stage 3's three parts, nested inside TIMER_ILIST_S3_CLASSIFY_PAIRS: the
+// sharded per-pair classify, the serial merge of the per-thread key lists,
+// and the parallel local-to-global remap.
+static constexpr const char* TIMER_ILIST_S3_CLASSIFY_SHARD    = "ilist_s3_classify_shard";
+static constexpr const char* TIMER_ILIST_S3_MERGE             = "ilist_s3_merge";
+static constexpr const char* TIMER_ILIST_S3_REMAP             = "ilist_s3_remap";
 static constexpr const char* TIMER_ILIST_S4_OP_TABLE_BUILD    = "ilist_s4_op_table_build";
 static constexpr const char* TIMER_ILIST_S4_OP_TABLE_COPY     = "ilist_s4_op_table_copy";
 static constexpr const char* TIMER_ILIST_S5_CSR_PARTITION_SORT = "ilist_s5_csr_partition_sort";
@@ -336,6 +342,9 @@ inline std::vector<PhaseEntry> ilist_phase_entries()
         { "S1 collect entries",      TIMER_ILIST_S1_COLLECT_ENTRIES, 1 },
         { "S2 sort by depth",        TIMER_ILIST_S2_SORT_BY_DEPTH,   1 },
         { "S3 classify pairs",       TIMER_ILIST_S3_CLASSIFY_PAIRS,  1 },
+        { "S3a classify shard",      TIMER_ILIST_S3_CLASSIFY_SHARD,  2 },
+        { "S3b serial merge",        TIMER_ILIST_S3_MERGE,           2 },
+        { "S3c remap",               TIMER_ILIST_S3_REMAP,           2 },
         { "S4 op-table build",       TIMER_ILIST_S4_OP_TABLE_BUILD,  1 },
         { "S4 op-table deep_copy",   TIMER_ILIST_S4_OP_TABLE_COPY,   1 },
         { "S5 CSR partition+sort",   TIMER_ILIST_S5_CSR_PARTITION_SORT, 1 },

@@ -1752,6 +1752,9 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
             local_ops[t].reserve( S3_PER_THREAD_KEYMAP_RESERVE );
         }
 
+        {
+        CANOPY_SCOPED_TIMER_DETAILED(
+            Canopy::Profiling::TIMER_ILIST_S3_CLASSIFY_SHARD );
         Kokkos::parallel_for(
             "ilist_s3_classify_shard",
             Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(
@@ -1944,6 +1947,7 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
                     }
                 }
             } );
+        } // S3a
 
         // Serial merge of per-thread local op tables into global ops/key_to_op,
         // building a local->global remap per thread. Total work is bounded by
@@ -1951,6 +1955,8 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
         // this is tiny relative to the 550 M-pair classify pass.
         std::vector<std::vector<int>> local_to_global( nthreads );
 
+        {
+        CANOPY_SCOPED_TIMER_DETAILED( Canopy::Profiling::TIMER_ILIST_S3_MERGE );
 #ifdef CANOPY_ENABLE_PROFILING
         // THE DEMANDED KEY SET. Read-only instrumentation: it is inserted
         // into below BEFORE the cap test, so it sees every distinct canonical
@@ -2034,6 +2040,10 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
 #ifdef CANOPY_ENABLE_PROFILING
         _m2l_demanded_op_count = static_cast<int>( demanded.size() );
 #endif
+        } // S3b
+
+        {
+        CANOPY_SCOPED_TIMER_DETAILED( Canopy::Profiling::TIMER_ILIST_S3_REMAP );
 
 #ifdef CANOPY_ENABLE_PROFILING
         // THE PER-REASON FALLBACK BREAKDOWN, accumulated in the remap below
@@ -2097,6 +2107,7 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
             _m2l_fallback_pairs_depth_dropped += fb_dropped_per_thread[t];
         }
 #endif
+        } // S3c
     }
 
     const int n_unique_ops = static_cast<int>( ops.size() );
