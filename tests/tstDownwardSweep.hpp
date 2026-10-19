@@ -1193,7 +1193,10 @@ struct CachingFixture
     DownwardSweep<TEST_MS, TEST_ES, kernel> downward;
     int num_local = 0;
 
-    CachingFixture()
+    // softening > 0 hands both sweeps that Plummer length before setup(), as
+    // a basis whose operators need it (CartesianTaylorBasis) requires; 0
+    // leaves the sweeps' unsoftened default.
+    explicit CachingFixture( double softening = 0.0 )
         : builder( MPI_COMM_WORLD, ncrit, max_depth,
                    std::array<double, 6>{ tolerance, tolerance, tolerance, tolerance, tolerance, tolerance },
                    tolerance )
@@ -1218,6 +1221,14 @@ struct CachingFixture
 
         comm_plan.build( builder.cells(), partitioner.ownership(),
                          partitioner.cell_owner_map(), replication_depth );
+
+        if ( softening > 0.0 )
+        {
+            M2LKernelParams kernel_params;
+            kernel_params.softening = softening;
+            upward.set_m2l_kernel_params( kernel_params );
+            downward.set_m2l_kernel_params( kernel_params );
+        }
 
         upward.setup( builder.cells(), partitioner.cell_owner_map(),
                       builder.particle_keys(), num_local );
@@ -1568,15 +1579,16 @@ void expectSameInteractionList( const DS& hash_path, const DS& dense_path,
 }
 
 template <class TEST_MS, class TEST_ES, class KernelT>
-void testDenseKeyClassify()
+void testDenseKeyClassify( double softening )
 {
-    CachingFixture<TEST_MS, TEST_ES, KernelT> fix;
+    CachingFixture<TEST_MS, TEST_ES, KernelT> fix( softening );
     using DS = DownwardSweep<TEST_MS, TEST_ES, KernelT>;
 
     DS& dense_path = fix.downward;
     EXPECT_TRUE( dense_path.dense_key_classify() );
 
     DS hash_path( MPI_COMM_WORLD );
+    hash_path.set_m2l_kernel_params( dense_path.m2l_kernel_params() );
     hash_path.setup( fix.upward, fix.num_local );
     hash_path.set_dense_key_classify( false );
 
@@ -1626,13 +1638,16 @@ void testDenseKeyClassify()
 TEST( DownwardSweepCaching, denseKeyClassifyLaplace )
 {
     DownwardSweepTest::testDenseKeyClassify<TEST_MEMSPACE, TEST_EXECSPACE,
-                                            DownwardSweepTest::Kernel>();
+                                            DownwardSweepTest::Kernel>( 0.0 );
 }
 
 TEST( DownwardSweepCaching, denseKeyClassifyCartesianTaylor )
 {
+    // CartesianTaylorBasis has no expansion of the unsoftened kernel; the
+    // two-scale fixture's softening.
     DownwardSweepTest::testDenseKeyClassify<
-        TEST_MEMSPACE, TEST_EXECSPACE, CartesianTaylorBasis<double, 3>>();
+        TEST_MEMSPACE, TEST_EXECSPACE, CartesianTaylorBasis<double, 3>>(
+        1.0e-3 );
 }
 
 //---------------------------------------------------------------------------//
