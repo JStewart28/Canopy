@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
@@ -1174,10 +1175,10 @@ TEST( DownwardSweep, testL2PApproximatesDirectSumAdaptiveSmall )
 
 namespace DownwardSweepTest
 {
-template <class TEST_MS, class TEST_ES>
+template <class TEST_MS, class TEST_ES, class KernelT = Kernel>
 struct CachingFixture
 {
-    using kernel = Kernel;
+    using kernel = KernelT;
     int num_particles = 1000;
     int ncrit = 32;
     int max_depth = 6;
@@ -1479,6 +1480,159 @@ TEST( DownwardSweepCaching, deviceOpTableAssemblyBitwise )
 {
     DownwardSweepTest::testDeviceOpTableAssemblyBitwise<TEST_MEMSPACE,
                                                         TEST_EXECSPACE>();
+}
+
+//---------------------------------------------------------------------------//
+// DownwardSweepCaching.denseKeyClassify{Laplace,CartesianTaylor}: stage 3's
+// dense key table (set_dense_key_classify( true )) builds the same
+// interaction list as the per-thread hash maps — the same (target, source)
+// pairs in the same CSR order, the same canonical key per pair, the same
+// fallback pairs in the same per-depth slices, and an operator table equal
+// column for column with columns matched by key (raw op_idx is not
+// compared). Checked on one tree at the default cap, on a rebuild that reuses
+// the dense table, under a count cap that sends keys to the fallback (where
+// which keys get a column depends on admission order), and with the knob
+// toggled on one sweep. LaplaceKernel keeps dd and drops the level;
+// CartesianTaylorBasis keeps the level and drops dd, so the two cover both
+// axes of the table.
+//---------------------------------------------------------------------------//
+
+namespace DownwardSweepTest
+{
+template <class DS>
+void expectSameInteractionList( const DS& hash_path, const DS& dense_path,
+                                const char* stage )
+{
+    const auto a = hash_path.m2l_interaction_list();
+    const auto b = dense_path.m2l_interaction_list();
+
+    auto same_view = [&]( const auto& x, const auto& y, const char* what )
+    {
+        auto hx = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), x );
+        auto hy = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), y );
+        ASSERT_EQ( hx.extent( 0 ), hy.extent( 0 ) ) << stage << ": " << what;
+        int bad = 0;
+        for ( std::size_t i = 0; i < hx.extent( 0 ); i++ )
+            if ( hx( i ) != hy( i ) )
+                bad++;
+        EXPECT_EQ( bad, 0 ) << stage << ": " << what;
+    };
+    same_view( a.ns_targets, b.ns_targets, "nonshared targets" );
+    same_view( a.ns_offsets, b.ns_offsets, "nonshared offsets" );
+    same_view( a.ns_sources, b.ns_sources, "nonshared sources" );
+    same_view( a.sh_targets, b.sh_targets, "shared targets" );
+    same_view( a.sh_offsets, b.sh_offsets, "shared offsets" );
+    same_view( a.sh_sources, b.sh_sources, "shared sources" );
+    EXPECT_EQ( a.sh_depth_offsets, b.sh_depth_offsets ) << stage;
+    same_view( a.fallback_targets, b.fallback_targets, "fallback targets" );
+    same_view( a.fallback_sources, b.fallback_sources, "fallback sources" );
+    EXPECT_EQ( a.fallback_offsets, b.fallback_offsets ) << stage;
+
+    // The canonical key each pair's op_idx names, or "none" for a fallback.
+    const auto& keys_a = hash_path.m2l_realized_keys();
+    const auto& keys_b = dense_path.m2l_realized_keys();
+    auto same_keys = [&]( const auto& x, const auto& y, const char* what )
+    {
+        auto hx = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), x );
+        auto hy = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), y );
+        ASSERT_EQ( hx.extent( 0 ), hy.extent( 0 ) ) << stage << ": " << what;
+        auto key_of = []( const auto& keys, int op )
+        {
+            if ( op < 0 )
+                return std::array<int, 5>{ INT_MIN, 0, 0, 0, 0 };
+            const auto& k = keys.at( op );
+            return std::array<int, 5>{ k.max_d, k.dd, k.ii, k.jj, k.kk };
+        };
+        int bad = 0;
+        for ( std::size_t i = 0; i < hx.extent( 0 ); i++ )
+            if ( key_of( keys_a, hx( i ) ) != key_of( keys_b, hy( i ) ) )
+                bad++;
+        EXPECT_EQ( bad, 0 ) << stage << ": " << what;
+    };
+    same_keys( a.ns_op_idx, b.ns_op_idx, "nonshared pair keys" );
+    same_keys( a.sh_op_idx, b.sh_op_idx, "shared pair keys" );
+
+    EXPECT_EQ( countOpTableMismatches( hash_path, dense_path ), 0 ) << stage;
+    EXPECT_EQ( hash_path.total_fallback_pair_count(),
+               dense_path.total_fallback_pair_count() )
+        << stage;
+    EXPECT_EQ( hash_path.m2l_n_demanded_ops(),
+               dense_path.m2l_n_demanded_ops() )
+        << stage;
+    EXPECT_EQ( hash_path.m2l_n_fallback_pairs_range_guard(),
+               dense_path.m2l_n_fallback_pairs_range_guard() )
+        << stage;
+    EXPECT_EQ( hash_path.m2l_n_fallback_pairs_count_cap(),
+               dense_path.m2l_n_fallback_pairs_count_cap() )
+        << stage;
+}
+
+template <class TEST_MS, class TEST_ES, class KernelT>
+void testDenseKeyClassify()
+{
+    CachingFixture<TEST_MS, TEST_ES, KernelT> fix;
+    using DS = DownwardSweep<TEST_MS, TEST_ES, KernelT>;
+
+    DS& dense_path = fix.downward;
+    EXPECT_TRUE( dense_path.dense_key_classify() );
+
+    DS hash_path( MPI_COMM_WORLD );
+    hash_path.setup( fix.upward, fix.num_local );
+    hash_path.set_dense_key_classify( false );
+
+    auto build_and_compare = [&]( const char* stage )
+    {
+        hash_path.invalidate_interaction_list();
+        dense_path.invalidate_interaction_list();
+        hash_path.build_interaction_list_device( fix.comm_plan );
+        dense_path.build_interaction_list_device( fix.comm_plan );
+        EXPECT_GT( dense_path.m2l_n_unique_ops(), 0 ) << stage;
+        expectSameInteractionList( hash_path, dense_path, stage );
+    };
+
+    build_and_compare( "default cap" );
+    const int n_keys = dense_path.m2l_n_unique_ops();
+
+    // The dense table returned its slots to 0; a stale slot would hand this
+    // build a previous build's op index.
+    build_and_compare( "rebuild on the same table" );
+
+    const int default_cap = dense_path.m2l_op_count_cap();
+    const int small_cap = std::max( 1, n_keys / 2 );
+    hash_path.set_m2l_op_count_cap( small_cap );
+    dense_path.set_m2l_op_count_cap( small_cap );
+    build_and_compare( "count cap" );
+    EXPECT_EQ( dense_path.m2l_n_unique_ops(), small_cap );
+    const long long fallback_at_cap = dense_path.total_fallback_pair_count();
+    EXPECT_GT( fallback_at_cap, 0 );
+
+    hash_path.set_m2l_op_count_cap( default_cap );
+    dense_path.set_m2l_op_count_cap( default_cap );
+    dense_path.set_dense_key_classify( false );
+    build_and_compare( "knob off on the dense sweep" );
+    dense_path.set_dense_key_classify( true );
+    build_and_compare( "knob back on" );
+
+    int rank = 0;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    std::printf( "[dense-key-classify] rank %d keys=%d pairs=%lld "
+                 "fallback_at_cap_%d=%lld\n",
+                 rank, n_keys, dense_path.total_m2l_pair_count(), small_cap,
+                 fallback_at_cap );
+    std::fflush( stdout );
+}
+} // namespace DownwardSweepTest
+
+TEST( DownwardSweepCaching, denseKeyClassifyLaplace )
+{
+    DownwardSweepTest::testDenseKeyClassify<TEST_MEMSPACE, TEST_EXECSPACE,
+                                            DownwardSweepTest::Kernel>();
+}
+
+TEST( DownwardSweepCaching, denseKeyClassifyCartesianTaylor )
+{
+    DownwardSweepTest::testDenseKeyClassify<
+        TEST_MEMSPACE, TEST_EXECSPACE, CartesianTaylorBasis<double, 3>>();
 }
 
 //---------------------------------------------------------------------------//

@@ -140,6 +140,14 @@ struct FmmConfig
     // build. See CommunicationPlan::set_indexed_build().
     bool indexed_comm_plan = true;
 
+    // De-duplicate the interaction list's canonical M2L keys through one
+    // dense table indexed by the key, claimed in first-occurrence order,
+    // instead of a std::unordered_map per host thread merged afterwards. The
+    // operator columns, every pair's op_idx and the fallback pairs are
+    // identical either way; this selects cost only. Off is the hash-map
+    // classify. See DownwardSweep::set_dense_key_classify().
+    bool dense_key_classify = true;
+
     // Balance the tree at the end of every tree build: refine any leaf more
     // than this many levels shallower than a leaf it touches (by a face, an
     // edge or a corner), to a fixed point. In levels, >= 1; 1 is the 2:1
@@ -256,6 +264,9 @@ class Solver
 
         // How the communication plan is built; routed the same way.
         _comm_plan.set_indexed_build( cfg.indexed_comm_plan );
+
+        // How stage 3 of the interaction-list build de-duplicates M2L keys.
+        _downward.set_dense_key_classify( cfg.dense_key_classify );
 
         // Explicit softening (including an explicit 0 for an unsoftened run):
         // apply it now. A negative value defers to the distribution-based
