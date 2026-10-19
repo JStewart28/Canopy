@@ -1195,7 +1195,9 @@ struct CachingFixture
 
     // softening > 0 hands both sweeps that Plummer length before setup(), as
     // a basis whose operators need it (CartesianTaylorBasis) requires; 0
-    // leaves the sweeps' unsoftened default.
+    // leaves the sweeps' unsoftened default. The root half-width is pushed
+    // as Solver::_push_root_half_width does; only a key_needs_level basis
+    // reads it.
     explicit CachingFixture( double softening = 0.0 )
         : builder( MPI_COMM_WORLD, ncrit, max_depth,
                    std::array<double, 6>{ tolerance, tolerance, tolerance, tolerance, tolerance, tolerance },
@@ -1235,6 +1237,7 @@ struct CachingFixture
         upward.execute( Cabana::slice<Charge>( particles ),
                         Cabana::slice<Position>( particles ), comm_plan );
 
+        downward.set_root_half_width( builder.root_half_width() );
         downward.setup( upward, num_local );
     }
 };
@@ -1589,6 +1592,7 @@ void testDenseKeyClassify( double softening )
 
     DS hash_path( MPI_COMM_WORLD );
     hash_path.set_m2l_kernel_params( dense_path.m2l_kernel_params() );
+    hash_path.set_root_half_width( dense_path.root_half_width() );
     hash_path.setup( fix.upward, fix.num_local );
     hash_path.set_dense_key_classify( false );
 
