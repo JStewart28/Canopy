@@ -115,6 +115,14 @@ repository, not the default plan location.
   reproduces, and whether it predates the current work).
 - **Comments in code.** Keep comments succinct. Do not comment code whose
   behavior is obvious. 
+- **Describe the code as it is now, never how it used to be.** Comments,
+  docstrings, error messages, the README and `docs/` say what the code does at
+  present. Do not narrate history: no "X CHANGE" or "X CORRECTION" notes, and
+  no "used to", "previously", "is gone", "no longer", "has since landed" or
+  "the old version". When you edit a passage that already does this, rewrite it
+  in the present tense. Task IDs are fine where they name pending work ("task
+  T4d, not yet implemented"). History belongs in git and in the
+  `tasks/*-progress-log.md` files, which are chronological by design and exempt.
 
 ## Math in markdown
 Write math with KaTeX delimiters, not Doxygen ones:
