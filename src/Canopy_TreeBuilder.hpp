@@ -126,6 +126,15 @@ struct CellInfo
 };
 
 // ============================================================================
+// RebinResult — returned by TreeBuilder::rebin(); both values are global
+// ============================================================================
+struct RebinResult
+{
+    long long strays;   // particles outside the root cube or in a missing child
+    int max_leaf_count; // largest leaf global_count after the re-bin
+};
+
+// ============================================================================
 // Axis-aligned bounding box
 // ============================================================================
 struct BoundingBox
@@ -230,6 +239,21 @@ class TreeBuilder
     //! Emit all eight children of every split cell in build(), an empty one
     //! as a leaf with global_count 0. FmmConfig::complete_octants.
     bool _complete_octants;
+
+    //! Device mirrors of _cells for rebin(), indexed like _cells and rebuilt
+    //! at the end of build(). _d_cell_children(c, oct) is the index of the
+    //! child in octant oct, or -1 where that child does not exist.
+    Kokkos::View<double* [3], memory_space> _d_cell_center;
+    Kokkos::View<double*, memory_space> _d_cell_half_width;
+    Kokkos::View<int*, memory_space> _d_cell_is_leaf;
+    Kokkos::View<int* [8], memory_space> _d_cell_children;
+    //! Per-cell local particle counts, rebin()'s scratch.
+    Kokkos::View<int*, memory_space> _d_cell_count;
+    //! The mirrors match _cells: set by build(), cleared by update().
+    bool _rebin_mirrors_valid = false;
+
+    // Rebuild the rebin() mirrors from _cells and _cell_lookup.
+    void build_rebin_mirrors();
 
   public:
     // Constructor. tree_balance_max_level_delta: see
@@ -406,6 +430,17 @@ class TreeBuilder
     // Check if particles have left the root bounding box
     template <class PositionType>
     bool needs_rebuild( PositionType positions, int num_local_particles ) const;
+
+    // rebin() — bin the particles into the tree of the last build(), on the
+    // execution space, without changing the cell list. Each particle descends
+    // from the root by which_octant, as in build(). A particle outside the
+    // closed root cube, or one that reaches a missing child, is a stray: its
+    // key is ROOT_KEY and it counts in no cell. Every cell's global_count is
+    // set to its particle total over all ranks. Collective; both results are
+    // global. Throws std::logic_error if no build() has run, or if update()
+    // has run since the last build().
+    template <class PositionType>
+    RebinResult rebin( PositionType positions, int num_local_particles );
 
     // update() — incremental tree adaptation. Does NOT balance: a tree that
     // build() balanced can leave balance here. Solver changes the tree only
@@ -1034,6 +1069,153 @@ void TreeBuilder<MemorySpace, ExecutionSpace>::build( PositionType positions,
     balance( positions, num_local_particles );
 
     _tree_valid = true;
+
+    build_rebin_mirrors();
+}
+
+template <class MemorySpace, class ExecutionSpace>
+void TreeBuilder<MemorySpace, ExecutionSpace>::build_rebin_mirrors()
+{
+    const int num_cells = static_cast<int>( _cells.size() );
+    _d_cell_center = Kokkos::View<double* [3], memory_space>(
+        "TreeBuilder::rebin_cell_center", num_cells );
+    _d_cell_half_width = Kokkos::View<double*, memory_space>(
+        "TreeBuilder::rebin_cell_half_width", num_cells );
+    _d_cell_is_leaf = Kokkos::View<int*, memory_space>(
+        "TreeBuilder::rebin_cell_is_leaf", num_cells );
+    _d_cell_children = Kokkos::View<int* [8], memory_space>(
+        "TreeBuilder::rebin_cell_children", num_cells );
+    _d_cell_count = Kokkos::View<int*, memory_space>(
+        "TreeBuilder::rebin_cell_count", num_cells );
+
+    auto h_center = Kokkos::create_mirror_view( _d_cell_center );
+    auto h_hw = Kokkos::create_mirror_view( _d_cell_half_width );
+    auto h_leaf = Kokkos::create_mirror_view( _d_cell_is_leaf );
+    auto h_children = Kokkos::create_mirror_view( _d_cell_children );
+    for ( int c = 0; c < num_cells; ++c )
+    {
+        const CellInfo& ci = _cells[c];
+        for ( int d = 0; d < 3; ++d )
+            h_center( c, d ) = ci.center[d];
+        h_hw( c ) = ci.half_width;
+        h_leaf( c ) = ci.is_leaf ? 1 : 0;
+        for ( int oct = 0; oct < 8; ++oct )
+        {
+            h_children( c, oct ) = -1;
+            if ( ci.is_leaf )
+                continue;
+            auto it = _cell_lookup.find( child_key( ci.key, oct ) );
+            if ( it != _cell_lookup.end() )
+                h_children( c, oct ) = it->second;
+        }
+    }
+    Kokkos::deep_copy( _d_cell_center, h_center );
+    Kokkos::deep_copy( _d_cell_half_width, h_hw );
+    Kokkos::deep_copy( _d_cell_is_leaf, h_leaf );
+    Kokkos::deep_copy( _d_cell_children, h_children );
+    _rebin_mirrors_valid = true;
+}
+
+template <class MemorySpace, class ExecutionSpace>
+template <class PositionType>
+RebinResult
+TreeBuilder<MemorySpace, ExecutionSpace>::rebin( PositionType positions,
+                                                 int num_local_particles )
+{
+    if ( !_rebin_mirrors_valid )
+        throw std::logic_error(
+            "Canopy::TreeBuilder::rebin: no build() since the cell list was "
+            "last changed (rebin needs a build(), and update() invalidates "
+            "it)" );
+
+    const int num_cells = static_cast<int>( _cells.size() );
+    auto it_root = _cell_lookup.find( ROOT_KEY );
+    const int root = it_root == _cell_lookup.end() ? -1 : it_root->second;
+
+    if ( static_cast<int>( _particle_keys.extent( 0 ) ) != num_local_particles )
+        _particle_keys = key_view_type( "particle_keys", num_local_particles );
+
+    auto particle_keys = _particle_keys;
+    auto center = _d_cell_center;
+    auto half_width = _d_cell_half_width;
+    auto is_leaf = _d_cell_is_leaf;
+    auto children = _d_cell_children;
+    auto counts = _d_cell_count;
+    Kokkos::deep_copy( counts, 0 );
+
+    long long local_strays = 0;
+    Kokkos::parallel_reduce(
+        "TreeBuilder::rebin",
+        Kokkos::RangePolicy<execution_space>( 0, num_local_particles ),
+        KOKKOS_LAMBDA( int i, long long& strays ) {
+            const double px = positions( i, 0 );
+            const double py = positions( i, 1 );
+            const double pz = positions( i, 2 );
+            int c = root;
+            bool stray = c < 0;
+            if ( !stray )
+            {
+                const double hw = half_width( c );
+                stray = px < center( c, 0 ) - hw || px > center( c, 0 ) + hw ||
+                        py < center( c, 1 ) - hw || py > center( c, 1 ) + hw ||
+                        pz < center( c, 2 ) - hw || pz > center( c, 2 ) + hw;
+            }
+            MortonKey key = ROOT_KEY;
+            while ( !stray && !is_leaf( c ) )
+            {
+                const int oct = which_octant( px, py, pz, center( c, 0 ),
+                                              center( c, 1 ), center( c, 2 ) );
+                const int child = children( c, oct );
+                if ( child < 0 )
+                    stray = true;
+                else
+                {
+                    c = child;
+                    key = child_key( key, oct );
+                }
+            }
+            if ( stray )
+            {
+                particle_keys( i ) = ROOT_KEY;
+                ++strays;
+                return;
+            }
+            particle_keys( i ) = key;
+            Kokkos::atomic_add( &counts( c ), 1 );
+        },
+        local_strays );
+    Kokkos::fence();
+
+    // Per-cell reduction: the cell list is replicated, so a dense array
+    // indexed by it needs no key exchange.
+    auto h_counts =
+        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), counts );
+    std::vector<int> global_counts( static_cast<std::size_t>( num_cells ) );
+    MPI_Allreduce( h_counts.data(), global_counts.data(), num_cells, MPI_INT,
+                   MPI_SUM, _comm );
+
+    RebinResult result{ 0, 0 };
+    MPI_Allreduce( &local_strays, &result.strays, 1, MPI_LONG_LONG, MPI_SUM,
+                   _comm );
+
+    // Particles are counted only in leaves. _cells is in ascending key order,
+    // so every child follows its parent, and one reverse pass gives each
+    // internal cell the sum of its children.
+    for ( int c = 0; c < num_cells; ++c )
+    {
+        _cells[c].global_count = global_counts[c];
+        if ( _cells[c].is_leaf )
+            result.max_leaf_count =
+                std::max( result.max_leaf_count, global_counts[c] );
+    }
+    for ( int c = num_cells - 1; c >= 0; --c )
+    {
+        if ( _cells[c].key == ROOT_KEY )
+            continue;
+        _cells[_cell_lookup.at( parent_key( _cells[c].key ) )].global_count +=
+            _cells[c].global_count;
+    }
+    return result;
 }
 
 template <class MemorySpace, class ExecutionSpace>
@@ -1453,7 +1635,8 @@ TreeBuilder<MemorySpace, ExecutionSpace>::update( PositionType positions,
         return result;
 
     // Step 4: Otherwise, reassign all particle keys by walking the tree.
-    // The cost is O(N * tree_depth)
+    // The cost is O(N * tree_depth). From here on the cell list may change.
+    _rebin_mirrors_valid = false;
     reassign_all_particle_keys( positions, num_local_particles );
 
     // ==================================================================

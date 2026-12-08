@@ -774,8 +774,8 @@ void testCompleteOctantsTile()
     std::fflush( stdout );
 }
 
-// The off direction. Without complete_octants the cell list is today's: a
-// builder with the parameter omitted gives a list identical (key, order,
+// The off direction. Without complete_octants the cell list has no empty
+// cell: a builder with the parameter omitted gives a list identical (key, order,
 // every field) to one with explicit false, and the same particle keys. The
 // complete tree's occupied cells are the incomplete tree's cells key for
 // key with identical fields; each of its other cells is an empty leaf whose
@@ -878,6 +878,360 @@ void testCompleteOctantsOffDirection()
 }
 
 //---------------------------------------------------------------------------//
+// T4 of tasks/cheap-maintain.md: TreeBuilder::rebin.
+//---------------------------------------------------------------------------//
+namespace RebinTest
+{
+using CompleteOctantsTest::builder_type;
+using TreeBuilderTest::AoSoA_ht;
+using TreeBuilderTest::AoSoA_t;
+
+// A host descent of every local particle over the cell list by
+// which_octant, independent of rebin()'s device tables. keys holds each
+// particle's leaf key (ROOT_KEY for a stray); counts and strays are
+// all-reduced; max_leaf is the largest leaf count.
+struct BruteForce
+{
+    std::vector<MortonKey> keys;
+    std::vector<int> counts;
+    long long strays = 0;
+    int max_leaf = 0;
+};
+
+BruteForce brute_force( const std::vector<CellInfo>& cells,
+                        const AoSoA_t& particles, int n )
+{
+    std::unordered_map<MortonKey, int> lookup;
+    for ( int i = 0; i < static_cast<int>( cells.size() ); ++i )
+        lookup[cells[i].key] = i;
+    AoSoA_ht h( "h_particles", n );
+    Cabana::deep_copy( h, particles );
+    auto p = Cabana::slice<TreeBuilderTest::Position>( h );
+
+    BruteForce bf;
+    bf.keys.assign( n, ROOT_KEY );
+    std::vector<int> local( cells.size(), 0 );
+    long long local_strays = 0;
+    const auto root_it = lookup.find( ROOT_KEY );
+    for ( int i = 0; i < n; ++i )
+    {
+        const double x[3] = { p( i, 0 ), p( i, 1 ), p( i, 2 ) };
+        int idx = root_it == lookup.end() ? -1 : root_it->second;
+        if ( idx >= 0 )
+        {
+            const auto& r = cells[idx];
+            for ( int d = 0; d < 3; ++d )
+                if ( x[d] < r.center[d] - r.half_width ||
+                     x[d] > r.center[d] + r.half_width )
+                    idx = -1;
+        }
+        while ( idx >= 0 && !cells[idx].is_leaf )
+        {
+            const auto& c = cells[idx];
+            const int oct = builder_type::which_octant(
+                x[0], x[1], x[2], c.center[0], c.center[1], c.center[2] );
+            auto it = lookup.find( child_key( c.key, oct ) );
+            idx = it == lookup.end() ? -1 : it->second;
+        }
+        if ( idx < 0 )
+        {
+            ++local_strays;
+            continue;
+        }
+        bf.keys[i] = cells[idx].key;
+        ++local[idx];
+    }
+    bf.counts.resize( cells.size() );
+    MPI_Allreduce( local.data(), bf.counts.data(),
+                   static_cast<int>( cells.size() ), MPI_INT, MPI_SUM,
+                   MPI_COMM_WORLD );
+    MPI_Allreduce( &local_strays, &bf.strays, 1, MPI_LONG_LONG, MPI_SUM,
+                   MPI_COMM_WORLD );
+    for ( std::size_t c = 0; c < cells.size(); ++c )
+        if ( cells[c].is_leaf )
+            bf.max_leaf = std::max( bf.max_leaf, bf.counts[c] );
+    return bf;
+}
+
+// Leaves whose global_count differs from the brute-force count, and local
+// particles whose key differs from the brute-force key.
+void compare_to_brute_force( const builder_type& b, const BruteForce& bf,
+                             int n, int& count_differ, int& key_differ )
+{
+    const auto& cells = b.cells();
+    count_differ = 0;
+    for ( std::size_t c = 0; c < cells.size(); ++c )
+        if ( cells[c].is_leaf )
+            count_differ += ( cells[c].global_count != bf.counts[c] );
+    Kokkos::View<MortonKey*, Kokkos::HostSpace> keys( "rebin_keys", n );
+    Kokkos::deep_copy( keys, b.particle_keys() );
+    key_differ = 0;
+    for ( int i = 0; i < n; ++i )
+        key_differ += ( keys( i ) != bf.keys[i] );
+}
+
+// Move every local particle by dist in a direction drawn per particle.
+void displace_by( AoSoA_t& particles, int n, double dist, unsigned seed )
+{
+    AoSoA_ht h( "h_particles", n );
+    Cabana::deep_copy( h, particles );
+    auto p = Cabana::slice<TreeBuilderTest::Position>( h );
+    std::mt19937 gen( seed );
+    std::normal_distribution<double> g( 0.0, 1.0 );
+    for ( int i = 0; i < n; ++i )
+    {
+        double v[3] = { g( gen ), g( gen ), g( gen ) };
+        const double norm =
+            std::sqrt( v[0] * v[0] + v[1] * v[1] + v[2] * v[2] );
+        for ( int d = 0; d < 3; ++d )
+            p( i, d ) += dist * v[d] / norm;
+    }
+    Cabana::deep_copy( particles, h );
+}
+
+int sum_over_ranks( int v )
+{
+    int s = 0;
+    MPI_Allreduce( &v, &s, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD );
+    return s;
+}
+} // namespace RebinTest
+
+// Unmoved: rebin() on the positions build() saw reproduces build()'s
+// particle keys element for element and every cell's global_count, with no
+// strays and build()'s largest leaf count, with and without complete octants.
+void testRebinUnmoved()
+{
+    using namespace TreeBuilderTest;
+    using namespace CompleteOctantsTest;
+    using namespace RebinTest;
+
+    int rank, nprocs;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+
+    for ( int which = 0; which < 2; ++which )
+        for ( int complete = 0; complete < 2; ++complete )
+        {
+            AoSoA_t particles( "particles", 0 );
+            const int n = draw( which, particles, rank, nprocs );
+            auto positions = Cabana::slice<Position>( particles );
+
+            builder_type b( MPI_COMM_WORLD, draw_ncrit( which ), 10, draw_tol,
+                            0.1, false, TREE_BALANCE_OFF, complete == 1 );
+            b.build( positions, n );
+            const std::vector<CellInfo> built = b.cells();
+            Kokkos::View<MortonKey*, Kokkos::HostSpace> built_keys(
+                "built_keys", n );
+            Kokkos::deep_copy( built_keys, b.particle_keys() );
+            int build_max = 0;
+            for ( const auto& c : built )
+                if ( c.is_leaf )
+                    build_max = std::max( build_max, c.global_count );
+
+            const RebinResult r = b.rebin( positions, n );
+
+            const auto& cells = b.cells();
+            ASSERT_EQ( cells.size(), built.size() );
+            int cell_differ = 0;
+            for ( std::size_t c = 0; c < cells.size(); ++c )
+                cell_differ += cells[c].key != built[c].key ||
+                               cells[c].global_count != built[c].global_count;
+            ASSERT_EQ( static_cast<int>( b.particle_keys().extent( 0 ) ), n );
+            Kokkos::View<MortonKey*, Kokkos::HostSpace> keys( "keys", n );
+            Kokkos::deep_copy( keys, b.particle_keys() );
+            int key_differ = 0;
+            for ( int i = 0; i < n; ++i )
+                key_differ += ( keys( i ) != built_keys( i ) );
+
+            const BruteForce bf = brute_force( cells, particles, n );
+
+            EXPECT_EQ( key_differ, 0 ) << "draw " << which << " complete "
+                                       << complete;
+            EXPECT_EQ( cell_differ, 0 ) << "draw " << which << " complete "
+                                        << complete;
+            EXPECT_EQ( r.strays, 0 ) << "draw " << which << " complete "
+                                     << complete;
+            EXPECT_EQ( r.max_leaf_count, build_max )
+                << "draw " << which << " complete " << complete;
+            EXPECT_EQ( r.max_leaf_count, bf.max_leaf )
+                << "draw " << which << " complete " << complete;
+
+            const int key_differ_g = sum_over_ranks( key_differ );
+            const int cell_differ_g = sum_over_ranks( cell_differ );
+            if ( rank == 0 )
+                std::printf( "[t4-rebin] unmoved draw %d complete %d np %d: "
+                             "cells %zu strays %lld max_leaf_count %d "
+                             "build_max %d brute_max %d key_differ %d "
+                             "cell_differ %d\n",
+                             which, complete, nprocs, cells.size(), r.strays,
+                             r.max_leaf_count, build_max, bf.max_leaf,
+                             key_differ_g, cell_differ_g );
+        }
+    std::fflush( stdout );
+}
+
+// Displaced, with complete octants: every particle moves by 0.1 of the
+// finest leaf's width in a per-particle direction. No particle strays, and
+// rebin() agrees with a host brute-force descent on every key, every leaf
+// count and the largest leaf count.
+void testRebinDisplaced()
+{
+    using namespace TreeBuilderTest;
+    using namespace CompleteOctantsTest;
+    using namespace RebinTest;
+
+    int rank, nprocs;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+
+    for ( int which = 0; which < 2; ++which )
+    {
+        AoSoA_t particles( "particles", 0 );
+        const int n = draw( which, particles, rank, nprocs );
+        auto positions = Cabana::slice<Position>( particles );
+
+        builder_type b( MPI_COMM_WORLD, draw_ncrit( which ), 10, draw_tol, 0.1,
+                        false, TREE_BALANCE_OFF, true );
+        b.build( positions, n );
+        Kokkos::View<MortonKey*, Kokkos::HostSpace> built_keys( "built_keys",
+                                                                n );
+        Kokkos::deep_copy( built_keys, b.particle_keys() );
+        double finest = b.root_half_width() * 2.0;
+        for ( const auto& c : b.cells() )
+            if ( c.is_leaf )
+                finest = std::min( finest, 2.0 * c.half_width );
+
+        displace_by( particles, n, 0.1 * finest,
+                     4242u + 7919u * static_cast<unsigned>( rank ) +
+                         static_cast<unsigned>( which ) );
+        positions = Cabana::slice<Position>( particles );
+
+        const RebinResult r = b.rebin( positions, n );
+        const BruteForce bf = brute_force( b.cells(), particles, n );
+        int count_differ = 0, key_differ = 0;
+        compare_to_brute_force( b, bf, n, count_differ, key_differ );
+
+        Kokkos::View<MortonKey*, Kokkos::HostSpace> keys( "keys", n );
+        Kokkos::deep_copy( keys, b.particle_keys() );
+        int changed_leaf = 0;
+        for ( int i = 0; i < n; ++i )
+            changed_leaf += ( keys( i ) != built_keys( i ) );
+
+        long long n_local = n, n_global = 0;
+        MPI_Allreduce( &n_local, &n_global, 1, MPI_LONG_LONG, MPI_SUM,
+                       MPI_COMM_WORLD );
+        const auto& root = b.cells().front();
+
+        EXPECT_EQ( r.strays, 0 ) << "draw " << which;
+        EXPECT_EQ( bf.strays, 0 ) << "draw " << which;
+        EXPECT_EQ( r.max_leaf_count, bf.max_leaf ) << "draw " << which;
+        EXPECT_EQ( count_differ, 0 ) << "draw " << which;
+        EXPECT_EQ( key_differ, 0 ) << "draw " << which;
+        EXPECT_EQ( root.key, ROOT_KEY );
+        EXPECT_EQ( static_cast<long long>( root.global_count ), n_global )
+            << "draw " << which;
+
+        const int changed_leaf_g = sum_over_ranks( changed_leaf );
+        if ( rank == 0 )
+            std::printf( "[t4-rebin] displaced draw %d complete 1 np %d: "
+                         "dist %.3e changed_leaf %d strays %lld "
+                         "max_leaf_count %d brute_max %d\n",
+                         which, nprocs, 0.1 * finest, changed_leaf_g, r.strays,
+                         r.max_leaf_count, bf.max_leaf );
+    }
+    std::fflush( stdout );
+}
+
+// The failure direction, without complete octants: every rank moves its
+// local particle 0 to the centre of the missing child of the first internal
+// cell (in key order) that has one. Exactly those nprocs particles stray,
+// their keys are ROOT_KEY, and the rest match the brute-force descent.
+void testRebinStrays()
+{
+    using namespace TreeBuilderTest;
+    using namespace CompleteOctantsTest;
+    using namespace RebinTest;
+
+    int rank, nprocs;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+
+    for ( int which = 0; which < 2; ++which )
+    {
+        AoSoA_t particles( "particles", 0 );
+        const int n = draw( which, particles, rank, nprocs );
+        ASSERT_GT( n, 0 );
+        auto positions = Cabana::slice<Position>( particles );
+
+        builder_type b( MPI_COMM_WORLD, draw_ncrit( which ), 10, draw_tol, 0.1,
+                        false, TREE_BALANCE_OFF, false );
+        b.build( positions, n );
+        const auto& cells = b.cells();
+
+        std::unordered_map<MortonKey, int> lookup;
+        for ( int i = 0; i < static_cast<int>( cells.size() ); ++i )
+            lookup[cells[i].key] = i;
+        int parent = -1, missing_oct = -1;
+        for ( int i = 0; i < static_cast<int>( cells.size() ) && parent < 0;
+              ++i )
+        {
+            if ( cells[i].is_leaf )
+                continue;
+            for ( int oct = 0; oct < 8; ++oct )
+                if ( !lookup.count( child_key( cells[i].key, oct ) ) )
+                {
+                    parent = i;
+                    missing_oct = oct;
+                    break;
+                }
+        }
+        ASSERT_GE( parent, 0 ) << "draw " << which << ": no pruned octant";
+
+        double target[3];
+        const auto& pc = cells[parent];
+        builder_type::child_center( pc.center[0], pc.center[1], pc.center[2],
+                                    pc.half_width, missing_oct, target[0],
+                                    target[1], target[2] );
+        {
+            AoSoA_ht h( "h_particles", n );
+            Cabana::deep_copy( h, particles );
+            auto p = Cabana::slice<Position>( h );
+            for ( int d = 0; d < 3; ++d )
+                p( 0, d ) = target[d];
+            Cabana::deep_copy( particles, h );
+        }
+        positions = Cabana::slice<Position>( particles );
+
+        const RebinResult r = b.rebin( positions, n );
+        const BruteForce bf = brute_force( b.cells(), particles, n );
+        int count_differ = 0, key_differ = 0;
+        compare_to_brute_force( b, bf, n, count_differ, key_differ );
+        Kokkos::View<MortonKey*, Kokkos::HostSpace> keys( "keys", n );
+        Kokkos::deep_copy( keys, b.particle_keys() );
+
+        EXPECT_EQ( r.strays, static_cast<long long>( nprocs ) )
+            << "draw " << which;
+        EXPECT_EQ( bf.strays, static_cast<long long>( nprocs ) )
+            << "draw " << which;
+        EXPECT_EQ( keys( 0 ), ROOT_KEY ) << "draw " << which;
+        EXPECT_EQ( r.max_leaf_count, bf.max_leaf ) << "draw " << which;
+        EXPECT_EQ( count_differ, 0 ) << "draw " << which;
+        EXPECT_EQ( key_differ, 0 ) << "draw " << which;
+
+        if ( rank == 0 )
+            std::printf( "[t4-rebin] strays draw %d complete 0 np %d: "
+                         "pruned child %llu strays %lld max_leaf_count %d "
+                         "brute_max %d\n",
+                         which, nprocs,
+                         static_cast<unsigned long long>(
+                             child_key( pc.key, missing_oct ) ),
+                         r.strays, r.max_leaf_count, bf.max_leaf );
+    }
+    std::fflush( stdout );
+}
+
+//---------------------------------------------------------------------------//
 // RUN TESTS
 //---------------------------------------------------------------------------//
 
@@ -901,6 +1255,12 @@ TEST( TreeBuilder, mortonDepthLimit ) { testMortonDepthLimit(); }
 TEST( TreeBuilder, completeOctantsTile ) { testCompleteOctantsTile(); }
 
 TEST( TreeBuilder, completeOctantsOffDirection ) { testCompleteOctantsOffDirection(); }
+
+TEST( TreeBuilder, rebinUnmoved ) { testRebinUnmoved(); }
+
+TEST( TreeBuilder, rebinDisplaced ) { testRebinDisplaced(); }
+
+TEST( TreeBuilder, rebinStrays ) { testRebinStrays(); }
 
 //---------------------------------------------------------------------------//
 
