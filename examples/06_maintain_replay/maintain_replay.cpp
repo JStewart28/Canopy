@@ -48,6 +48,16 @@
 // accumulated plus drv_call_wall (the whole call between fences), as min /
 // max / mean across ranks. The medians are over the auto_maintain + solve
 // evaluations (every level after the first).
+//
+// With --gradient-out-level L, after the solve at level L (outside the
+// measured calls) rank 0 gathers solver.gradient() by Row: N rows of
+// N_COMPS * 3 float64 in the view's (comp, dim) index order.
+// --gradient-out FILE writes them to FILE and prints
+//   REPLAY_GRADIENT_OUT level=<L> rows=<N> file=<FILE>
+// --gradient-ref FILE reads a file in the same layout and prints
+//   REPLAY_FIELD level=<L> max_abs_diff=<d> field_scale=<s> rel=<d/s>
+// field_scale is the largest per-row 2-norm of FILE's entries, max_abs_diff
+// the largest per-row 2-norm of the difference.
 // ===========================================================================
 
 #include "Canopy_CartesianTaylorBasis.hpp"
@@ -60,6 +70,7 @@
 #include <mpi.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -287,6 +298,89 @@ static void print_medians( const std::string& ctx,
     std::fflush( stdout );
 }
 
+static constexpr int GRAD_PER_ROW = N_COMPS * 3;
+
+// Collective. The gradient of the last solve, N_total rows of GRAD_PER_ROW
+// in Row order, on rank 0 (empty elsewhere). gradient() index i is the
+// particle at AoSoA index i.
+static std::vector<double> gather_gradient( MPI_Comm comm,
+                                            const Solver_t& solver,
+                                            const AoSoA_t& particles,
+                                            long long n_total )
+{
+    int rank, nprocs;
+    MPI_Comm_rank( comm, &rank );
+    MPI_Comm_size( comm, &nprocs );
+
+    const int n_local = solver.num_local_particles();
+    Kokkos::fence();
+    auto gh = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                   solver.gradient() );
+    auto ph = Cabana::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                   particles );
+    if ( static_cast<int>( gh.extent( 0 ) ) != n_local ||
+         static_cast<int>( ph.size() ) < n_local )
+        fail( comm, "gradient extent " + std::to_string( gh.extent( 0 ) ) +
+                        " != local particle count " +
+                        std::to_string( n_local ) );
+    auto hr = Cabana::slice<Row>( ph );
+    std::vector<int> rows( n_local );
+    std::vector<double> grad( static_cast<std::size_t>( n_local ) *
+                              GRAD_PER_ROW );
+    for ( int i = 0; i < n_local; i++ )
+    {
+        rows[i] = hr( i );
+        for ( int c = 0; c < N_COMPS; c++ )
+            for ( int d = 0; d < 3; d++ )
+                grad[static_cast<std::size_t>( i ) * GRAD_PER_ROW + 3 * c +
+                     d] = gh( i, c, d );
+    }
+
+    std::vector<int> counts( nprocs ), displs( nprocs, 0 );
+    MPI_Gather( &n_local, 1, MPI_INT, counts.data(), 1, MPI_INT, 0, comm );
+    std::vector<int> gcounts( nprocs ), gdispls( nprocs, 0 );
+    long long n_gathered = 0;
+    if ( rank == 0 )
+    {
+        for ( int k = 0; k < nprocs; k++ )
+        {
+            displs[k] = static_cast<int>( n_gathered );
+            gcounts[k] = counts[k] * GRAD_PER_ROW;
+            gdispls[k] = displs[k] * GRAD_PER_ROW;
+            n_gathered += counts[k];
+        }
+    }
+    std::vector<int> all_rows( rank == 0 ? n_gathered : 0 );
+    std::vector<double> all_grad( rank == 0 ? n_gathered * GRAD_PER_ROW : 0 );
+    MPI_Gatherv( rows.data(), n_local, MPI_INT, all_rows.data(),
+                 counts.data(), displs.data(), MPI_INT, 0, comm );
+    MPI_Gatherv( grad.data(), n_local * GRAD_PER_ROW, MPI_DOUBLE,
+                 all_grad.data(), gcounts.data(), gdispls.data(), MPI_DOUBLE,
+                 0, comm );
+
+    std::vector<double> out;
+    if ( rank != 0 )
+        return out;
+    if ( n_gathered != n_total )
+        fail( comm, "gathered " + std::to_string( n_gathered ) +
+                        " gradient rows, expected " +
+                        std::to_string( n_total ) );
+    out.assign( static_cast<std::size_t>( n_total ) * GRAD_PER_ROW, 0.0 );
+    std::vector<char> seen( n_total, 0 );
+    for ( long long j = 0; j < n_gathered; j++ )
+    {
+        const long long g = all_rows[j];
+        if ( g < 0 || g >= n_total || seen[g] )
+            fail( comm, "gradient row " + std::to_string( g ) +
+                            " out of range or repeated" );
+        seen[g] = 1;
+        std::copy( all_grad.begin() + j * GRAD_PER_ROW,
+                   all_grad.begin() + ( j + 1 ) * GRAD_PER_ROW,
+                   out.begin() + g * GRAD_PER_ROW );
+    }
+    return out;
+}
+
 static void print_usage( const char* prog )
 {
     std::printf(
@@ -313,6 +407,13 @@ static void print_usage( const char* prog )
         "  --near-softening-factor F  (default 0)\n"
         "  --m2l-op-count-cap C       (default 262144)\n"
         "  --label L                  run label in the output (default run)\n"
+        "  --gradient-out-level L     level whose gradient --gradient-out\n"
+        "                             writes and --gradient-ref compares\n"
+        "  --gradient-out FILE        write the gradient at that level, by "
+        "row\n"
+        "  --gradient-ref FILE        compare the gradient at that level with "
+        "FILE\n"
+        "                             and print REPLAY_FIELD\n"
         "  --help\n",
         prog );
 }
@@ -339,6 +440,9 @@ int main( int argc, char* argv[] )
         cfg.near_softening_factor = 0.0;
         cfg.m2l_op_count_cap = 262144;
         std::string label = "run";
+        bool have_grad_level = false;
+        int grad_level = 0;
+        std::string grad_out, grad_ref;
 
         enum
         {
@@ -358,6 +462,9 @@ int main( int argc, char* argv[] )
             OPT_NEAR_SOFT,
             OPT_OP_CAP,
             OPT_LABEL,
+            OPT_GRAD_LEVEL,
+            OPT_GRAD_OUT,
+            OPT_GRAD_REF,
             OPT_HELP
         };
         static const option long_opts[] = {
@@ -381,6 +488,10 @@ int main( int argc, char* argv[] )
               OPT_NEAR_SOFT },
             { "m2l-op-count-cap", required_argument, nullptr, OPT_OP_CAP },
             { "label", required_argument, nullptr, OPT_LABEL },
+            { "gradient-out-level", required_argument, nullptr,
+              OPT_GRAD_LEVEL },
+            { "gradient-out", required_argument, nullptr, OPT_GRAD_OUT },
+            { "gradient-ref", required_argument, nullptr, OPT_GRAD_REF },
             { "help", no_argument, nullptr, OPT_HELP },
             { nullptr, 0, nullptr, 0 } };
         int opt;
@@ -435,10 +546,19 @@ int main( int argc, char* argv[] )
                 break;
             case OPT_OP_CAP: cfg.m2l_op_count_cap = std::atoi( optarg ); break;
             case OPT_LABEL: label = optarg; break;
+            case OPT_GRAD_LEVEL:
+                have_grad_level = true;
+                grad_level = std::atoi( optarg );
+                break;
+            case OPT_GRAD_OUT: grad_out = optarg; break;
+            case OPT_GRAD_REF: grad_ref = optarg; break;
             case OPT_HELP: help = true; break;
             default: bad = true; break;
             }
         }
+        // The level and at least one of the files go together.
+        if ( have_grad_level != ( !grad_out.empty() || !grad_ref.empty() ) )
+            bad = true;
         if ( help || bad || optind != argc - 1 )
         {
             if ( rank == 0 )
@@ -461,6 +581,14 @@ int main( int argc, char* argv[] )
         for ( const auto& lv : levels )
             if ( file_rows( lv.second ) != n_total )
                 fail( comm, "row count differs: " + lv.second );
+        if ( have_grad_level &&
+             std::none_of( levels.begin(), levels.end(),
+                           [&]( const auto& lv ) {
+                               return lv.first == grad_level;
+                           } ) )
+            fail( comm, "--gradient-out-level " +
+                            std::to_string( grad_level ) + " is not in " +
+                            dir );
 
         if ( rank == 0 )
         {
@@ -582,12 +710,74 @@ int main( int argc, char* argv[] )
             }
         };
 
+        // Collective: every rank calls it after every solve.
+        auto gradient_io = [&]( int level ) {
+            if ( !have_grad_level || level != grad_level )
+                return;
+            const auto grad =
+                gather_gradient( comm, solver, particles, n_total );
+            if ( rank != 0 )
+                return;
+            const std::size_t n_vals = grad.size();
+            if ( !grad_out.empty() )
+            {
+                FILE* f = std::fopen( grad_out.c_str(), "wb" );
+                const bool ok =
+                    f && std::fwrite( grad.data(), sizeof( double ), n_vals,
+                                      f ) == n_vals;
+                if ( !f || std::fclose( f ) != 0 || !ok )
+                    fail( comm, "write failed: " + grad_out );
+                std::printf( "REPLAY_GRADIENT_OUT level=%d rows=%lld "
+                             "file=%s\n",
+                             level, n_total, grad_out.c_str() );
+            }
+            if ( !grad_ref.empty() )
+            {
+                struct stat st;
+                if ( stat( grad_ref.c_str(), &st ) != 0 ||
+                     static_cast<std::size_t>( st.st_size ) !=
+                         n_vals * sizeof( double ) )
+                    fail( comm, "missing, or not " +
+                                    std::to_string( n_total ) +
+                                    " gradient rows: " + grad_ref );
+                std::vector<double> ref( n_vals );
+                FILE* f = std::fopen( grad_ref.c_str(), "rb" );
+                const bool ok =
+                    f && std::fread( ref.data(), sizeof( double ), n_vals,
+                                     f ) == n_vals;
+                if ( f )
+                    std::fclose( f );
+                if ( !ok )
+                    fail( comm, "read failed: " + grad_ref );
+                double max_diff = 0.0, scale = 0.0;
+                for ( long long g = 0; g < n_total; g++ )
+                {
+                    double d2 = 0.0, r2 = 0.0;
+                    for ( int k = 0; k < GRAD_PER_ROW; k++ )
+                    {
+                        const std::size_t j = g * GRAD_PER_ROW + k;
+                        const double d = grad[j] - ref[j];
+                        d2 += d * d;
+                        r2 += ref[j] * ref[j];
+                    }
+                    max_diff = std::max( max_diff, std::sqrt( d2 ) );
+                    scale = std::max( scale, std::sqrt( r2 ) );
+                }
+                std::printf( "REPLAY_FIELD level=%d max_abs_diff=%.6e "
+                             "field_scale=%.6e rel=%.6e\n",
+                             level, max_diff, scale,
+                             scale > 0.0 ? max_diff / scale : 0.0 );
+            }
+            std::fflush( stdout );
+        };
+
         const int first = levels[0].first;
         measure( comm, ctx( "setup", first ), [&]() {
             solver.template setup<Position, Charge>( particles, n_local0 );
         } );
         measure( comm, ctx( "solve", first ), solve );
         print_report( "REPLAY_SETUP", first );
+        gradient_io( first );
 
         std::vector<KeyStats> maintain_calls, solve_calls;
         std::vector<double> xyz;
@@ -618,6 +808,7 @@ int main( int argc, char* argv[] )
                 } ) );
             solve_calls.push_back( measure( comm, ctx( "solve", level ), solve ) );
             print_report( "REPLAY", level );
+            gradient_io( level );
         }
 
         if ( rank == 0 )

@@ -389,11 +389,20 @@ maintain_replay [--ncrit 64] [--max-depth 10] [--mac-theta 0.3] [--bbox-tol 0.1]
                 [--replication-depth 3]
                 [--imbalance-tolerance 0.10] [--softening 0.04]
                 [--near-softening-factor 0] [--m2l-op-count-cap 262144]
-                [--label run] <dir>
+                [--label run]
+                [--gradient-out-level L [--gradient-out FILE]
+                                        [--gradient-ref FILE]] <dir>
 ```
 
-`--bbox-tol` sets all six bounding-box tolerances. Tree balancing is off. The
-job script is
+`--bbox-tol` sets all six bounding-box tolerances. Tree balancing is off.
+`--gradient-out-level L` names a level; after its solve, outside the timed
+calls, rank 0 gathers `gradient()` by row. `--gradient-out FILE` writes it to
+`FILE`: N rows, each the particle's 9 (component, dimension) entries as
+float64, rows in file-row order, and prints `REPLAY_GRADIENT_OUT`.
+`--gradient-ref FILE` compares it with such a file and prints `REPLAY_FIELD
+level=… max_abs_diff=… field_scale=… rel=…`: `field_scale` is the largest
+per-particle 2-norm of `FILE`'s entries, `max_abs_diff` the largest
+per-particle 2-norm of the difference, and `rel` their ratio. The job script is
 [scripts/tuolumne/run_maintain_replay.flux](scripts/tuolumne/run_maintain_replay.flux);
 [scripts/tuolumne/run_maintain_replay_live.flux](scripts/tuolumne/run_maintain_replay_live.flux)
 runs `dense/` with and without `--empty-leaf-pairs near-occupied`.
