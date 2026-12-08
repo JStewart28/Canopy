@@ -135,6 +135,21 @@ auto action = solver.auto_maintain<0, 1>(particles);
 // action is one of: MaintenanceAction::Migrate, Rebalance, or Rebuild
 ```
 
+`solver.last_maintenance()` returns a `MaintenanceReport` describing the last
+`setup()`, `migrate()`, `rebalance()`, `rebuild()` or `auto_maintain()`. It is
+identical on every rank. Building it costs one `MPI_Allreduce` of the local
+particle count per call.
+
+| Field | Meaning |
+|---|---|
+| `action` | The path taken (`setup()` and `rebuild()` report `Rebuild`) |
+| `reason` | `MaintenanceReport::Reason`: `KeysChanged` (a fresh build's cell keys differ), `Escaped` (a particle left the root box), or `None` (the caller chose the path, or `auto_maintain` took Migrate). `Strays`, `LeafOccupancy` and `RankImbalance` are reserved and not reported yet |
+| `keys_changed` | Size of the symmetric difference of the cell-key sets before and after a fresh build, from `auto_maintain` and `migrate()`; −1 from paths that compare no key sets |
+| `strays` | Always −1 (not computed) |
+| `max_leaf_count` | Largest leaf global particle count in the resulting tree |
+| `rank_imbalance` | max over ranks of local particle count ÷ mean − 1, after the call |
+| `num_cells`, `num_leaves`, `num_empty_leaves` | Cell and leaf counts of the resulting tree; `num_empty_leaves` is 0 because every cell is occupied |
+
 ### Minimal End-to-End Example
 
 ```cpp
@@ -310,6 +325,33 @@ scaling_breakdown[_ct] -N n_total [-l label] [-s steps=5] [-r reps=3] [-w warmup
 warm-ups only). Job scripts and the log parser are in
 [scripts/tuolumne/scaling/](scripts/tuolumne/scaling/); the plotting scripts and
 the phase-breakdown figures are in [figures/](figures/README.md).
+
+[examples/06_maintain_replay](examples/06_maintain_replay/maintain_replay.cpp)
+(built only in a profiling build) replays a recorded particle trajectory, a
+directory of `positions_<level>.f64` files (little-endian float64, row-major
+N × 3, row i the same particle in every file), through `auto_maintain()` +
+`solve()`. The first level is `setup()` + `solve()`; each later level sets the
+positions from its file by global row and runs one `auto_maintain()` + `solve()`.
+The basis is `CartesianTaylorBasis`, order 3 (a compile-time constant), three
+charge components fixed by row from `mt19937(1234)`, U[−1, 1]. Per evaluation
+rank 0 prints a `REPLAY level=… action=… reason=… keys_changed=… strays=…
+max_leaf=… imbalance=… cells=… leaves=… empty_leaves=… ilist_builds=…` line
+from `last_maintenance()`, and `CANOPY_TIMER` lines as `scaling_breakdown` does;
+at the end, `REPLAY_MEDIAN` lines give each key's median over the evaluations.
+The defaults are the configuration the recorded deforming-sheet trajectory
+was measured with:
+
+```
+maintain_replay [--ncrit 64] [--max-depth 10] [--mac-theta 0.3] [--bbox-tol 0.1]
+                [--quantize-root 0|1 (1)] [--replication-depth 3]
+                [--imbalance-tolerance 0.10] [--softening 0.04]
+                [--near-softening-factor 0] [--m2l-op-count-cap 262144]
+                [--label run] <dir>
+```
+
+`--bbox-tol` sets all six bounding-box tolerances. Tree balancing is off. The
+job script is
+[scripts/tuolumne/run_maintain_replay.flux](scripts/tuolumne/run_maintain_replay.flux).
 
 ## Algorithm and Design Documentation
 

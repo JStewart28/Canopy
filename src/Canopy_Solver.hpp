@@ -213,6 +213,41 @@ class Solver
         Rebuild
     };
 
+    // What the last setup() or maintenance call did and why, and the tree it
+    // left. Filled by setup(), migrate(), rebalance(), rebuild() and
+    // auto_maintain(); read through last_maintenance().
+    struct MaintenanceReport
+    {
+        // Why `action` was taken. None: the caller asked for it (setup,
+        // migrate, rebalance, rebuild), or auto_maintain found nothing that
+        // forces more than a Migrate. Strays, LeafOccupancy and RankImbalance
+        // are reserved for a policy auto_maintain does not have yet.
+        enum class Reason
+        {
+            None,
+            KeysChanged,
+            Escaped,
+            Strays,
+            LeafOccupancy,
+            RankImbalance
+        };
+
+        MaintenanceAction action = MaintenanceAction::Rebuild;
+        Reason reason = Reason::None;
+        // Size of the symmetric difference between the cell-key sets before
+        // and after a fresh build; -1 when the path compares no key sets.
+        long long keys_changed = -1;
+        // Particles that reach no existing leaf; -1 when not computed.
+        long long strays = -1;
+        // Largest leaf global particle count in the final tree.
+        int max_leaf_count = 0;
+        // max over ranks of (local particle count / mean) - 1, after the call.
+        double rank_imbalance = 0.0;
+        int num_cells = 0;
+        int num_leaves = 0;
+        int num_empty_leaves = 0;
+    };
+
     // -----------------------------------------------------------------------
     // Constructor
     // -----------------------------------------------------------------------
@@ -304,6 +339,8 @@ class Solver
     {
         _full_setup<PositionIdx, ChargeIdx>( particles,
                                              num_local_particles_before );
+        _fill_report( MaintenanceAction::Rebuild,
+                      MaintenanceReport::Reason::None, -1 );
     }
 
     // -----------------------------------------------------------------------
@@ -383,23 +420,15 @@ class Solver
 
             // If the topology changed the existing comm_plan is invalid.
             // Fall back to the full topology-change path so it is rebuilt.
-            bool topology_changed = ( _builder.cells().size() != old_keys.size() );
-            if ( !topology_changed )
-            {
-                for ( const auto& c : _builder.cells() )
-                {
-                    if ( old_keys.find( c.key ) == old_keys.end() )
-                    {
-                        topology_changed = true;
-                        break;
-                    }
-                }
-            }
+            const long long k_changed = _count_key_changes( old_keys );
 
-            if ( topology_changed )
+            if ( k_changed > 0 )
             {
                 _finish_topology_change<PositionIdx>( particles );
                 result = RedistributeResult{ 0, 0, _num_local };
+                _fill_report( MaintenanceAction::Rebalance,
+                              MaintenanceReport::Reason::KeysChanged,
+                              k_changed );
             }
             else
             {
@@ -408,6 +437,8 @@ class Solver
                                                       _num_local ); }
                 _num_local = _partitioner.num_local_particles();
                 _finish_topology_stable<PositionIdx>( particles );
+                _fill_report( MaintenanceAction::Migrate,
+                              MaintenanceReport::Reason::None, 0 );
             }
         } // TIMER_MIGRATE_TOTAL destructs here
         CANOPY_PRINT_MIGRATE_TIMERS( _comm );
@@ -438,6 +469,8 @@ class Solver
               _builder.build( positions, _num_local ); }
             _finish_topology_change<PositionIdx>( particles );
         } // TIMER_REBALANCE_TOTAL destructs here
+        _fill_report( MaintenanceAction::Rebalance,
+                      MaintenanceReport::Reason::None, -1 );
         CANOPY_PRINT_REBALANCE_TIMERS( _comm );
         CANOPY_PRINT_COMMPLAN_TIMERS( _comm );
     }
@@ -453,6 +486,8 @@ class Solver
     void rebuild( AoSoA& particles )
     {
         _full_setup<PositionIdx, ChargeIdx>( particles, _num_local );
+        _fill_report( MaintenanceAction::Rebuild,
+                      MaintenanceReport::Reason::None, -1 );
     }
 
     // -----------------------------------------------------------------------
@@ -491,6 +526,8 @@ class Solver
             if ( escaped )
             {
                 _full_setup<PositionIdx, ChargeIdx>( particles, _num_local );
+                _fill_report( MaintenanceAction::Rebuild,
+                              MaintenanceReport::Reason::Escaped, -1 );
 #if defined( CANOPY_ENABLE_PROFILING )
                 {
                     int _diag_rank = 0;
@@ -525,25 +562,18 @@ class Solver
             _builder.build( positions, _num_local );
         }
 
-        // Counting variant of the topology comparison: walk all new cells (no
-        // early break) and tally cells present in new but missing from old.
-        // Derive the symmetric difference and N_total for the diagnostic
-        // [[canopy-auto-maintain-investigation]]. Same big-O as the previous
-        // early-exit loop (one hash lookup per new cell); only the early-out
-        // is removed.
-        const size_t n_new = _builder.cells().size();
-        const size_t n_old = old_keys.size();
-        size_t k_in_new_not_old = 0;
+        // Size of the symmetric difference of the two key sets; N_total, the
+        // larger set's size, is for the diagnostic line.
+        long long k_changed_ll = 0;
         {
             CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_MAINT_KEY_DIFF );
-            for ( const auto& c : _builder.cells() )
-                if ( old_keys.find( c.key ) == old_keys.end() )
-                    ++k_in_new_not_old;
+            k_changed_ll = _count_key_changes( old_keys );
         }
-        const size_t matched = n_new - k_in_new_not_old;
-        const size_t k_changed = ( n_new - matched ) + ( n_old - matched );
+        const size_t k_changed = static_cast<size_t>( k_changed_ll );
         const bool topology_changed = ( k_changed > 0 );
 #if defined( CANOPY_ENABLE_PROFILING )
+        const size_t n_new = _builder.cells().size();
+        const size_t n_old = old_keys.size();
         const size_t N_total = ( n_new > n_old ) ? n_new : n_old;
 #endif
 
@@ -552,6 +582,9 @@ class Solver
             // 2) Topology changed ⇒ full rebalance (repartition + comm_plan
             //    rebuild + setups). _builder.build() already happened above.
             _finish_topology_change<PositionIdx>( particles );
+            _fill_report( MaintenanceAction::Rebalance,
+                          MaintenanceReport::Reason::KeysChanged,
+                          k_changed_ll );
 #if defined( CANOPY_ENABLE_PROFILING )
             {
                 int _diag_rank = 0;
@@ -577,6 +610,8 @@ class Solver
         }
         _num_local = _partitioner.num_local_particles();
         _finish_topology_stable<PositionIdx>( particles );
+        _fill_report( MaintenanceAction::Migrate,
+                      MaintenanceReport::Reason::None, 0 );
 #if defined( CANOPY_ENABLE_PROFILING )
         {
             int _diag_rank = 0;
@@ -598,6 +633,10 @@ class Solver
     // -----------------------------------------------------------------------
     int num_local_particles() const { return _num_local; }
 
+    // Report of the last setup(), migrate(), rebalance(), rebuild() or
+    // auto_maintain(). Identical on every rank.
+    const MaintenanceReport& last_maintenance() const { return _report; }
+
     const potential_view_type& potential() const { return _potential; }
     const gradient_view_type& gradient() const { return _gradient; }
 
@@ -611,6 +650,57 @@ class Solver
     const comm_plan_type& comm_plan() const { return _comm_plan; }
 
   private:
+    // Size of the symmetric difference between `old_keys` and the current
+    // cell-key set. One hash lookup per current cell.
+    long long
+    _count_key_changes( const std::unordered_set<MortonKey>& old_keys ) const
+    {
+        const long long n_new =
+            static_cast<long long>( _builder.cells().size() );
+        const long long n_old = static_cast<long long>( old_keys.size() );
+        long long in_new_not_old = 0;
+        for ( const auto& c : _builder.cells() )
+            if ( old_keys.find( c.key ) == old_keys.end() )
+                ++in_new_not_old;
+        const long long matched = n_new - in_new_not_old;
+        return ( n_new - matched ) + ( n_old - matched );
+    }
+
+    // Fill _report from the current tree and particle counts. Collective:
+    // one MPI_Allreduce of the local particle count.
+    void _fill_report( MaintenanceAction action,
+                       typename MaintenanceReport::Reason reason,
+                       long long keys_changed )
+    {
+        MaintenanceReport r;
+        r.action = action;
+        r.reason = reason;
+        r.keys_changed = keys_changed;
+        long long n_global = 0;
+        for ( const auto& c : _builder.cells() )
+        {
+            ++r.num_cells;
+            if ( !c.is_leaf )
+                continue;
+            ++r.num_leaves;
+            if ( c.global_count == 0 )
+                ++r.num_empty_leaves;
+            if ( c.global_count > r.max_leaf_count )
+                r.max_leaf_count = c.global_count;
+            n_global += c.global_count;
+        }
+        int nprocs = 1;
+        MPI_Comm_size( _comm, &nprocs );
+        int max_local = 0;
+        MPI_Allreduce( &_num_local, &max_local, 1, MPI_INT, MPI_MAX, _comm );
+        r.rank_imbalance =
+            n_global > 0 ? static_cast<double>( max_local ) * nprocs /
+                                   static_cast<double>( n_global ) -
+                               1.0
+                         : 0.0;
+        _report = r;
+    }
+
     // -----------------------------------------------------------------------
     // _full_setup: shared body for setup() and rebuild()
     // -----------------------------------------------------------------------
@@ -793,6 +883,8 @@ class Solver
     p2p_type _p2p;
 
     int _num_local;
+
+    MaintenanceReport _report;
 
     // Softening configuration. _softening_input < 0 selects distribution-based
     // auto-softening (computed once in _full_setup); >= 0 is an explicit value.
