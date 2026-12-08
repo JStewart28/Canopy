@@ -1005,3 +1005,62 @@ into `/tmp`. Its five warnings all predate T4:
   `_cell_lookup`, so `rebin` is correct on a balanced tree too. The
   balance-with-complete-octants refusal (`## T2 review` finding 3) is still
   T5's.
+
+## T4 review
+
+**Verdict:** Passed
+**Reviewed:** `98d1603^..98d1603`
+**Evidence:** implementing session's jobs, output read.
+
+- `f3pmD44CnQ7H` (`scripts/tuolumne/run_ctest_cheap_t4_serial.flux`, output
+  `build-tuolumne/canopy-ctest-cheap-t4-serial.f3pmD44CnQ7H.log`, kept
+  `ctest-cheap-t4-serial.f3pmD44CnQ7H.LastTest.log`): COMPLETED, rc 0, queue
+  wait 1 s, run time 1.2 min. Echoes HEAD `98d1603`; the binary's mtime
+  (11:08:12) follows the commit (11:07:28), and the only later commit
+  (`b42a10b`) touches `tasks/` only. 6/6
+  `^Canopy_Test_TreeBuilder_MPI_SERIAL_np_[1-6]$` passed, with
+  `rebinUnmoved`, `rebinDisplaced` and `rebinStrays` OK at every rank count.
+- `f3pmDhjW1mfd` (`run_ctest_cheap_t4_hip.flux`, output
+  `build-tuolumne/canopy-ctest-cheap-t4-hip.f3pmDhjW1mfd.log`, kept
+  `ctest-cheap-t4-hip.f3pmDhjW1mfd.LastTest.log`): COMPLETED, rc 0, queue wait
+  under 1 s, run time 50 s, HEAD `98d1603`; 4/4 HIP np 1–4 passed, the same
+  three cases OK.
+
+Both directions, from the `[t4-rebin]` lines: unmoved, on both draws with and
+without complete octants, `key_differ 0`, `cell_differ 0`, `strays 0`, and
+`max_leaf_count` equal to `build()`'s largest leaf and the brute force.
+Displaced by 0.1 of the finest leaf width with complete octants, `strays 0`
+while 48–422 particles change leaf, and `max_leaf_count` equals the
+brute-force maximum. Without complete octants, a particle moved into a pruned
+child strays on every rank: `strays` equals np at 1–6 SERIAL and 1–4 HIP, and
+its key is `ROOT_KEY`. The HIP lines equal the SERIAL lines. The Met. paragraph
+agrees with every output.
+
+Reading: the descent is one `KOKKOS_LAMBDA` `parallel_reduce` that captures
+local View copies and the `int root`; `which_octant` is a static
+`KOKKOS_INLINE_FUNCTION` and `child_key` a free one, so no `this` is captured,
+and the `>=` tie rule is `build()`'s. The only host transfer in `rebin` is the
+per-cell count mirror (`create_mirror_view_and_copy`, which fences, after an
+explicit `Kokkos::fence()`), handed to one `MPI_Allreduce` over the dense
+array indexed by the replicated cell list, then the strays `MPI_Allreduce`.
+The only early exit (`std::logic_error` when the mirrors are invalid) depends
+on replicated state, so every rank makes both collectives in the same order.
+The mirrors are labelled members allocated in `build()` and reused. The
+reverse pass that sums children into parents relies on ascending key order,
+which the log records. Every touched file is in **Fill in** or is a criterion
+run script, as in T1–T3. **Removes** is nothing; the diff deleted no call
+site, and `update()` and `reassign_all_particle_keys` keep their callers. The
+prompt file `tasks/cheap-maintain_T4.md` is gone.
+
+Mechanical pass (`review_checks.py`): K4 (21) are the mirror fill in
+`build_rebin_mirrors()` (once per `build()`, by design), the count reset and
+mirror in `rebin`, and host copies in the new tests; dismissed. M3 (2) are the
+fenced host count mirror and the brute force's `std::vector` buffers;
+dismissed.
+
+1. [nit] `src/Canopy_Profiling.hpp:186`: the comment on `TIMER_MAINT_REBIN`
+   names `MaintainPolicy::AdmissibleTopology`, which T5 has not yet added.
+   T5 makes it true; if T5 changes the name, update the comment there.
+   Accepted.
+
+**Affects:** none
