@@ -197,6 +197,11 @@ struct FmmConfig
     // are redistributed to the current owners, max over ranks of (local
     // particle count / mean) - 1 exceeds this. Dimensionless, >= 0.
     double rebalance_imbalance_tolerance = 0.10;
+
+    // Which pairs naming an empty leaf the communication plan keeps; see
+    // EmptyLeafPairs. NearOccupied drops every pair that names an empty leaf
+    // touching no occupied leaf, and requires complete_octants.
+    EmptyLeafPairs empty_leaf_pairs = EmptyLeafPairs::All;
 };
 
 // ============================================================================
@@ -365,6 +370,7 @@ class Solver
 
         // How the communication plan is built; routed the same way.
         _comm_plan.set_indexed_build( cfg.indexed_comm_plan );
+        _comm_plan.set_empty_leaf_pairs( cfg.empty_leaf_pairs );
 
         // How stage 3 of the interaction-list build de-duplicates M2L keys.
         _downward.set_dense_key_classify( cfg.dense_key_classify );

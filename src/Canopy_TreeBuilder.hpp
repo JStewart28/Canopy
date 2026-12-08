@@ -125,6 +125,49 @@ struct CellInfo
     bool is_leaf;
 };
 
+// Calls f( neighbour ) for every leaf at the same or a shallower depth than
+// `leaf` that touches it by a face, an edge or a corner (closed cubes), on
+// the integer lattice of key_to_lattice. `lookup( key )` returns the cell
+// with that key, or nullptr. A neighbour reached through more than one of
+// the 26 offsets is passed once per offset, so f must be idempotent.
+// Touching leaves deeper than `leaf` are found from their side.
+template <class Lookup, class F>
+void for_each_touching_leaf( const CellInfo& leaf, Lookup&& lookup, F&& f )
+{
+    uint64_t a[3];
+    key_to_lattice( leaf.key, leaf.depth, a );
+    const int64_t side = int64_t( 1 ) << leaf.depth;
+    for ( int dx = -1; dx <= 1; ++dx )
+        for ( int dy = -1; dy <= 1; ++dy )
+            for ( int dz = -1; dz <= 1; ++dz )
+            {
+                if ( dx == 0 && dy == 0 && dz == 0 )
+                    continue;
+                const int64_t n[3] = { int64_t( a[0] ) + dx,
+                                       int64_t( a[1] ) + dy,
+                                       int64_t( a[2] ) + dz };
+                if ( n[0] < 0 || n[1] < 0 || n[2] < 0 || n[0] >= side ||
+                     n[1] >= side || n[2] >= side )
+                    continue;
+                // The first existing cell up the touching cell's ancestry: a
+                // leaf is the neighbour; an internal cell means deeper
+                // neighbours (found from their side) or empty space.
+                for ( int d = leaf.depth; d >= 0; --d )
+                {
+                    const int s = leaf.depth - d;
+                    const uint64_t up[3] = { uint64_t( n[0] ) >> s,
+                                             uint64_t( n[1] ) >> s,
+                                             uint64_t( n[2] ) >> s };
+                    const CellInfo* nb = lookup( lattice_to_key( up, d ) );
+                    if ( !nb )
+                        continue;
+                    if ( nb->is_leaf )
+                        f( *nb );
+                    break;
+                }
+            }
+}
+
 // ============================================================================
 // RebinResult — returned by TreeBuilder::rebin(); both values are global
 // ============================================================================
@@ -1237,46 +1280,22 @@ void TreeBuilder<MemorySpace, ExecutionSpace>::balance(
         // The cell list is identical on every rank, so is this set, and
         // every rank refines, stops or throws together.
         std::unordered_set<MortonKey> marked;
+        auto lookup = [&]( MortonKey k ) -> const CellInfo*
+        {
+            auto it = _cell_lookup.find( k );
+            return it == _cell_lookup.end() ? nullptr : &_cells[it->second];
+        };
         for ( const auto& ci : _cells )
         {
             if ( !ci.is_leaf )
                 continue;
-            uint64_t a[3];
-            key_to_lattice( ci.key, ci.depth, a );
-            const int64_t side = int64_t( 1 ) << ci.depth;
-            for ( int dx = -1; dx <= 1; ++dx )
-                for ( int dy = -1; dy <= 1; ++dy )
-                    for ( int dz = -1; dz <= 1; ++dz )
-                    {
-                        if ( dx == 0 && dy == 0 && dz == 0 )
-                            continue;
-                        const int64_t n[3] = { int64_t( a[0] ) + dx,
-                                               int64_t( a[1] ) + dy,
-                                               int64_t( a[2] ) + dz };
-                        if ( n[0] < 0 || n[1] < 0 || n[2] < 0 ||
-                             n[0] >= side || n[1] >= side || n[2] >= side )
-                            continue;
-                        // The first existing cell up the touching cell's
-                        // ancestry: a leaf is the neighbour; an internal cell
-                        // means deeper neighbours (found from their side) or
-                        // empty space.
-                        for ( int d = ci.depth; d >= 0; --d )
-                        {
-                            const int s = ci.depth - d;
-                            const uint64_t up[3] = { uint64_t( n[0] ) >> s,
-                                                     uint64_t( n[1] ) >> s,
-                                                     uint64_t( n[2] ) >> s };
-                            auto it =
-                                _cell_lookup.find( lattice_to_key( up, d ) );
-                            if ( it == _cell_lookup.end() )
-                                continue;
-                            const CellInfo& nb = _cells[it->second];
-                            if ( nb.is_leaf &&
-                                 ci.depth - d > _balance_max_level_delta )
-                                marked.insert( nb.key );
-                            break;
-                        }
-                    }
+            for_each_touching_leaf(
+                ci, lookup,
+                [&]( const CellInfo& nb )
+                {
+                    if ( ci.depth - nb.depth > _balance_max_level_delta )
+                        marked.insert( nb.key );
+                } );
         }
 
         std::vector<MortonKey> to_refine;

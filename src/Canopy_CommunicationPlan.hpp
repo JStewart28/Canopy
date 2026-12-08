@@ -134,6 +134,21 @@ struct P2PPlan
 };
 
 // ============================================================================
+// EmptyLeafPairs — which pairs naming an empty leaf the plan's traversal keeps.
+//
+//   All           Every cell is live; the plan has every pair.
+//   NearOccupied  Live cells are the occupied leaves, the empty leaves that
+//                 touch an occupied leaf (face, edge or corner), and every
+//                 internal cell with a live child. No pair names a cell
+//                 outside that set.
+// ============================================================================
+enum class EmptyLeafPairs
+{
+    All,
+    NearOccupied
+};
+
+// ============================================================================
 // CommunicationPlan
 //
 // Precomputes and stores persistent communication plans for all four
@@ -202,6 +217,11 @@ class CommunicationPlan
     // selects cost only. Off is the hash-driven build.
     void set_indexed_build( bool on ) { _indexed_build = on; }
     bool indexed_build() const { return _indexed_build; }
+
+    // Which pairs naming an empty leaf the next build() keeps; see
+    // EmptyLeafPairs.
+    void set_empty_leaf_pairs( EmptyLeafPairs mode ) { _empty_leaf_pairs = mode; }
+    EmptyLeafPairs empty_leaf_pairs() const { return _empty_leaf_pairs; }
 
     // -----------------------------------------------------------------------
     // build()
@@ -281,6 +301,7 @@ class CommunicationPlan
     // passed to build(); a key that appears more than once maps to its last
     // occurrence, as _cell_map does.
     bool _indexed_build = true;
+    EmptyLeafPairs _empty_leaf_pairs = EmptyLeafPairs::All;
     std::unordered_map<MortonKey, int> _key_to_idx;
     std::vector<int> _child_idx;   // 8 per cell, -1 where absent
     std::vector<int> _parent_idx;  // -1 for the root and unreachable cells
