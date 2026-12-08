@@ -837,3 +837,171 @@ T2. The `tasks/cheap-maintain.md` line corrections in `beaf426` are logged in
    it"). Reflow those lines when a later task edits them. Accepted.
 
 **Affects:** none
+
+## T4
+
+**Commits:** `98d1603` (`TreeBuilder::rebin`, `RebinResult`, the device
+mirrors, `TIMER_MAINT_REBIN`, the three `TreeBuilder` cases, job scripts);
+this section and the design doc's T4 status in the commit that follows.
+
+**Jobs:**
+
+- `f3pmD44CnQ7H`: `scripts/tuolumne/run_ctest_cheap_t4_serial.flux`, HEAD
+  `98d1603`, clean `src`/`examples`/`tests`. Output
+  `build-tuolumne/canopy-ctest-cheap-t4-serial.f3pmD44CnQ7H.log`, kept
+  `build-tuolumne/ctest-cheap-t4-serial.f3pmD44CnQ7H.LastTest.log`. rc 0,
+  6/6 passed, 1.2 min. This is the SERIAL half, with both directions: the
+  unmoved and displaced cases (`strays 0`) and the strays case
+  (`strays == np`).
+- `f3pmDhjW1mfd`: `scripts/tuolumne/run_ctest_cheap_t4_hip.flux`, HEAD
+  `98d1603`, clean tree. Output
+  `build-tuolumne/canopy-ctest-cheap-t4-hip.f3pmDhjW1mfd.log`, kept
+  `build-tuolumne/ctest-cheap-t4-hip.f3pmDhjW1mfd.LastTest.log`. rc 0, 4/4
+  passed, 50 s. This is the HIP half, with the same directions.
+
+The two jobs ran one after the other. Both binaries were built from clean
+objects at `98d1603` (the md5s and mtimes are echoed in each output).
+
+**Decisions made before this session** (from the T4 prompt):
+
+- `struct RebinResult { long long strays; int max_leaf_count; }` sits at
+  namespace scope beside `CellInfo`, so `Solver` can name it without the
+  builder's template arguments.
+- The child table is filled by key lookup (`child_key(k, oct)` in
+  `_cell_lookup`), indexed by octant, with −1 where the child does not exist.
+  It does not reuse `UpwardSweep::_d_cell_children`, whose slots equal octants
+  only on a complete, unbalanced tree. Built this way, the table is right for
+  any tree.
+- The device mirrors (centre, half-width, `is_leaf`, child table, per-cell
+  count) are labelled member Views, rebuilt at the very end of `build()`,
+  after `balance()`. `rebin` throws `std::logic_error` if no `build()` has
+  run, or if `update()` has changed the cell list since the last `build()`.
+  `Solver` never calls `update()`.
+- A particle outside the closed root cube is a stray, checked before the
+  descent. A particle that reaches an internal cell with no child in its
+  octant is a stray. A stray's key is `ROOT_KEY`, and it counts in no cell.
+- Per-cell local counts use `Kokkos::atomic_add` on the device, then a fence,
+  a host mirror and one `MPI_Allreduce` over the dense array indexed by the
+  replicated cell list. Each internal cell's `global_count` is the sum of its
+  children's, from one reverse host pass over the cells (O(cells)). `strays`
+  is a second `MPI_Allreduce` (`MPI_LONG_LONG`). `max_leaf_count` is computed
+  on the host from the reduced counts.
+- `_particle_keys` is resized to `num_local_particles` when its extent
+  differs.
+- `rebin` does not time itself. T5 wraps the call in `Solver` with
+  `TIMER_MAINT_REBIN`.
+
+**Decisions made in this session:**
+
+- The descent builds each particle's key as it goes (`key = child_key(key,
+  oct)`), so no device copy of the cell keys is needed. The mirrors are the
+  five the prompt names: `_d_cell_center`, `_d_cell_half_width`,
+  `_d_cell_is_leaf` (`int`), `_d_cell_children` (`int*[8]`) and
+  `_d_cell_count`, labelled `TreeBuilder::rebin_cell_*`. A private
+  `build_rebin_mirrors()` fills them, and is called after `_tree_valid = true`
+  at the end of `build()`. Nothing else in `build()` changed.
+- The flag is `_rebin_mirrors_valid` (default `false`). `build_rebin_mirrors()`
+  sets it. `update()` clears it at step 4, just before
+  `reassign_all_particle_keys`, which is the first point where `update()` can
+  change the cell list. An `update()` that returns earlier (no particle left
+  its leaf), or that calls `build()`, leaves the mirrors valid, and they are
+  then correct.
+- The root's index comes from `_cell_lookup`. An empty tree (no particles
+  anywhere) has no root, and every particle there would be a stray.
+- The internal-cell pass sets every cell to its reduced count (0 for internal
+  cells), then walks the cells in reverse and adds each non-root cell into its
+  parent (`_cell_lookup.at(parent_key)`). This relies on `_cells` being in
+  ascending key order, which `build()` and `balance()` both guarantee.
+- Tests, all at `max_depth` 10 with `draw_tol` and balance off, on both
+  `CompleteOctantsTest` draws:
+  - `TreeBuilder.rebinUnmoved`: with and without complete octants. Keys are
+    compared element for element against a host copy of `build()`'s keys (a
+    `deep_copy` into a separate View, because `rebin` reuses the key View
+    when the extent matches, and on SERIAL `create_mirror_view_and_copy`
+    would alias it). Also checked: every cell's key and `global_count`,
+    `strays == 0`, and `max_leaf_count` against both `build()`'s largest leaf
+    and the brute force.
+  - `TreeBuilder.rebinDisplaced`: complete octants. Each particle moves
+    0.1 × (2 × the smallest leaf half-width) along a unit vector from
+    `mt19937(4242 + 7919·rank + draw)`. Asserts `strays == 0` (from both
+    `rebin` and the brute force), every key and every leaf count equal to the
+    brute force, `max_leaf_count` equal to the brute-force maximum, and the
+    root's `global_count` equal to the global particle count.
+  - `TreeBuilder.rebinStrays`: no complete octants. It takes the first
+    internal cell in list order with a missing child and moves local particle
+    0 on every rank to that child's centre (`child_center`). Asserts
+    `strays == nprocs`, the moved particle's key is `ROOT_KEY`, and the other
+    keys, the leaf counts and the maximum match the brute force.
+  - The brute force (`RebinTest::brute_force`) is a host descent over its own
+    key→index map with `which_octant` and the same closed-cube test. It
+    all-reduces its counts, so it is independent of `rebin`'s device tables.
+- `tests/tstTreeBuilder.hpp`: the header of `testCompleteOctantsOffDirection`
+  now reads "the cell list has no empty cell" (`## T2 review` nit 1).
+  `src/Canopy_Solver.hpp:164` is left for T5.
+
+**Signatures added:** `struct RebinResult { long long strays; int
+max_leaf_count; }` (namespace `Canopy`);
+`template <class PositionType> RebinResult TreeBuilder::rebin( PositionType
+positions, int num_local_particles )` (public, collective); private
+`TreeBuilder::build_rebin_mirrors()`; private members `_d_cell_center`,
+`_d_cell_half_width`, `_d_cell_is_leaf`, `_d_cell_children`, `_d_cell_count`
+and `_rebin_mirrors_valid`; `Canopy::Profiling::TIMER_MAINT_REBIN =
+"maint_rebin"`. No existing signature changed.
+
+**Removes:** nothing. `update()` keeps its callers
+(`examples/01_development/development.cpp:235`, `tests/tstTreeBuilder.hpp:230`),
+and `reassign_all_particle_keys` is still called by `update()`.
+
+**Bugs only running revealed:** none. Both jobs passed on the first
+submission.
+
+**Results** (`[t4-rebin]`, identical on SERIAL and HIP at np 1–4):
+
+```
+                          np1   np2   np3   np4   np5   np6
+unmoved  max (draw 0)      31    32    32    32    32    32   = build max = brute max, both flags
+unmoved  max (draw 1)       8     8     8     8     8     8
+displaced changed_leaf d0  48   141   241   339   422   265
+displaced changed_leaf d1 134   156   114   123   119   150
+displaced max d0 / d1    31/8  34/9  33/9  33/9  33/9  33/9   = brute max; strays 0
+strays (no complete)        1     2     3     4     5     6   = np, both draws
+```
+
+The displacement was 9.37e-4 on draw 0 (4.69e-4 at np 6, where the tree is
+one level deeper) and 2.26–2.34e-4 on draw 1. After displacement a leaf can
+hold more than `ncrit` (34 > 32 at np 2). That is the occupancy that T5's
+`max_leaf_occupancy_factor` bounds.
+
+**Doc corrections** (cosmetic, in `tasks/cheap-maintain.md`):
+`src/Canopy_TreeBuilder.hpp` citations moved by T4's additions, and some had
+already drifted. `which_octant` is now `:466-478` (T4 Reference). The
+`update()` call is at `tests/tstTreeBuilder.hpp:230` (T4 Removes). The
+refinement loop is `:938-1018`, with the drop at `:956` (Problem and Current
+state). The root centre is `:818-820`, `update()` `:1492`, `needs_rebuild`
+`:1457`, and `reassign_all_particle_keys` `:585-681` (Conventions). The
+pruned-child branch is `:647-667` (Current state). T2's own Reference
+(`:750-1000`) is left as written for T2's DONE entry.
+
+**Build:** `make -j 16 Canopy_Test_TreeBuilder_MPI_SERIAL
+Canopy_Test_TreeBuilder_MPI_HIP` in `build-tuolumne/`, without `spack env
+activate` (blocked in the loop), as in T2 and T3. Both object files were then
+deleted and the two targets rebuilt before the jobs. I compiled
+`tstTreeBuilder_SERIAL.cpp` once with the build's flags plus `-Wall -Wextra`
+into `/tmp`. Its five warnings all predate T4:
+`Canopy_CommunicationPlan.hpp:1429`, `Canopy_DownwardSweep.hpp:3411`,
+`Canopy_TreeBuilder.hpp:269` (`-Wreorder-ctor`, formerly `:245`) and `:499`
+(unused `inf`, formerly `:464`), and `tests/tstTreeBuilder.hpp:479`.
+
+**Affects:**
+
+- T5: call `rebin( positions, num_local )` on every rank, including ranks with
+  0 local particles. It makes two `MPI_Allreduce`s. Both `RebinResult` fields
+  are global, so a branch on them is rank-uniform. `rebin` overwrites every
+  cell's `global_count` and `particle_keys()`, so a branch that rejects the
+  kept tree must run a fresh `build()` before anything reads them. `rebin`
+  throws if `update()` has run since the last `build()`. Wrap the call in
+  `TIMER_MAINT_REBIN`. After `redistribute` changes the local count, call
+  `rebin` again; it resizes `particle_keys()`. The child table follows
+  `_cell_lookup`, so `rebin` is correct on a balanced tree too. The
+  balance-with-complete-octants refusal (`## T2 review` finding 3) is still
+  T5's.

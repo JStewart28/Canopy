@@ -19,7 +19,7 @@ before each solve:
 
 `build()` has no memory of the previous tree. It refines from the root while a
 cell's **global** count exceeds `ncrit`, and drops empty octants
-(`src/Canopy_TreeBuilder.hpp:903-932`, the drop at `:907`). So the key set
+(`src/Canopy_TreeBuilder.hpp:938-1018`, the drop at `:956`). So the key set
 changes whenever any one of these happens anywhere in the tree:
 
 - a leaf crosses `ncrit`;
@@ -105,7 +105,7 @@ next step's start returns to the second's. Exact-topology comparison pays a
 full Rebalance for changes that reverse within the step.
 
 The root's half-width is fixed by quantization, but its **centre** is the
-bounding-box midpoint at every build (`src/Canopy_TreeBuilder.hpp:771-773`)
+bounding-box midpoint at every build (`src/Canopy_TreeBuilder.hpp:818-820`)
 and drifts 1.85e-5 per level (0.019 of the finest cell width). **This drift is
 not the cause.** With the centre frozen at the first level, `k_changed` per
 level pair rises to 107–205, because a centre that tracks the particles moves
@@ -170,7 +170,7 @@ ceiling minus the extra cost of the empty leaves, which T2 measures.
   interaction-list build").
 - Making the sweep setups (`maint_sweep_setup`) cheaper; they still run after
   every maintenance.
-- `TreeBuilder::update()` (`src/Canopy_TreeBuilder.hpp:1281`): splits, merges
+- `TreeBuilder::update()` (`src/Canopy_TreeBuilder.hpp:1492`): splits, merges
   and new leaves all change the topology, so it does not give a stable one. It
   stays unused by `Solver`.
 - Tree balancing (`tree_balance_max_level_delta`), the MAC, the expansion
@@ -191,7 +191,7 @@ topology-dependent rebuild while it is kept.**
 
 `auto_maintain` under `AdmissibleTopology` checks, in this order:
 
-1. **Escape.** `needs_rebuild` (`src/Canopy_TreeBuilder.hpp:1246`) → Rebuild,
+1. **Escape.** `needs_rebuild` (`src/Canopy_TreeBuilder.hpp:1457`) → Rebuild,
    exactly as today.
 2. **Re-bin.** `TreeBuilder::rebin` (T4) descends each particle from the root
    through the existing cells, on the device. It returns the global count of
@@ -289,7 +289,7 @@ replay driver read the report instead.
 | Policy and topology tags are `enum class` (`MaintainPolicy`, `TopologyChange`, `MaintenanceReport::Reason`), never `bool` parameters | Readable call sites; no swapped-bool bugs | by reading the diff's signatures |
 | Invalid configuration throws `std::invalid_argument` from the `Solver` or `TreeBuilder` constructor, naming the field: `AdmissibleTopology` without `complete_octants`, `max_leaf_occupancy_factor <= 1`, a negative `rebalance_imbalance_tolerance` | Fail loudly; a policy that silently degrades to Rebalance every evaluation looks like it works | a test per refusal (T2, T5) |
 | With every new field at its default, the tree, the actions and the solve are identical to today's | Existing users and the pinned test bounds | T2's and T5's off-direction checks: cell list equal key for key, `MultiSolve` passes unchanged |
-| `rebin` runs on the execution space: device descent over device copies of the cell arrays, no per-particle host loop | `reassign_all_particle_keys` is a host walk (`src/Canopy_TreeBuilder.hpp:560-625`); a host O(N · depth) loop per evaluation would eat the saving | `grep -n 'HostSpace\|create_mirror' ` in the `rebin` body shows only the per-leaf count reduction |
+| `rebin` runs on the execution space: device descent over device copies of the cell arrays, no per-particle host loop | `reassign_all_particle_keys` is a host walk (`src/Canopy_TreeBuilder.hpp:585-681`); a host O(N · depth) loop per evaluation would eat the saving | `grep -n 'HostSpace\|create_mirror' ` in the `rebin` body shows only the per-leaf count reduction |
 | Every rank makes every collective in `auto_maintain` and `rebin` in the same order; each admissibility decision is made from all-reduced values, so every rank takes the same branch | A rank-local branch around a collective deadlocks at rank counts the tests may miss | by reading; tests at np 1–6 |
 | Leaf global counts after `rebin` come from one `MPI_Allreduce` over a dense per-leaf array indexed by the replicated cell list | The cell list is identical on every rank (`src/Canopy_TreePartitioner.hpp:386-389`), so a dense index needs no key exchange | by reading |
 | Kernels use `KOKKOS_LAMBDA` and capture locals, never `this` | Implicit `this` faults on HIP | `grep -n 'KOKKOS_LAMBDA\|KOKKOS_CLASS_LAMBDA'` in the diff; HIP test run |
@@ -327,11 +327,11 @@ replay driver read the report instead.
 
 - `auto_maintain` rebalances on any key change. On the recorded trajectory that
   is every evaluation (Problem).
-- `build()` drops empty octants (`src/Canopy_TreeBuilder.hpp:907`). Nothing in
+- `build()` drops empty octants (`src/Canopy_TreeBuilder.hpp:956`). Nothing in
   the tree is empty.
 - `TreeBuilder::update()` and `reassign_all_particle_keys` exist. They are host
   code, and `update()` creates new leaves for particles in pruned octants
-  (`:596-617`). `Solver` uses neither.
+  (`:647-667`). `Solver` uses neither.
 - `DownwardSweep::setup` always discards the device interaction list
   (`src/Canopy_DownwardSweep.hpp:1612-1639`). `interaction_list_build_count()`
   (`:559-562`, incremented at `:3012`) counts rebuilds and is read by
@@ -577,7 +577,7 @@ and 6.3e-15 (gradient), against bounds of 6.8e-9 and 1.9e-5. The `rebalance()`
 that follows raised the count by exactly one at every rank count.
 `DownwardSweepCaching.setupTopologyNoneKeepsList` passed on both backends.
 
-### T4 — `TreeBuilder::rebin`: bin particles into the existing tree on the device — **NOT STARTED**
+### T4 — `TreeBuilder::rebin`: bin particles into the existing tree on the device — **DONE**
 
 **Depends on:** T2.
 
@@ -597,10 +597,10 @@ that follows raised the count by exactly one at every rank count.
 - A `TIMER_MAINT_REBIN` constant in `src/Canopy_Profiling.hpp`.
 
 **Removes:** nothing. `update()` and `reassign_all_particle_keys` keep their
-callers (`examples/01_development`, `tests/tstTreeBuilder.hpp:229`).
+callers (`examples/01_development`, `tests/tstTreeBuilder.hpp:230`).
 
 **Reference:** `which_octant`'s tie rule, `>=` goes to the upper child
-(`src/Canopy_TreeBuilder.hpp:419-431`). The descent must use it so that
+(`src/Canopy_TreeBuilder.hpp:466-478`). The descent must use it so that
 `rebin` and `build` agree on boundary points.
 
 **Exit criterion:** new `TreeBuilder` cases at np 1–6 SERIAL and np 1–4 HIP:
@@ -616,6 +616,23 @@ callers (`examples/01_development`, `tests/tstTreeBuilder.hpp:229`).
   ctest --output-on-failure -R '^Canopy_Test_TreeBuilder_MPI_SERIAL_np_[1-6]$'
   ctest --output-on-failure -R '^Canopy_Test_TreeBuilder_MPI_HIP_np_[1-4]$'
   ```
+
+**Met.** At commit `98d1603`, job `f3pmD44CnQ7H` passed every
+`^Canopy_Test_TreeBuilder_MPI_SERIAL_np_[1-6]$` entry (6/6), and job
+`f3pmDhjW1mfd` passed every `^Canopy_Test_TreeBuilder_MPI_HIP_np_[1-4]$` entry
+(4/4). Both were built from clean objects, and both trees were clean. The new
+cases `rebinUnmoved`, `rebinDisplaced` and `rebinStrays` are OK at every rank
+count, and the `[t4-rebin]` lines are identical on the two backends. Unmoved,
+on both draws with and without complete octants: `key_differ 0`, `cell_differ 0`,
+`strays 0`, and `max_leaf_count` equals both `build()`'s largest leaf and the
+brute-force maximum (31/32 on the clustered draw, 8 on the two-scale draw).
+Displaced by 0.1 of the finest leaf width (2.3e-4 to 9.4e-4), with complete
+octants: `strays 0`, while 48–422 particles changed leaf. `max_leaf_count` is
+31–34 on the clustered draw and 8–9 on the two-scale draw, equal to the
+brute-force maximum every time, and every leaf count and key matched the host
+descent. In the failure direction, without complete octants, `strays` equals
+np at every rank count (1–6 SERIAL, 1–4 HIP), and each moved particle's key
+is `ROOT_KEY`.
 
 ### T5 — `MaintainPolicy::AdmissibleTopology` in `auto_maintain` — **NOT STARTED**
 
