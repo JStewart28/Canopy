@@ -149,7 +149,7 @@ struct BoundingBox
 struct TreeBalanceStats
 {
     long long cells_before = 0; // cell count before the pass
-    long long cells_added = 0;  // occupied cells the pass created
+    long long cells_added = 0;  // cells the pass created
     int passes = 0;             // passes that refined at least one leaf
     long long stuck = 0;        // leaves left unbalanced at the depth limit
 };
@@ -394,9 +394,10 @@ class TreeBuilder
     template <class PositionType>
     void balance( PositionType positions, int num_local_particles );
 
-    // Split each leaf in `leaves` into its occupied children only, counted
-    // over all ranks as build() counts them, and move its particles' keys
-    // to those children.
+    // Split each leaf in `leaves`, counted over all ranks as build() counts
+    // them, and move its particles' keys to its children. Emits the occupied
+    // children only, or with complete_octants all eight, an empty one as a
+    // leaf with global_count 0.
     template <class PositionType>
     void refine_leaves_occupied( const std::vector<MortonKey>& leaves,
                                  PositionType positions,
@@ -422,8 +423,9 @@ class TreeBuilder
     //                       unless tree_balance_max_level_delta is off
     //
     // With complete_octants, every internal cell has all eight children; an
-    // empty child is a leaf with global_count 0 and is never split. The
-    // balancing pass still refines into occupied children only.
+    // empty child is a leaf with global_count 0 and is never split by the
+    // build. The balancing pass keeps complete octants: a leaf it refines
+    // gets all eight children.
     template <class PositionType>
     void build( PositionType positions, int num_local_particles );
 
@@ -1407,7 +1409,7 @@ void TreeBuilder<MemorySpace, ExecutionSpace>::refine_leaves_occupied(
         for ( int oct = 0; oct < 8; ++oct )
         {
             const int g = global_counts[8 * c + oct];
-            if ( g == 0 )
+            if ( g == 0 && !_complete_octants )
                 continue;
             CellInfo child;
             child.key = child_key( parent.key, oct );

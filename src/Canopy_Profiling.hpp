@@ -183,8 +183,10 @@ static constexpr const char* TIMER_MAINT_KEY_SNAPSHOT  = "maint_key_snapshot";
 static constexpr const char* TIMER_MAINT_COMPARE_BUILD = "maint_compare_build";
 static constexpr const char* TIMER_MAINT_KEY_DIFF      = "maint_key_diff";
 static constexpr const char* TIMER_MAINT_SWEEP_SETUP   = "maint_sweep_setup";
-// TreeBuilder::rebin under MaintainPolicy::AdmissibleTopology.
+// MaintainPolicy::AdmissibleTopology: each TreeBuilder::rebin call, and the
+// whole admissibility check (rebin, redistribute, rebin, imbalance).
 static constexpr const char* TIMER_MAINT_REBIN         = "maint_rebin";
+static constexpr const char* TIMER_MAINT_ADMISSIBILITY = "maint_admissibility";
 
 // ---------------------------------------------------------------------------
 // Timer registry — process-local accumulator map, key -> elapsed seconds.

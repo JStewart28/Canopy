@@ -292,6 +292,12 @@ static void print_usage( const char* prog )
         "(default 0.1)\n"
         "  --quantize-root 0|1        quantize_root_half_width (default 1)\n"
         "  --complete-octants 0|1     complete_octants (default 0)\n"
+        "  --maintain-policy exact|admissible\n"
+        "                             maintain_policy (default exact)\n"
+        "  --max-leaf-occupancy-factor F\n"
+        "                             (default 2.0)\n"
+        "  --rebalance-imbalance-tolerance X\n"
+        "                             (default 0.10)\n"
         "  --replication-depth R      (default 3)\n"
         "  --imbalance-tolerance X    ParMETIS imbalance (default 0.10)\n"
         "  --softening E              Plummer softening length "
@@ -334,6 +340,9 @@ int main( int argc, char* argv[] )
             OPT_BBOX_TOL,
             OPT_QUANTIZE,
             OPT_COMPLETE,
+            OPT_POLICY,
+            OPT_OCCUPANCY,
+            OPT_REBAL_IMBALANCE,
             OPT_REPL_DEPTH,
             OPT_IMBALANCE,
             OPT_SOFTENING,
@@ -349,6 +358,11 @@ int main( int argc, char* argv[] )
             { "bbox-tol", required_argument, nullptr, OPT_BBOX_TOL },
             { "quantize-root", required_argument, nullptr, OPT_QUANTIZE },
             { "complete-octants", required_argument, nullptr, OPT_COMPLETE },
+            { "maintain-policy", required_argument, nullptr, OPT_POLICY },
+            { "max-leaf-occupancy-factor", required_argument, nullptr,
+              OPT_OCCUPANCY },
+            { "rebalance-imbalance-tolerance", required_argument, nullptr,
+              OPT_REBAL_IMBALANCE },
             { "replication-depth", required_argument, nullptr, OPT_REPL_DEPTH },
             { "imbalance-tolerance", required_argument, nullptr,
               OPT_IMBALANCE },
@@ -375,6 +389,21 @@ int main( int argc, char* argv[] )
                 break;
             case OPT_COMPLETE:
                 cfg.complete_octants = std::atoi( optarg ) != 0;
+                break;
+            case OPT_POLICY:
+                if ( std::strcmp( optarg, "exact" ) == 0 )
+                    cfg.maintain_policy = Canopy::MaintainPolicy::ExactTopology;
+                else if ( std::strcmp( optarg, "admissible" ) == 0 )
+                    cfg.maintain_policy =
+                        Canopy::MaintainPolicy::AdmissibleTopology;
+                else
+                    bad = true;
+                break;
+            case OPT_OCCUPANCY:
+                cfg.max_leaf_occupancy_factor = std::atof( optarg );
+                break;
+            case OPT_REBAL_IMBALANCE:
+                cfg.rebalance_imbalance_tolerance = std::atof( optarg );
                 break;
             case OPT_REPL_DEPTH:
                 cfg.replication_depth = std::atoi( optarg );
@@ -422,7 +451,8 @@ int main( int argc, char* argv[] )
                 "last=%d dir=%s basis=cartesian_taylor P=%d ncomps=%d "
                 "ncrit=%d max_depth=%d theta=%g bbox_tol=%g "
                 "quantize_root=%d complete_octants=%d tree_balance=off "
-                "replication_depth=%d "
+                "maintain_policy=%s max_leaf_occupancy_factor=%g "
+                "rebalance_imbalance_tolerance=%g replication_depth=%d "
                 "imbalance_tolerance=%g softening=%g "
                 "near_softening_factor=%g m2l_op_count_cap=%d "
                 "exec_space=%s\n",
@@ -430,7 +460,13 @@ int main( int argc, char* argv[] )
                 levels.front().first, levels.back().first, dir.c_str(),
                 P_ORDER, N_COMPS, cfg.ncrit, cfg.max_depth, cfg.mac_theta,
                 bbox_tol, int( cfg.quantize_root_half_width ),
-                int( cfg.complete_octants ), cfg.replication_depth, cfg.imbalance_tolerance, cfg.softening,
+                int( cfg.complete_octants ),
+                cfg.maintain_policy == Canopy::MaintainPolicy::AdmissibleTopology
+                    ? "admissible"
+                    : "exact",
+                cfg.max_leaf_occupancy_factor,
+                cfg.rebalance_imbalance_tolerance, cfg.replication_depth,
+                cfg.imbalance_tolerance, cfg.softening,
                 cfg.near_softening_factor, cfg.m2l_op_count_cap,
                 ExecutionSpace::name() );
             std::fflush( stdout );

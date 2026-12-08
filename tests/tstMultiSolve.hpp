@@ -205,6 +205,21 @@ nearest_separation( const std::vector<double>& pos ) // 3 * N
 template <int Modes>
 struct MaintenanceDispatch;
 
+// Per-step record of a testMultiStepGravity run: element s is the
+// maintenance call after step s's solve. ilist_builds[s] is
+// interaction_list_build_count() after step s's solve; one extra solve
+// after the loop gives ilist_builds[num_steps]. reason is the
+// MaintenanceReport::Reason as an int.
+struct MaintainTrace
+{
+    std::vector<int> action;
+    std::vector<int> reason;
+    std::vector<long long> strays;
+    std::vector<int> max_leaf;
+    std::vector<double> imbalance;
+    std::vector<int> ilist_builds;
+};
+
 template <class Solver, class AoSoA>
 inline typename Solver::MaintenanceAction
 dispatch_maintain( Solver& solver, AoSoA& particles, MultiSolveTest::Mode mode )
@@ -262,9 +277,15 @@ inline void testMultiStepGravity(
     // complete_octants: FmmConfig::complete_octants; when set, rank 0 prints
     //   setup()'s cell, leaf and empty-leaf counts. A tree can have no empty
     //   leaf (every octant of every split cell occupied, e.g. np 2 here).
+    // maintain_policy, max_leaf_occupancy_factor: the FmmConfig fields.
+    // trace: if non-null, filled per step (see MaintainTrace), identically
+    //   on every rank.
     bool clustered = false, double mac_theta_override = 0.0,
     long long* out_max_fallback_total = nullptr,
-    double probe_field_tol = 0.0, bool complete_octants = false )
+    double probe_field_tol = 0.0, bool complete_octants = false,
+    Canopy::MaintainPolicy maintain_policy =
+        Canopy::MaintainPolicy::ExactTopology,
+    double max_leaf_occupancy_factor = 2.0, MaintainTrace* trace = nullptr )
 {
     using namespace MultiSolveTest;
 
@@ -435,6 +456,8 @@ inline void testMultiStepGravity(
     cfg.mac_theta = mac_theta_used;
     cfg.softening = 0.0;
     cfg.complete_octants = complete_octants;
+    cfg.maintain_policy = maintain_policy;
+    cfg.max_leaf_occupancy_factor = max_leaf_occupancy_factor;
     Solver_t solver( MPI_COMM_WORLD, cfg );
     solver.template setup<Position, Charge>( particles,
                                              num_particles_per_rank );
@@ -493,6 +516,9 @@ inline void testMultiStepGravity(
         // FMM solve for current state
         solver.template solve<Position, Charge>( particles,
                                                  /*compute_gradient=*/true );
+        if ( trace )
+            trace->ilist_builds.push_back(
+                solver.downward().interaction_list_build_count() );
 
         // Fallback-count probe. Each rank's downward sweep tracks how many
         // refused pairs it carried through m2l_translate this build;
@@ -794,6 +820,22 @@ inline void testMultiStepGravity(
             prev_action = "Rebuild";
             break;
         }
+        if ( trace )
+        {
+            const auto& r = solver.last_maintenance();
+            trace->action.push_back( static_cast<int>( r.action ) );
+            trace->reason.push_back( static_cast<int>( r.reason ) );
+            trace->strays.push_back( r.strays );
+            trace->max_leaf.push_back( r.max_leaf_count );
+            trace->imbalance.push_back( r.rank_imbalance );
+        }
+    }
+    if ( trace )
+    {
+        solver.template solve<Position, Charge>( particles,
+                                                 /*compute_gradient=*/true );
+        trace->ilist_builds.push_back(
+            solver.downward().interaction_list_build_count() );
     }
 
     if ( out_action_counts )
@@ -1512,6 +1554,175 @@ TEST( MultiSolve, AutoRebalance )
             << " Rebalance=" << counts[1]
             << " Rebuild=" << counts[2] << ")";
     }
+}
+
+//---------------------------------------------------------------------------//
+// Test 4c: MaintainPolicy::AdmissibleTopology on AutoRebalance's
+// configuration with complete_octants. Arm "factor2" (occupancy factor 2.0)
+// must keep the tree at least once: Migrate with reason None and no stray,
+// and interaction_list_build_count() unchanged across each Migrate. Every
+// Rebalance or Rebuild raises the count by one. A particle inside the root
+// box never strays with complete octants, so strays is 0 on every
+// non-Rebuild step. Which steps keep the tree depends on the rank count, so
+// only Migrate > 0 is asserted, not every step. Arm "factor1.0001" is the
+// failure direction: a leaf one particle over ncrit rejects the tree, so
+// Rebalance with reason LeafOccupancy must occur.
+// Both arms gate the far field with the per-step probe at AutoRebalance's
+// 1.9e-6; the trajectory bounds are AutoRebalance's.
+//---------------------------------------------------------------------------//
+inline void testAutoAdmissibleArm( const char* label, double factor,
+                                   MaintainTrace& trace, int counts[3] )
+{
+    testMultiStepGravity( MultiSolveTest::Mode::Auto, label,
+                          /*npp=*/200, /*nsteps=*/8,
+                          /*dt=*/1.0e-3, /*drift_multiplier=*/2.0,
+                          /*ncrit=*/16, /*max_depth=*/6,
+                          /*tree_tol=*/0.3, /*repl_depth=*/2,
+                          // AutoRebalance's trajectory bounds.
+                          /*pos_tol=*/6.4e-3, /*vel_tol=*/3.5e-2, counts,
+                          /*clustered=*/false, /*mac_theta_override=*/0.0,
+                          /*out_max_fallback_total=*/nullptr,
+                          /*probe_field_tol=*/1.9e-6,
+                          /*complete_octants=*/true,
+                          Canopy::MaintainPolicy::AdmissibleTopology, factor,
+                          &trace );
+}
+
+TEST( MultiSolve, AutoAdmissible )
+{
+    using namespace MultiSolveTest;
+    using Solver_t =
+        Solver<TEST_MEMSPACE, TEST_EXECSPACE, double, P_ORDER, /*NComps=*/1>;
+    using Action = Solver_t::MaintenanceAction;
+    using Reason = Solver_t::MaintenanceReport::Reason;
+
+    int rank, nprocs;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+
+    auto describe = [&]( const char* label, const MaintainTrace& t,
+                         const int counts[3] )
+    {
+        if ( rank != 0 )
+            return;
+        std::string seq, builds;
+        for ( std::size_t s = 0; s < t.action.size(); ++s )
+        {
+            seq += std::to_string( t.action[s] ) + ":" +
+                   std::to_string( t.reason[s] ) + ":" +
+                   std::to_string( t.max_leaf[s] ) + " ";
+        }
+        for ( int b : t.ilist_builds )
+            builds += std::to_string( b ) + " ";
+        double max_imb = 0.0;
+        for ( double x : t.imbalance )
+            max_imb = std::max( max_imb, x );
+        std::printf( "[t5-admissible] arm %s nprocs %d migrate %d rebalance "
+                     "%d rebuild %d action:reason:max_leaf [ %s] "
+                     "ilist_builds [ %s] max_imbalance %.4f\n",
+                     label, nprocs, counts[0], counts[1], counts[2],
+                     seq.c_str(), builds.c_str(), max_imb );
+        std::fflush( stdout );
+    };
+
+    // ---- factor 2.0: the tree is kept ----
+    {
+        MaintainTrace t;
+        int counts[3] = { 0, 0, 0 };
+        testAutoAdmissibleArm( "factor2", 2.0, t, counts );
+        describe( "factor2", t, counts );
+        ASSERT_EQ( t.ilist_builds.size(), t.action.size() + 1 );
+        int kept = 0;
+        for ( std::size_t s = 0; s < t.action.size(); ++s )
+        {
+            const int across = t.ilist_builds[s + 1] - t.ilist_builds[s];
+            if ( t.action[s] == static_cast<int>( Action::Migrate ) )
+            {
+                ++kept;
+                EXPECT_EQ( t.reason[s], static_cast<int>( Reason::None ) )
+                    << "step " << s;
+                EXPECT_EQ( across, 0 )
+                    << "step " << s
+                    << ": the build count rose across a kept-tree Migrate";
+            }
+            else
+            {
+                EXPECT_EQ( across, 1 )
+                    << "step " << s << ": a Rebalance or Rebuild did not "
+                                       "rebuild the interaction list once";
+            }
+            if ( t.action[s] != static_cast<int>( Action::Rebuild ) )
+                EXPECT_EQ( t.strays[s], 0 )
+                    << "step " << s << ": a stray with complete octants";
+        }
+        EXPECT_GT( kept, 0 ) << "AdmissibleTopology never kept the tree";
+    }
+
+    // ---- factor 1.0001: the failure direction ----
+    {
+        MaintainTrace t;
+        int counts[3] = { 0, 0, 0 };
+        testAutoAdmissibleArm( "factor1.0001", 1.0001, t, counts );
+        describe( "factor1.0001", t, counts );
+        int occupancy = 0;
+        for ( std::size_t s = 0; s < t.action.size(); ++s )
+            occupancy +=
+                t.action[s] == static_cast<int>( Action::Rebalance ) &&
+                t.reason[s] == static_cast<int>( Reason::LeafOccupancy );
+        EXPECT_GT( occupancy, 0 )
+            << "a factor of 1.0001 never rejected the tree for occupancy";
+    }
+}
+
+// The Solver constructor refuses each invalid AdmissibleTopology setting
+// with std::invalid_argument naming the field.
+inline void expectSolverRefuses( const Canopy::FmmConfig& cfg,
+                                 const std::string& field )
+{
+    using namespace MultiSolveTest;
+    using Solver_t =
+        Solver<TEST_MEMSPACE, TEST_EXECSPACE, double, P_ORDER, /*NComps=*/1>;
+    try
+    {
+        Solver_t solver( MPI_COMM_WORLD, cfg );
+        ADD_FAILURE() << "no exception for " << field;
+    }
+    catch ( const std::invalid_argument& e )
+    {
+        EXPECT_NE( std::string( e.what() ).find( field ), std::string::npos )
+            << e.what();
+    }
+}
+
+inline Canopy::FmmConfig admissibleConfig()
+{
+    Canopy::FmmConfig cfg;
+    cfg.ncrit = 16;
+    cfg.max_depth = 6;
+    cfg.complete_octants = true;
+    cfg.maintain_policy = Canopy::MaintainPolicy::AdmissibleTopology;
+    return cfg;
+}
+
+TEST( MultiSolve, RefuseAdmissibleWithoutCompleteOctants )
+{
+    Canopy::FmmConfig cfg = admissibleConfig();
+    cfg.complete_octants = false;
+    expectSolverRefuses( cfg, "complete_octants" );
+}
+
+TEST( MultiSolve, RefuseOccupancyFactorNotAboveOne )
+{
+    Canopy::FmmConfig cfg = admissibleConfig();
+    cfg.max_leaf_occupancy_factor = 1.0;
+    expectSolverRefuses( cfg, "max_leaf_occupancy_factor" );
+}
+
+TEST( MultiSolve, RefuseNegativeImbalanceTolerance )
+{
+    Canopy::FmmConfig cfg = admissibleConfig();
+    cfg.rebalance_imbalance_tolerance = -0.01;
+    expectSolverRefuses( cfg, "rebalance_imbalance_tolerance" );
 }
 
 //---------------------------------------------------------------------------//
