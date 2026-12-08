@@ -561,3 +561,74 @@ and I fixed it before the commit.
   (filter empty sources from the device CSR, or complete only octants adjacent
   to an occupied leaf). Those are new tasks, and the decision to add them
   belongs before T5/T6.
+
+## T2 review
+
+**Verdict:** Passed
+**Reviewed:** `694c1d2^..fadb48c`
+**Evidence:** implementing session's jobs, output read.
+
+- `f3pkakwe7ueF` (`scripts/tuolumne/run_ctest_cheap_t2_serial.flux`, output
+  `build-tuolumne/canopy-ctest-cheap-t2-serial.f3pkakwe7ueF.log`): COMPLETED,
+  rc 0, queue wait under 1 s, run time 2.3 min. Echoes HEAD `fadb48c` with a
+  clean `src`/`examples`/`tests` tree; 12/12
+  `^Canopy_Test_(TreeBuilder|MultiSolve)_MPI_SERIAL_np_[1-6]$` passed.
+- `f3pkamPE9WjR` (`run_ctest_cheap_t2_hip.flux`, output
+  `build-tuolumne/canopy-ctest-cheap-t2-hip.f3pkamPE9WjR.log`, kept
+  `ctest-cheap-t2-hip.f3pkamPE9WjR.LastTest.log`): COMPLETED, rc 0, queue wait
+  under 1 s, run time 1.5 min, HEAD `fadb48c`; 8/8 HIP np 1–4 passed. The
+  kept log shows `completeOctantsTile`, `completeOctantsOffDirection` and
+  `AutoMaintain_CompleteOctants` run and OK at every rank count, with
+  `[t2-tile]` 14–242 empty leaves per tree and `[t2-multisolve]` 3, 0, 2, 9
+  empty leaves at setup for np 1–4.
+- `f3pkXxBS33ps` (`run_maintain_replay.flux -- --complete-octants 1`): COMPLETED,
+  rc 0, queue wait under 1 s, run time 2.5 min, HEAD `694c1d2` (the later
+  `fadb48c` touches only `tests/tstMultiSolve.hpp`, so the replay binary is
+  the task's). All three launches end `REPLAY_DONE`, rc 0. `REPLAY_SETUP`
+  level 2001: 37,793 cells, 33,069 leaves, `empty_leaves=14180` (the
+  replica's count) at np 1 and np 4.
+- `f3pkbrYyng2b` (same script and binary, `--complete-octants 0`): COMPLETED,
+  rc 0, run time 1.4 min. 23,613 cells, 18,889 leaves, 0 empty, and
+  `keys_changed` 92, 93, 121, … as in T1: the off direction on the replay,
+  against the code before T2.
+
+Both directions: the on-direction tiling and descent checks pass; the off
+direction holds by the cell-list identity test (omitted vs explicit `false`,
+the comparison the T2 prompt settled), by `MultiSolve`'s unchanged cases, and
+by the off replay reproducing T1's cell counts and key sequence. The Met.
+paragraph agrees with every output.
+
+Mechanical pass (`review_checks.py`): four K4 candidates, all host mirrors in
+the new `tstTreeBuilder.hpp` checks, dismissed. The `build()` change adds no
+kernel, collective or device allocation; the empty-leaf branch runs on host
+from the already all-reduced `global_counts`, so every rank emits the same
+cells. `print_report`'s new `MPI_Reduce` is reached by every rank at both
+call sites. **Removes** is nothing and the diff deleted no call site. The
+prompt file `tasks/cheap-maintain_T2.md` is gone. The two ctest job scripts in
+`scripts/tuolumne/` are outside **Fill in** but are the criterion's run
+scripts, as T1's was; the README Known Issues entry follows CLAUDE.md's
+known-issue rule.
+
+1. [nit] `src/Canopy_Solver.hpp:164` ("keeps today's tree bit for bit") and
+   `tests/tstTreeBuilder.hpp` `testCompleteOctantsOffDirection` header ("the
+   cell list is today's") describe the code relative to an earlier version
+   (Conventions, "Comments describe the code as it is"). Say "keeps the tree
+   without empty leaves" / "the cell list has no empty cell". Accepted; fold
+   into a later task's edit of those lines if one occurs.
+2. [follow-up] R3 holds (`## T2`, Overhead): `m2l_kernel` + `p2p_total` alone
+   add 875 ms at np 1 and 255 ms at np 4 to every kept evaluation, leaving an
+   upper bound on the saving of about 9 % and 24 %. Whether to add an R3
+   mitigation task (filter empty sources from the device CSR, or complete only
+   octants adjacent to an occupied leaf) before T5/T6 is the user's decision,
+   not a defect of T2.
+3. [follow-up] `tree_balance_max_level_delta` with `complete_octants` breaks
+   completeness (README Known Issues). T5 must refuse `AdmissibleTopology`
+   with balancing on, or the issue be fixed first, as `## T2` Affects says.
+
+**Affects:**
+
+- T4: none beyond `## T2`'s Affects (slot == octant only on a complete,
+  unbalanced tree).
+- T5: refuse `AdmissibleTopology` together with `tree_balance_max_level_delta`
+  (finding 3); whether R3 mitigation precedes T5 is open for the user
+  (finding 2).
