@@ -1854,10 +1854,11 @@ TEST( MultiSolve, AutoAdmissible_NearOccupied )
 // (0.75, 0.75, 0.75) with sigma 0.01, clamped to [0, 1], 400 per rank from
 // mt19937(4242 + 7919 * rank). Each blob then sits inside one depth-2 cell,
 // and that cell's sibling toward the root centre touches no occupied leaf,
-// at every rank count. Rank 0 prints the first solve's largest per-particle
-// gradient difference between the NearOccupied and All arms (not asserted).
-// After setup under
-// AdmissibleTopology and NearOccupied, rank 0 moves one particle to the
+// at every rank count. The first solve's gradient under NearOccupied must
+// equal the All arm's to 1e-12 relative, per particle: pruned pairs name only
+// empty leaves, which contribute exact zeros. This is the comparison
+// AutoAdmissible_NearOccupied makes, on a draw that prunes at every rank
+// count. After setup under AdmissibleTopology and NearOccupied, rank 0 moves one particle to the
 // centre of the first pruned leaf (in cell-list order) whose centre is
 // inside root_box(), so the escape check passes. auto_maintain must return
 // Rebalance with reason OutsideLiveSet and occupied_outside_live 1. The same
@@ -2012,6 +2013,8 @@ TEST( MultiSolve, OutsideLiveSet_Rebalances )
 
     if ( rank == 0 )
     {
+        ASSERT_EQ( near.first_grad.size(), all.first_grad.size() );
+        ASSERT_GT( all.first_grad.size(), 0u );
         double max_rel = 0.0;
         for ( std::size_t i = 0; i + 2 < all.first_grad.size(); i += 3 )
         {
@@ -2022,8 +2025,9 @@ TEST( MultiSolve, OutsideLiveSet_Rebalances )
                 dg2 += diff * diff;
                 g2 += all.first_grad[i + d] * all.first_grad[i + d];
             }
-            max_rel = std::max( max_rel, g2 > 0.0 ? std::sqrt( dg2 / g2 )
-                                                  : std::sqrt( dg2 ) );
+            const double rel = g2 > 0.0 ? std::sqrt( dg2 / g2 ) : std::sqrt( dg2 );
+            max_rel = std::max( max_rel, rel );
+            EXPECT_LE( rel, 1e-12 ) << "particle " << i / 3;
         }
         std::printf( "[t5b-outside] nprocs %d cells %d pruned_leaves %d "
                      "first_grad_max_rel %.3e leaf %d "
