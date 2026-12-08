@@ -18,7 +18,7 @@
 source /usr/workspace/stewartj/spack/share/spack/setup-env.sh
 spack env activate ${HOME}/spack_envs/tuolumne_trilinos
 
-CANOPY_BUILD=/g/g20/stewartj/research-bridges/Canopy/build-tuolumne
+CANOPY_BUILD=/g/g20/stewartj/research-bridges/canopy-dev/Canopy/build-tuolumne
 TEST=${CANOPY_BUILD}/tests/Canopy_Test_TreePartitioner_MPI_HIP
 
 # Cray-MPICH GPU-aware comm (required for device pointers in MPI calls).
