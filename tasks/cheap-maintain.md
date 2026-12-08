@@ -202,7 +202,10 @@ topology-dependent rebuild while it is kept.**
    Then the per-rank imbalance, max over ranks of local count ÷ mean − 1, must
    not exceed `rebalance_imbalance_tolerance`, or → Rebalance.
 4. Otherwise: sort by leaf, the sweep setups with the interaction list kept
-   (T3), and return `MaintenanceAction::Migrate`.
+   (T3), and return `MaintenanceAction::Migrate`. No `build()` runs on this
+   path: `_finish_topology_stable` begins with one
+   (`src/Canopy_Solver.hpp:859-861`), which would replace the kept tree, so
+   the admissible branch sorts and sets up from the re-binned keys instead.
 
 Rebalance under this policy is a fresh `build()` (with complete octants)
 followed by `_finish_topology_change`, which is what Rebalance is today.
@@ -648,22 +651,36 @@ is `ROOT_KEY`.
     using `rebin`, `redistribute`, sort, and the sweep setups with
     `TopologyChange::None`;
   - `MaintenanceReport` filled for both policies;
-  - `TIMER_MAINT_ADMISSIBILITY` around steps 2–3.
+  - `TIMER_MAINT_ADMISSIBILITY` around steps 2–3, and `TIMER_MAINT_REBIN`
+    around each `rebin` call.
+- `src/Canopy_TreeBuilder.hpp`: `balance()` keeps complete octants. With
+  `complete_octants` set, `refine_leaves_occupied` (`:1334`, called from
+  `balance()` at `:1303`) emits all eight children of every refined leaf, an
+  empty one as a leaf with `global_count = 0`; without it, only occupied
+  children, as now. A refined empty leaf then gets eight empty children
+  rather than none.
+- `tests/tstTreeBuilder.hpp`: a balance + `complete_octants` case.
 - `tests/tstMultiSolve.hpp`: an `AutoAdmissible` case.
 - `examples/06_maintain_replay/maintain_replay.cpp`: the `--maintain-policy`,
   `--max-leaf-occupancy-factor` and `--rebalance-imbalance-tolerance` flags.
 - `README.md`: the three rows; the three flags in the replay example's
   arguments; the `ncrit_tol` row rewritten to "Coarsening
   hysteresis of `TreeBuilder::update()`; not read by `Solver`"; the
-  `auto_maintain` paragraph describing both policies.
+  `auto_maintain` paragraph describing both policies; the
+  `tree_balance_max_level_delta` row's sentence on balancing with
+  `complete_octants` rewritten to say balancing keeps complete octants.
 
-**Removes:** nothing.
+**Removes:** the README Known Issues entry "Tree balancing does not keep
+complete octants" (`README.md:744-755`).
 
 **Reference:**
 
-- `src/Canopy_Solver.hpp:474-598` (`auto_maintain`), `:757-780`
+- `src/Canopy_Solver.hpp:517-636` (`auto_maintain`), `:856-879`
   (`_finish_topology_stable`);
-- `tests/tstMultiSolve.hpp:1143-1170` (`AutoRebalance`, the model for the new
+- `src/Canopy_TreeBuilder.hpp:1223-1330` (`balance()`), `:1334`
+  (`refine_leaves_occupied`); progress log `## T2`, the audit's `balance()`
+  bullet;
+- `tests/tstMultiSolve.hpp:1489-1513` (`AutoRebalance`, the model for the new
   case and its probe bound).
 
 **Exit criterion:**
@@ -679,6 +696,13 @@ is `ROOT_KEY`.
     direction.
 - The constructor refusals throw `std::invalid_argument` naming the field, one
   case each.
+- A new `TreeBuilder` case builds with `tree_balance_max_level_delta` 1 and
+  `complete_octants` on a draw where the balance refines at least one leaf
+  (`balance_stats().cells_added > 0`): every internal cell has exactly 8
+  children and the leaves tile the root cube, as in
+  `completeOctantsTile`. With `complete_octants` off on the same draw, the
+  balanced cell list is equal key for key to the list the unchanged code
+  builds, and holds no empty leaf (the off direction).
 - `MultiSolve`'s existing cases pass unchanged.
 
   ```bash
@@ -752,7 +776,11 @@ with 1.75× the leaves. It presents as T2's overhead numbers approaching T1's
   a list rebuild whenever a leaf changes between empty and occupied;
 - or complete only the octants adjacent to an occupied leaf.
 
-Either is a new task, not a change folded into T5.
+Either is a new task, not a change folded into T5. R3 holds on the replay
+(progress log `## T2`, Overhead). T5 implements the policy without a
+mitigation, since neither mitigation changes the policy logic. Whether to add
+a mitigation task is decided after T5 and before T6, from the kept path's
+measured cost.
 
 **R4 — Load imbalance drifts while the partition is kept.** It presents as
 growing `p2p_total` max/mean and solve time across a long kept run, without a
