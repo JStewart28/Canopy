@@ -1,6 +1,6 @@
 # Cheap maintenance for slowly moving particles
 
-**Status:** IN PROGRESS
+**Status:** COMPLETE
 
 ## Problem
 
@@ -391,7 +391,8 @@ replay driver read the report instead.
 
 ## Current state
 
-- T1–T5b are DONE and reviewed; T6 is DONE. `MaintenanceReport`,
+- T1–T6 are DONE and reviewed, and the sweep passed (progress log
+  `## Sweep`). `MaintenanceReport`,
   `complete_octants` (`build()` and `balance()`), `TopologyChange`,
   `TreeBuilder::rebin`, `MaintainPolicy::AdmissibleTopology`,
   `EmptyLeafPairs` with the communication plan's live set, and
@@ -1082,13 +1083,15 @@ places:
 - the ownership vote for a cell with no voting descendant.
 
 T2's audit names each. Distinguish it from a defect in `rebin` by running T2's
-tests (no `rebin`) first.
+tests (no `rebin`) first. **Closed:** T2's audit found every consumer safe,
+and T2's and T5's tests pass with empty leaves.
 
 **R2 — The interaction list is reused when it should not be.** It presents as
 a wrong field after a Migrate that kept the list, with nothing raised. T3's
 bit-for-bit twin comparison catches it on SERIAL. If it appears only on HIP,
 compare the cell-index order of the two cell lists before suspecting the
-kernels.
+kernels. **Closed:** T3's twin is bit for bit on SERIAL and within round-off
+on HIP.
 
 **R3 — Empty leaves cost more than the reuse saves.** With every empty leaf
 in the plan they do on the replay (progress log `## T2`, Overhead): the
@@ -1097,25 +1100,29 @@ np 4 to every kept evaluation. T5b removes the pairs of empty leaves outside
 the halo. What remains presents as T5b's `NearOccupied` `m2l_kernel` and
 `p2p_total` medians staying well above the `--complete-octants 0` launch's.
 Then the halo leaves' pairs are the cost, and the next step is skipping empty
-live cells in the kernels (Out of scope; a new task).
+live cells in the kernels (Out of scope; a new task). **Open:** `NearOccupied`
+prunes 163 of 14,180 empty leaves on the replay (`## T5b`), and the remaining
+`m2l_kernel` and `maint_sweep_setup` cost is why T6 kept the defaults.
 
 **R4 — Load imbalance drifts while the partition is kept.** It presents as
 growing `p2p_total` max/mean and solve time across a long kept run, without a
 Rebalance. `rebalance_imbalance_tolerance` bounds particle counts, not P2P
 work. If the replay shows solve-time imbalance growing while the particle
 imbalance stays under tolerance, log it; a work-based trigger is a follow-up.
+**Not observed:** in T6, `p2p_total` max/mean stays flat over the kept run at
+np 4 (`## T6`, R4).
 
 **R5 — A default change moves pinned test bounds.** A different tree is a
 different set of M2L and P2P pairs. If T6 changes the default, every
 `MultiSolve` and `CartesianTaylorSolve` bound is a pinned constant that can
 absorb a real degradation, so T6 records the measured deviations before and
-after.
+after. **Did not arise:** T6 left the defaults unchanged.
 
 **R6 — The replay driver's configuration differs from the trajectory's.** It
 presents as T1's `keys_changed` sequence not matching the replica's. The
 replica's assumptions are in its docstring: balance off, quantized root, all
 six tolerances 0.1, `ncrit` 64, `max_depth` 10. Match those before reading any
-timing.
+timing. **Closed:** T1's `keys_changed` sequence equals the replica's.
 
 **R7 — A plan is reused while an occupied leaf is outside its live set.** It
 presents as a wrong field under `NearOccupied` only, after a Migrate, with
@@ -1126,6 +1133,8 @@ applies the mask differently from the one that built the live set. T5b's
 If a field error appears with `outside_live=0` on every line, compare the
 `NearOccupied` plan's occupied pairs with the `All` plan's (as
 `liveSetKeepsOccupiedPairs` does) before suspecting the kernels.
+**Covered:** by T5b's tests, and by T6's `REPLAY_FIELD` (`rel` 6.0e-3 with 163
+pruned leaves and `outside_live=0` throughout).
 
 **R8 — The live set lags the particles.** The halo is fixed at the plan's
 build. As the sheet drifts, leaves ahead of it leave the halo and trigger
@@ -1133,4 +1142,6 @@ build. As the sheet drifts, leaves ahead of it leave the halo and trigger
 T6 as `OutsideLiveSet` Rebalances at a steady interval. If they are frequent,
 widen what is live at a rebuild that happens anyway, for example the halo plus
 empty leaves occupied within the last K evaluations. That needs per-key
-occupancy history carried across rebuilds, and is a new task.
+occupancy history carried across rebuilds, and is a new task. **Not
+observed:** no `OutsideLiveSet` Rebalance in T6's 12 `dense/` and 6 `sparse/`
+evaluations.

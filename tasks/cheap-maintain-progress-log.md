@@ -2057,3 +2057,97 @@ Mechanical pass (`review_checks.py`):
    `AdmissibleTopology` to pay off at np 1.
 
 **Affects:** none
+
+## Sweep
+
+**Verdict:** Passed
+**Reviewed:** `88a6b00^..d0adbb0` (T1's first commit to T6's last; every
+later commit touches `tasks/` only)
+**Evidence:** verification job `f3poCCe65nnj`,
+`scripts/tuolumne/run_ctest_cheap_sweep.flux` (committed with this section's
+commit pair), output
+`build-tuolumne/canopy-ctest-cheap-sweep.f3poCCe65nnj.log`, kept
+`ctest-cheap-sweep-{serial,hip}.f3poCCe65nnj.LastTest.log`. COMPLETED, rc 0,
+queue wait under 1 s, run time 13.1 min. It echoes HEAD `fbf3a72` with an
+empty `git status --porcelain -- src examples tests`. The `CartesianTaylorSolve`
+and `TreeBuilder` binaries were rebuilt for it (their last runs were at T3 and
+T5, before later source changes); the other eight were already newer than
+`e81b828`, the last code commit they compile.
+
+The full tier is the union of every task's gate stems:
+`^Canopy_Test_(CartesianTaylorSolve|CommunicationPlan|DownwardSweep|MultiSolve|TreeBuilder)_MPI_SERIAL_np_[1-6]$`
+passed 30/30 and `..._MPI_HIP_np_[1-4]$` passed 20/20, with no `FAILED` line
+in either kept log. Each of the feature's 20 new cases
+(`completeOctantsTile`, `completeOctantsOffDirection`,
+`completeOctantsBalance`, `rebinUnmoved`, `rebinDisplaced`, `rebinStrays`,
+`liveSetHalo`, `liveSetKeepsOccupiedPairs`, `liveSetIndexedMatchesLegacy`,
+`occupiedOutsideLive`, `setupTopologyNoneKeepsList`,
+`AutoMaintain_CompleteOctants`, `StableTree_Migrate_KeepsInteractionList`,
+`AutoAdmissible`, `AutoAdmissible_NearOccupied`, `OutsideLiveSet_Rebalances`
+and the four refusals) is OK on all 21 SERIAL and all 10 HIP rank instances.
+Both directions, from the case lines: `[t3-twin]` keeps 1 build against the
+twin's 6 with HIP differences at most 6.3e-15; `[t4-rebin]` unmoved gives
+`key_differ 0` and `strays 0`; `[t5b-outside]` gives Rebalance /
+`OutsideLiveSet` / `outside_live 1` under NearOccupied and Migrate / None / 0
+under `All` on the same tree. The replay halves of the criteria were verified
+per task (`## T1`–`## T6` reviews); no replay code changed after T6's run.
+
+Mechanical pass (`review_checks.py` over the whole range): K4 (51), M3 (19)
+and S2 (8) are the same host mirrors in tests, the example and
+`build_rebin_mirrors()`, host `std::vector` MPI buffers, and prose comments
+that the per-task reviews read and dismissed. No `KOKKOS_CLASS_LAMBDA` or
+`this` capture was added. No added comment narrates history.
+
+Cross-task staleness: every function, type, member, timer and option the
+feature added (`MaintenanceReport`, `_fill_report`, `_count_key_changes`,
+`TopologyChange`, `RebinResult`, `build_rebin_mirrors`, `MaintainPolicy`,
+`_auto_maintain_admissible`, `_rebin`, `_rank_imbalance`,
+`_sort_and_setup_kept`, `EmptyLeafPairs` and its accessors,
+`compute_live_set`, `for_each_touching_leaf`, the three timers, the five
+`FmmConfig` fields) has a caller outside its definition. T5's **Removes**
+("Tree balancing does not keep complete octants") is still gone. The
+two-argument `DownwardSweep::setup` is gone from `src`, `tests` and
+`examples`. No `tasks/cheap-maintain_*.md` prompt file remains.
+`tests/CMakeLists.txt` is untouched across the range.
+
+Consistency: each Conventions row is applied the same way across tasks. All
+five `FmmConfig` fields have a default, a range comment and a README row. Every
+tag is an `enum class`. Each refusal throws `std::invalid_argument` naming
+`FmmConfig::<field>` and has a test. Every plan-reuse site (`migrate()`
+`src/Canopy_Solver.hpp:516`, the `ExactTopology` stable path `:697`,
+`_auto_maintain_admissible` `:875`) checks `occupied_leaves_outside_live`
+before reuse. Every new timer is a `TIMER_*` constant in
+`src/Canopy_Profiling.hpp`.
+
+Doc: Current state matched the code before this sweep; the sweep updates its
+status line. Known risks: R1 closed by T2's audit and tests; R2 closed by T3's
+twin comparison; R3 open (T5b prunes 163 of 14,180 empty leaves on the
+replay; the remaining cost is why T6 kept the defaults); R4 not observed (T6:
+`p2p_total` max/mean flat over the kept run at np 4); R5 did not arise
+(defaults unchanged); R6 closed by T1's replica match; R7 covered by T5b's
+tests and T6's `REPLAY_FIELD`; R8 not observed in 12 evaluations on `dense/`
+or 6 on `sparse/`.
+
+1. [nit] 14 cheap-maintain job scripts in `scripts/tuolumne/` carry no
+   `SPDX-License-Identifier` line (`## T5b review` nit 1, `## T6 review`
+   nit 2, deferred here). Only 5 of the repository's 111 job scripts carry
+   one, and the Conventions row cites a CMake source header, so the row is
+   read as covering source files, not job scripts. Accepted; the sweep's own
+   job script carries the line.
+2. [nit] `src/Canopy_DownwardSweep.hpp:993-996`: the `_interaction_list_dirty`
+   comment still breaks mid-sentence (`## T3 review` nit 1). Accepted.
+3. [nit] `README.md:406`: the usage block lets `--gradient-out-level` read as
+   optional-alone (`## T6 review` nit 1). Accepted.
+4. [follow-up] `build_rebin_mirrors()` runs at the end of every `build()`
+   under every policy: five device View allocations and a host child lookup
+   over all cells, twice per `ExactTopology` evaluation (the comparison
+   build and the rebuild), though only `AdmissibleTopology` calls `rebin`.
+   Building the mirrors lazily on the first `rebin` after a `build()` would
+   remove that from the default path. A candidate for README "Future
+   Optimizations" if the user wants it tracked.
+5. [follow-up] `## T6 review` follow-up 3 stands: `maint_sweep_setup` over
+   the complete tree and the empty live cells in `m2l_kernel` keep
+   `AdmissibleTopology` slower at np 1 (R3, Out of scope). A new design if
+   wanted.
+
+**Affects:** none
