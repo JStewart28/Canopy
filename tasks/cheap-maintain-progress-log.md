@@ -1064,3 +1064,200 @@ dismissed.
    Accepted.
 
 **Affects:** none
+
+## T5
+
+**Commits:** `da5bcdb` (Solver policy, refusals, admissible branch,
+`_sort_and_setup_kept`, balance with complete octants, tests, replay flags,
+README, job scripts); `13768da` (the `AutoAdmissible` comment states the
+measured probe bound); this section and the design doc's T5 status in the
+commit that follows.
+
+**Jobs:**
+
+- `f3pmoonVEMSX`: `scripts/tuolumne/run_ctest_cheap_t5_serial.flux`, HEAD
+  `13768da`, clean `src`/`examples`/`tests`, binaries rebuilt from clean
+  objects. Output `build-tuolumne/canopy-ctest-cheap-t5-serial.f3pmoonVEMSX.log`,
+  kept `build-tuolumne/ctest-cheap-t5-serial.f3pmoonVEMSX.LastTest.log`.
+  COMPLETED, rc 0, 18/18 in 3.4 min. This is the SERIAL half, with both
+  directions: Migrate kept the list, and the 1.0001 arm hit LeafOccupancy.
+- `f3pmrHHvvD6P`: `scripts/tuolumne/run_ctest_cheap_t5_hip.flux`, HEAD
+  `13768da`, clean tree, clean-object binaries. Output
+  `build-tuolumne/canopy-ctest-cheap-t5-hip.f3pmrHHvvD6P.log`, kept
+  `build-tuolumne/ctest-cheap-t5-hip.f3pmrHHvvD6P.LastTest.log`. COMPLETED,
+  rc 0, 12/12 in 2.3 min. This is the HIP half, with the same directions.
+- Measurement passes, superseded only because `13768da` edits a comment
+  afterwards: `f3pmhesuzNsH` (SERIAL, HEAD `da5bcdb`, 18/18, output
+  `build-tuolumne/canopy-ctest-cheap-t5-serial.f3pmhesuzNsH.log`, kept
+  `ctest-cheap-t5-serial.f3pmhesuzNsH.LastTest.log`) and `f3pmjeWA1f8b` (HIP,
+  HEAD `da5bcdb`, 12/12, output
+  `build-tuolumne/canopy-ctest-cheap-t5-hip.f3pmjeWA1f8b.log`, kept
+  `ctest-cheap-t5-hip.f3pmjeWA1f8b.LastTest.log`). Their `[t5-admissible]`
+  lines and probe maxima are identical to the final runs'.
+
+All four jobs ran one after another, never two at once.
+
+**Decisions made before this session** (from the T5 prompt):
+
+- Balancing with complete octants is fixed in T5, not refused. With
+  `complete_octants` set, `refine_leaves_occupied` emits all eight children
+  of every leaf it refines, an empty one as a leaf with `global_count = 0`
+  (`if ( g == 0 && !_complete_octants ) continue;`). Without it, it emits
+  only occupied children, as before. The README Known Issue "Tree balancing
+  does not keep complete octants" is deleted, and `AdmissibleTopology`
+  together with balancing is a supported combination with no refusal. This
+  closes `## T2 review` finding 3.
+- R3 is not mitigated. Nothing filters empty sources and nothing narrows the
+  completion.
+- The admissible branch never calls `build()` on the kept path. The Migrate
+  path is: `rebin` → `redistribute` → `rebin` → imbalance → the shared tail.
+  The shared tail is `_sort_and_setup_kept`, factored out of
+  `_finish_topology_stable`: `sort_particles_by_leaf`, then the sweep setups
+  with `TopologyChange::None`, then the comm-plan timer print.
+  `_finish_topology_stable` is `build()` followed by that tail, unchanged in
+  behaviour for `migrate()` and `ExactTopology`.
+- A rejected kept tree (strays, occupancy or imbalance) is replaced by a fresh
+  `build()` (timed as `builder_build`), followed by `_finish_topology_change`.
+
+**Decisions made in this session:**
+
+- The admissible branch is a private `_auto_maintain_admissible`, entered from
+  `auto_maintain` after the shared escape check. `auto_maintain`'s
+  `ExactTopology` code is unchanged.
+- `_rebin<PositionIdx>(particles)` wraps each `rebin` call in
+  `TIMER_MAINT_REBIN`. `TIMER_MAINT_ADMISSIBILITY` (`"maint_admissibility"`)
+  spans the first `rebin`, the occupancy test, `redistribute` (still also
+  timed as `redistribute`), the second `rebin`, and the imbalance.
+- The imbalance is a new collective helper, `_rank_imbalance()`: one
+  `MPI_Allreduce(MPI_MAX)` of `_num_local`, divided by the sum of the leaves'
+  `global_count` over nprocs. `_fill_report` now calls it too, so the
+  report's `rank_imbalance` is computed the same way as before. The check
+  runs after `redistribute` and the second `rebin`, per `## T1` Affects.
+- Occupancy test: `max_leaf_count > max_leaf_occupancy_factor * ncrit`, in
+  doubles. The Solver stores `ncrit`.
+- `_fill_report` gains a trailing `long long strays = -1`. Under
+  `AdmissibleTopology`, a Migrate or Rebalance reports `keys_changed` −1 and
+  `strays` from the first `rebin`. That count is the kept tree's, also on a
+  Rebalance, where the other fields describe the fresh tree. An escape
+  Rebuild reports `Escaped`, −1, −1 under both policies.
+- The refusal checks use `!(x > 1.0)` and `!(x >= 0.0)`, so a NaN is refused
+  too. The messages name `FmmConfig::<field>`.
+- `[Canopy diag] auto_maintain policy=Admissible strays=… max_leaf=…
+  imbalance=… action=…` goes to stderr in profiling builds, as the
+  `ExactTopology` lines do.
+- Tests:
+  - `testMultiStepGravity` gains trailing `maintain_policy`,
+    `max_leaf_occupancy_factor` and `MaintainTrace* trace`, all defaulted, so
+    every existing call is unchanged. With a trace it records each step's
+    action, reason, strays, max leaf, imbalance and the build count after
+    each solve. It does one extra solve after the loop, so that the last
+    maintenance call has a count to compare against.
+  - The `TreeBuilder` off direction compares the balanced list with
+    `complete_octants` omitted against explicit `false`, key for key with
+    every field, plus the particle keys and "no empty cell". It also requires
+    the off balance to add cells on draw 1. This is T2's settled form of the
+    comparison. The binary contains no build of the code before T5.
+  - The on direction uses both `CompleteOctantsTest` draws: draw 0 at
+    `max_depth` 10, and draw 1 at `max_depth` 8, the fixture
+    `balancePassBoundAndDepthReport` is known to balance. It requires
+    `cells_added > 0` on draw 1 only.
+- Cosmetic: the `Canopy_Solver.hpp` comments at the `m2l_op_count_cap`,
+  `tree_balance_max_level_delta` and `complete_octants` fields are rewritten
+  in the present tense (`## T2 review` nit 1). So are the `Reason` comment
+  and `auto_maintain`'s header, which now describes both policies. The
+  `TIMER_MAINT_REBIN` comment now matches the code (`## T4 review` nit 1).
+  `TreeBalanceStats::cells_added` reads "cells the pass created". In the
+  README, the `reason` and `strays` rows are rewritten. The
+  `num_empty_leaves` row no longer says it is always 0 (stale since T2). The
+  `indexed_comm_plan` row's "auto_maintain chooses" is qualified with
+  `ExactTopology`. The `maintain_replay` `REPLAY_CONFIG` line prints the
+  three new settings.
+
+**Signatures added or changed:** `enum class Canopy::MaintainPolicy {
+ExactTopology, AdmissibleTopology }`. `FmmConfig::maintain_policy`,
+`::max_leaf_occupancy_factor` (2.0) and `::rebalance_imbalance_tolerance`
+(0.10). Private `Solver::_auto_maintain_admissible`, `_rebin`,
+`_rank_imbalance` and `_sort_and_setup_kept`. `_fill_report( action, reason,
+keys_changed, strays = -1 )`. Members `_ncrit`, `_maintain_policy`,
+`_max_leaf_occupancy_factor` and `_rebalance_imbalance_tolerance`.
+`Canopy::Profiling::TIMER_MAINT_ADMISSIBILITY`. Test helpers:
+`MaintainTrace`, `testAutoAdmissibleArm`, `expectSolverRefuses`,
+`admissibleConfig`, and the three new trailing parameters of
+`testMultiStepGravity`. No public signature changed. Replay flags:
+`--maintain-policy exact|admissible`, `--max-leaf-occupancy-factor F` and
+`--rebalance-imbalance-tolerance X`. `maintain_replay` was built, not run.
+
+**`AutoAdmissible` counts** (`[t5-admissible]`: Migrate / Rebalance /
+Rebuild; identical on SERIAL and HIP at np 1–4, and the SERIAL measurement
+pass equals the final one):
+
+```
+             factor 2.0             factor 1.0001
+np 1         4 / 0 / 4              3 / 1 (LeafOccupancy) / 4
+np 2-5       1 / 5 (LeafOcc.) / 2   1 / 5 (LeafOcc.) / 2
+np 6         1 / 5 (LeafOcc.) / 2   0 / 6 (LeafOcc.) / 2
+```
+
+Every Migrate has `reason` None, and every Rebalance in either arm has
+`LeafOccupancy`. No `Strays` or `RankImbalance` occurred, and `strays` was 0
+on every non-Rebuild step. The build count was flat across each Migrate and
++1 across each Rebalance and Rebuild. In the factor-2.0 arm at np 1 the
+sequence is M M M R(Escaped) R R M R: the kept tree survives three
+evaluations, and the final M follows a rebuilt tree. At np 2–6 only step 0
+keeps the tree.
+
+**Probe deviation:** the worst per-step `field_err` over both arms is
+9.5091e-7 at np 3, at step 0 on the setup tree, on both backends. The other
+maxima: 4.97e-8 at np 1, 7.34e-7 at np 2, 7.25e-7 at np 4, 7.54e-7 at np 5,
+7.04e-7 at np 6. Doubled, that is 1.9018e-6, which rounds to 1.9e-6, the same
+derivation as `AutoRebalance`'s (its own 9.509e-7 × 2). The bound is
+therefore 1.9e-6, no looser than `AutoRebalance`'s. The step-0 tree differs
+from `AutoRebalance`'s only by its empty leaves, and the field agrees with
+it to about 1e-15.
+
+**Bugs only running revealed:** none in the code. The first build failed on
+my unqualified `P_ORDER` in two new test functions (fixed by `using
+namespace MultiSolveTest`, before the commit). One finding about the fixture
+explains the counts above and matters for T6:
+
+- `AutoRebalance`'s configuration runs unsoftened. At np ≥ 2 a close
+  encounter flings a particle out at step 1 or 2. `AutoRebalance` itself
+  shows `prev_action Rebuild` with `root_hw` growing from 0.64 to 115 over the
+  run. After that every rebuilt tree is a few cells, with leaves at
+  `max_depth` 6 holding 140–1051 particles, far above `2 × ncrit = 32`. Under
+  `AdmissibleTopology`, a tree whose depth-limited leaves already exceed the
+  occupancy limit is rejected for `LeafOccupancy` at every evaluation, even
+  freshly built. That is why np 2–6 keep the tree only at step 0. The test
+  asserts what the prompt asks (Migrate > 0, the count flat across each
+  Migrate). It does not, and cannot on this fixture, show a long kept run.
+
+**Build:** `make -j 16` of the six gate targets plus `maintain_replay` in
+`build-tuolumne/`, without `spack env activate` (blocked in the loop), as in
+T2–T4. Before the final jobs, the six targets' object files were deleted and
+the targets rebuilt. `tstMultiSolve_SERIAL.cpp` and
+`tstTreeBuilder_SERIAL.cpp` were compiled once with the build's flags plus
+`-Wall -Wextra` into `/tmp`. Their warnings all predate T5:
+`Canopy_CommunicationPlan.hpp:1429` and `Canopy_DownwardSweep.hpp:3411`
+(unused parameters), `Canopy_TreeBuilder.hpp:269` (`-Wreorder-ctor`) and
+`:501` (unused `inf`, formerly `:499`, moved by T5's comment lines), and
+`tests/tstTreeBuilder.hpp:479`. None is in a line T5 changed.
+`grep -n 'does not keep complete octants\|see Known Issues' README.md` prints
+nothing.
+
+**Affects:**
+
+- T6: the kept path's cost inputs are `maint_rebin` (two calls per kept
+  evaluation), `maint_admissibility` (which contains both rebins and
+  `redistribute`), `redistribute`, `sort_by_leaf` and `maint_sweep_setup`.
+  No `builder_build`, `comm_plan_build`, `repartition` or `dn_build_ilist`
+  runs on that path. Against those savings, the empty leaves' `m2l_kernel` +
+  `p2p_total` overhead remains: +875 ms at np 1, +255 ms at np 4 (`## T2`).
+  Run the replay with `--maintain-policy admissible --complete-octants 1`.
+  The `REPLAY` line's `strays=` now carries the kept tree's count.
+- T6/R3: the R3 decision is still open, and belongs before T6, from these
+  measured costs. T5 implements no mitigation.
+- T6: a tree whose depth-limited leaves exceed `max_leaf_occupancy_factor ×
+  ncrit` right after a fresh build is rejected at every evaluation (see
+  above). The replay's largest leaf is 64 at `ncrit` 64, so this should not
+  bind there, but a `dense/` Rebalance with `reason=LeafOccupancy` right
+  after a Rebalance would point to it.

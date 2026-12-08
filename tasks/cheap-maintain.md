@@ -637,7 +637,7 @@ descent. In the failure direction, without complete octants, `strays` equals
 np at every rank count (1–6 SERIAL, 1–4 HIP), and each moved particle's key
 is `ROOT_KEY`.
 
-### T5 — `MaintainPolicy::AdmissibleTopology` in `auto_maintain` — **NOT STARTED**
+### T5 — `MaintainPolicy::AdmissibleTopology` in `auto_maintain` — **DONE**
 
 **Depends on:** T3, T4.
 
@@ -709,6 +709,27 @@ complete octants" (`README.md:744-755`).
   ctest --output-on-failure -R '^Canopy_Test_(MultiSolve|TreeBuilder|DownwardSweep)_MPI_SERIAL_np_[1-6]$'
   ctest --output-on-failure -R '^Canopy_Test_(MultiSolve|TreeBuilder|DownwardSweep)_MPI_HIP_np_[1-4]$'
   ```
+
+**Met.** At commit `13768da`, with all six gate targets rebuilt from clean
+objects, job `f3pmoonVEMSX` passed every
+`^Canopy_Test_(MultiSolve|TreeBuilder|DownwardSweep)_MPI_SERIAL_np_[1-6]$`
+entry (18/18), and job `f3pmrHHvvD6P` passed every `..._MPI_HIP_np_[1-4]$`
+entry (12/12). In `MultiSolve.AutoAdmissible`'s factor-2.0 arm, Migrate occurred
+with `reason == None` at every rank count: 4 Migrates at np 1, 1 at np 2–6.
+`interaction_list_build_count` did not change across any of them, rose by
+exactly one across every Rebalance and Rebuild, and `strays` was 0 on every
+non-Rebuild step. The 1.0001 arm gave Rebalance with `reason ==
+LeafOccupancy` at every rank count, which is the failure direction. The probe
+maximum was 9.509e-7 (np 3, both backends), under the bound of
+9.509e-7 × 2 = 1.9e-6. The three refusal cases (`RefuseAdmissibleWithoutCompleteOctants`,
+`RefuseOccupancyFactorNotAboveOne`, `RefuseNegativeImbalanceTolerance`) are
+OK at every rank count. `TreeBuilder.completeOctantsBalance` is OK at every
+rank count. In its on direction, the balance refines on draw 1 (744–840 cells
+added), every internal cell has 8 children, the leaves tile the root cube, and
+an unmoved `rebin` finds 0 strays. In its off direction, the balanced list
+with `complete_octants` omitted equals the one with explicit `false` key for
+key, with no empty cell. The existing `MultiSolve` cases pass unchanged, and
+the README Known Issue is gone.
 
 ### T6 — Measure on the replay and choose the default policy — **NOT STARTED**
 
