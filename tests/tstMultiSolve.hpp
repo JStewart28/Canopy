@@ -1067,10 +1067,12 @@ TEST( MultiSolve, StableTree_Migrate )
 
 //---------------------------------------------------------------------------//
 // StableTree_Migrate_KeepsInteractionList: StableTree_Migrate's configuration
-// run by two solvers in lockstep on the same particles. "kept" runs as is:
-// every migrate() takes the stable path and keeps the device interaction list,
-// so interaction_list_build_count() stays at its first-solve value. "twin" has
-// its list forced dirty after every migrate(), so it rebuilds at every solve.
+// run by two solvers in lockstep on the same particles. "kept" runs as is: a
+// migrate() that takes the stable path keeps the device interaction list, so
+// interaction_list_build_count() does not rise across it, and one that falls
+// back to the topology-change path raises it by one. At least one migrate()
+// must take the stable path. "twin" has its list forced dirty after every
+// migrate(), so it rebuilds at every solve.
 // The final positions, velocities and the gradient of one more solve must
 // match bit for bit on Kokkos::Serial, and within StableTree_Migrate's
 // pos_tol / vel_tol (relative, as testMultiStepGravity's max_pos_rel /
@@ -1171,19 +1173,29 @@ inline void testKeptInteractionListTwin()
         Kokkos::fence();
     };
 
-    auto expect_stable_migrate = [&]( const Solver_t& solver,
-                                      const char* which, int step )
+    // A migrate() either takes the stable path (Migrate, keys_changed 0) or
+    // falls back to the topology-change path (Rebalance, keys_changed > 0);
+    // StableTree_Migrate's configuration falls back once at np 5. Returns
+    // whether the stable path was taken.
+    auto stable_migrate = [&]( const Solver_t& solver, const char* which,
+                               int step )
     {
         const auto& r = solver.last_maintenance();
-        EXPECT_TRUE( r.action == Solver_t::MaintenanceAction::Migrate &&
-                     r.keys_changed == 0 )
-            << which << " step " << step
-            << ": migrate() did not take the stable path (keys_changed "
-            << r.keys_changed << "), so its build count proves nothing";
+        const bool stable = r.action == Solver_t::MaintenanceAction::Migrate &&
+                            r.keys_changed == 0;
+        const bool fallback =
+            r.action == Solver_t::MaintenanceAction::Rebalance &&
+            r.keys_changed > 0;
+        EXPECT_TRUE( stable || fallback )
+            << which << " step " << step << ": unexpected migrate() report";
+        return stable;
     };
 
-    int kept_count0 = -1;
-    int twin_count0 = -1;
+    int prev_kc = 0;
+    int prev_tc = 0;
+    int kept_stable = 0;
+    int kept_fallback = 0;
+    bool kept_last_stable = false;
     for ( int step = 0; step <= num_steps; step++ )
     {
         kept.template solve<Position, Charge>( pk, true );
@@ -1191,16 +1203,21 @@ inline void testKeptInteractionListTwin()
 
         const int kc = kept.downward().interaction_list_build_count();
         const int tc = twin.downward().interaction_list_build_count();
-        if ( step == 0 )
+        if ( step > 0 )
         {
-            kept_count0 = kc;
-            twin_count0 = tc;
+            if ( kept_last_stable )
+                EXPECT_EQ( kc, prev_kc )
+                    << "step " << step
+                    << ": the build count rose across a stable migrate()";
+            else
+                EXPECT_EQ( kc, prev_kc + 1 )
+                    << "step " << step
+                    << ": a migrate() fallback did not rebuild the list";
+            EXPECT_EQ( tc, prev_tc + 1 )
+                << "step " << step << ": the twin did not rebuild its list";
         }
-        EXPECT_EQ( kc, kept_count0 )
-            << "step " << step
-            << ": the build count rose across a stable migrate()";
-        EXPECT_EQ( tc, twin_count0 + step )
-            << "step " << step << ": the twin did not rebuild its list";
+        prev_kc = kc;
+        prev_tc = tc;
 
         if ( step == num_steps )
             break;
@@ -1210,12 +1227,17 @@ inline void testKeptInteractionListTwin()
 
         kept.template migrate<Position>( pk );
         twin.template migrate<Position>( pt );
-        expect_stable_migrate( kept, "kept", step );
-        expect_stable_migrate( twin, "twin", step );
+        kept_last_stable = stable_migrate( kept, "kept", step );
+        const bool twin_stable = stable_migrate( twin, "twin", step );
+        EXPECT_EQ( kept_last_stable, twin_stable )
+            << "step " << step << ": kept and twin took different paths";
+        ( kept_last_stable ? kept_stable : kept_fallback )++;
         // downward() is const only; the Solver's _downward is non-const.
         const_cast<typename Solver_t::downward_type&>( twin.downward() )
             .invalidate_interaction_list();
     }
+    EXPECT_GE( kept_stable, 1 )
+        << "no migrate() took the stable path, so the run proves nothing";
 
     // Gather each solver's final position, velocity and gradient to rank 0,
     // indexed by GlobalId: 9 doubles per particle.
@@ -1314,12 +1336,12 @@ inline void testKeptInteractionListTwin()
                 }
             }
         }
-        std::printf( "[t3-twin] nprocs %d bitwise %d kept_builds %d "
-                     "twin_builds %d max_pos_rel %.17g max_vel_rel %.17g "
+        std::printf( "[t3-twin] nprocs %d bitwise %d stable_migrates %d "
+                     "fallback_migrates %d kept_builds %d twin_builds %d "
+                     "max_pos_rel %.17g max_vel_rel %.17g "
                      "max_grad_rel %.17g\n",
-                     nprocs, bitwise ? 1 : 0, kept_count0,
-                     twin.downward().interaction_list_build_count(),
-                     max_rel[0], max_rel[1], max_rel[2] );
+                     nprocs, bitwise ? 1 : 0, kept_stable, kept_fallback,
+                     prev_kc, prev_tc, max_rel[0], max_rel[1], max_rel[2] );
         std::fflush( stdout );
         if ( bitwise )
             EXPECT_EQ( n_bit_diff, 0 );
