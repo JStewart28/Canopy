@@ -375,9 +375,13 @@ treats as settled.
 - `examples/06_maintain_replay/` (`maintain_replay.cpp`, `CMakeLists.txt`),
   added to `examples/CMakeLists.txt` under `Canopy_ENABLE_PROFILING` as
   `05_scaling_breakdown` is.
-  - Arguments: a directory of `positions_<level>.f64`, plus flags for every
-    `FmmConfig` field this design adds and for `ncrit`, `max_depth`, `order`
-    and `mac_theta`. Defaults are the replay configuration (Problem).
+  - Arguments: a directory of `positions_<level>.f64`, plus flags for
+    `ncrit`, `max_depth`, `mac_theta` and the replay configuration's other
+    `FmmConfig` values. Defaults are the replay configuration (Problem). T2
+    and T5 add the flags for the fields they create.
+  - The expansion order is a compile-time constant, 3: it is the `Solver`'s
+    `P_ORDER` template argument (`src/Canopy_Solver.hpp:188-191`). The driver
+    prints it in its configuration line.
   - Rank r reads rows `[r·N/np, (r+1)·N/np)` of the first level.
   - Charges: `CartesianTaylorBasis` order 3, three components, fixed by row
     from `mt19937(1234)`, U[−1, 1].
@@ -434,9 +438,11 @@ It runs a few minutes; wait for it in the session.
 - `src/Canopy_Solver.hpp`: `FmmConfig::complete_octants`, passed through.
 - Whatever the audit below shows must change for zero-particle leaves.
 - `tests/tstTreeBuilder.hpp`: the cases in the exit criterion.
-- `README.md`: the knob row. Correct the `tree_balance_max_level_delta` row's
-  "every cell stays occupied" to say that holds unless `complete_octants` is
-  set.
+- `examples/06_maintain_replay/maintain_replay.cpp`: the `--complete-octants`
+  flag.
+- `README.md`: the knob row; the flag in the replay example's arguments.
+  Correct the `tree_balance_max_level_delta` row's "every cell stays occupied"
+  to say that holds unless `complete_octants` is set.
 
 **Removes:** nothing.
 
@@ -580,7 +586,10 @@ callers (`examples/01_development`, `tests/tstTreeBuilder.hpp:229`).
   - `MaintenanceReport` filled for both policies;
   - `TIMER_MAINT_ADMISSIBILITY` around steps 2–3.
 - `tests/tstMultiSolve.hpp`: an `AutoAdmissible` case.
-- `README.md`: the three rows; the `ncrit_tol` row rewritten to "Coarsening
+- `examples/06_maintain_replay/maintain_replay.cpp`: the `--maintain-policy`,
+  `--max-leaf-occupancy-factor` and `--rebalance-imbalance-tolerance` flags.
+- `README.md`: the three rows; the three flags in the replay example's
+  arguments; the `ncrit_tol` row rewritten to "Coarsening
   hysteresis of `TreeBuilder::update()`; not read by `Solver`"; the
   `auto_maintain` paragraph describing both policies.
 
