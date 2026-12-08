@@ -4,6 +4,8 @@ Session record for fix-hang-rebalance. Companion to `fix-hang-rebalance.md`,
 which holds the design, the task sequence and the risks; this file holds what
 actually happened, in order.
 
+**Job logs deleted (2026-10-13).** The `*.log` files for flux jobs `f3bnfasqQDAo`, `f3bnyu3peHWw`, `f3cLx8h8NwVR`, `f3cLyvp55Utf`, `f3cLYyF1XxQX`, `f3cM1y4WB335`, `f3cMCHLDMNu5`, `f3cMZeA862N3`, `f3cMZeHziDAF`, `f3cWVibHs6gf`, `f3cXJPNQnaDD`, `f3cXRQbNenaT`, `f3cXzm8FQ6gX`, `f3cYxa8kKdUs`, `f3cZ4TQWntxf`, `f3cZC8dY5PjM`, `f3cZcmUTK5f5`, `f3cZcn4dUXS7`, `f3cZcnFVZGCf`, `f3cZDLkZqC6s`, `f3cZDLuHNyCT`, `f3cZDM3r2pby`, `f3cZDMCLEiAT`, `f3cZDMLzpWhM`, `f3cZg84gofbu`, `f3cZg8ExngtX`, `f3cZg8RLhfJX`, `f3cZoEsnprZu`, `f3cZoF2MUhyR`, `f3cZoFTWJXGj`, `f3cZYwER1RzP` were deleted once this work was complete. Citations of those job IDs below are provenance only; the figures quoted from them are the sole surviving record.
+
 **Read this when** you need the reasoning behind a decision the design states
 flatly, the measured numbers behind a claim, or the history of a file you are
 about to change. The design says *what is true now*; the log says *how it got

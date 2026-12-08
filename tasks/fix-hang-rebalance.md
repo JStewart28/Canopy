@@ -2,6 +2,8 @@
 
 **Status:** DONE
 
+**Job logs deleted (2026-10-13).** The `*.log` files for flux jobs `f3bnfasqQDAo`, `f3bnyu3peHWw`, `f3cLYyF1XxQX`, `f3cM1y4WB335`, `f3cMCHLDMNu5`, `f3cWVibHs6gf`, `f3cY1xz53GNs`, `f3cZDLkZqC6s`, `f3cZDLuHNyCT`, `f3cZDM3r2pby`, `f3cZDMCLEiAT`, `f3cZDMLzpWhM`, `f3cZoEsnprZu`, `f3cZoF2MUhyR`, `f3cZoFTWJXGj` were deleted once this work was complete. Citations of those job IDs below are provenance only; the figures quoted from them are the sole surviving record.
+
 ## Problem
 
 Two defects in the `MultiSolve` stem block `tree-opt.md` task V1, which

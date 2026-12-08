@@ -4,6 +4,8 @@ Session record for 01_fix-tests. Companion to `01_fix-tests.md`, which holds the
 design, the task sequence and the risks; this file holds what actually
 happened, in order.
 
+**Job logs deleted (2026-10-13).** The `*.log` files for flux jobs `f3cMiZgKVDDy`, `f3cMm2wURzM5`, `f3cMpQqPjuiw`, `f3cMtaAWZFkT`, `f3cMuUxoun7q`, `f3cMxBbPLv9d`, `f3cN2kx53B2o`, `f3cN3nXho9rP`, `f3cN5VTtsPWP`, `f3cNANZK5J1V`, `f3cNB48LsWNB`, `f3cNfrMYm1GB`, `f3cNHmnYRF1y`, `f3cNLgnHcxib`, `f3cNoqiVDvFZ`, `f3cNSNzuQpKR`, `f3cNt51qKjWw`, `f3cNWTvVDx7h`, `f3cP6CubiRBM`, `f3cW2MtcJkto`, `f3cWett4qLC7`, `f3cWVibHs6gf`, `f3cWViiojTY3` were deleted once this work was complete. Citations of those job IDs below are provenance only; the figures quoted from them are the sole surviving record.
+
 **Read this when** you need the reasoning behind a decision the design states
 flatly, the measured numbers behind a claim, or the history of a file you are
 about to change. The design says *what is true now*; the log says *how it got

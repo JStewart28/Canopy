@@ -2,6 +2,8 @@
 
 **Status:** DONE
 
+**Job logs deleted (2026-10-13).** The `*.log` files for flux jobs `f3cMCHLDMNu5`, `f3cMiZgKVDDy`, `f3cMpQqPjuiw`, `f3cMxBbPLv9d`, `f3cN2kx53B2o`, `f3cN3nXho9rP`, `f3cN5VTtsPWP`, `f3cNANZK5J1V`, `f3cNB48LsWNB`, `f3cNfrMYm1GB`, `f3cNt51qKjWw`, `f3cNWTvVDx7h`, `f3cP6CubiRBM`, `f3cW2MtcJkto` were deleted once this work was complete. Citations of those job IDs below are provenance only; the figures quoted from them are the sole surviving record.
+
 ## Problem
 
 `fix-hang-rebalance.md` H2's partitioner arm gates on `UpwardSweep` and
