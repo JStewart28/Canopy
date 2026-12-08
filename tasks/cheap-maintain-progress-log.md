@@ -1261,3 +1261,72 @@ nothing.
   above). The replay's largest leaf is 64 at `ncrit` 64, so this should not
   bind there, but a `dense/` Rebalance with `reason=LeafOccupancy` right
   after a Rebalance would point to it.
+
+## T5 review
+
+**Verdict:** Passed
+**Reviewed:** `da5bcdb^..13768da`
+**Evidence:** implementing session's jobs, output read.
+
+- `f3pmoonVEMSX` (`scripts/tuolumne/run_ctest_cheap_t5_serial.flux`, output
+  `build-tuolumne/canopy-ctest-cheap-t5-serial.f3pmoonVEMSX.log`, kept
+  `ctest-cheap-t5-serial.f3pmoonVEMSX.LastTest.log`): COMPLETED, rc 0, queue
+  wait 10 s, run time 3.4 min. Echoes HEAD `13768da`; 18/18
+  `^Canopy_Test_(MultiSolve|TreeBuilder|DownwardSweep)_MPI_SERIAL_np_[1-6]$`
+  passed. The `MultiSolve_SERIAL` binary predates the `13768da` commit time,
+  but that commit changes only a comment in `tests/tstMultiSolve.hpp`, and
+  the only later commit (`bcff44c`) touches `tasks/` only.
+- `f3pmrHHvvD6P` (`run_ctest_cheap_t5_hip.flux`, output
+  `build-tuolumne/canopy-ctest-cheap-t5-hip.f3pmrHHvvD6P.log`, kept
+  `ctest-cheap-t5-hip.f3pmrHHvvD6P.LastTest.log`): COMPLETED, rc 0, queue wait
+  12 s, run time 2.3 min, HEAD `13768da`; 12/12 HIP np 1–4 passed.
+
+Both directions, from the `[t5-admissible]` and `[t5-balance]` lines, equal on
+the two backends: in the factor-2.0 arm every Migrate has reason None and
+`ilist_builds` flat across it (4 at np 1, 1 at np 2–6), and every Rebalance
+and Rebuild raises it by one. The 1.0001 arm has Rebalance with
+`LeafOccupancy` at every rank count. The three refusal cases and
+`completeOctantsBalance` are OK at every rank count; draw 1 balances with
+744–840 cells added on, 27–68 off. The Met. paragraph agrees with every
+output.
+
+Reading: the admissible branch branches only on `RebinResult` (global) and
+`_rank_imbalance()` (all-reduced), so every rank makes the same collectives.
+The kept path changes neither the cell list, nor ownership (`redistribute` is
+`migrate_particles` only; no `refresh_ownership_for_current_tree`), nor the
+communication plan, which reads keys, geometry and owners and never
+`global_count` (`## T2` audit), so `TopologyChange::None` is valid there. A
+rejected tree is replaced by `build()` before `_finish_topology_change`, as
+`## T4 review` Affects requires. `refine_leaves_occupied` appends children
+after their parents, so `rebin`'s reverse pass still holds on a balanced tree,
+and `build_rebin_mirrors()` runs after `balance()`. No new kernel in
+`Canopy_Solver.hpp`. Every touched file is in **Fill in** or is a criterion
+run script, as in T1–T4. **Removes**: the Known Issue text is gone from
+README, `src`, `tests` and `examples`. The diff made nothing dead:
+`_finish_topology_stable` keeps its `migrate()` and `ExactTopology` callers,
+and `_fill_report`'s imbalance moved into `_rank_imbalance()`, which both
+callers use. The prompt file `tasks/cheap-maintain_T5.md` is gone.
+
+Mechanical pass (`review_checks.py`): K4 (3) are host mirrors in the new
+`tstTreeBuilder.hpp` checks; S2 (5) are prose comments in `auto_maintain`'s
+header and the `Reason` comment; both dismissed. M1 (1) is finding 1.
+
+1. [nit] `src/Canopy_Solver.hpp:864`: the new `[Canopy diag]` line takes its
+   rank from `MPI_COMM_WORLD`, not `_comm`, as the existing diagnostic lines
+   do; under a sub-communicator the line is printed by the wrong rank or not
+   at all. Profiling-only output. Accepted; fold into any later edit that
+   touches the diagnostic lines.
+2. [follow-up] `AutoAdmissible`'s fixture (`## T5`, "Bugs only running
+   revealed") keeps the tree for only one evaluation at np 2–6, and there the
+   1.0001 arm's Rebalances fall on post-Rebuild trees that both arms reject,
+   so the failure direction is distinct from the on direction only at np 1
+   and np 6. The criterion as written is met. A long kept run is first
+   exercised by T6's replay.
+3. [follow-up] No test reaches `Reason::Strays` or `Reason::RankImbalance`
+   through `auto_maintain`. Both are reachable only by fixtures the design
+   did not ask for (strays need a non-complete tree, which the constructor
+   refuses; imbalance needs a tolerance tighter than the redistributed
+   counts). A `MultiSolve` arm with `rebalance_imbalance_tolerance` 0 at
+   np ≥ 2 would cover the latter, if wanted.
+
+**Affects:** none
