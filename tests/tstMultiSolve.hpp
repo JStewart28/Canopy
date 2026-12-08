@@ -1851,9 +1851,12 @@ TEST( MultiSolve, AutoAdmissible_NearOccupied )
 //---------------------------------------------------------------------------//
 // Test 4e: a particle moved into a pruned leaf. The draw is two tight
 // Gaussian blobs, half the particles each, around (0.25, 0.25, 0.25) and
-// (0.75, 0.75, 0.75) with sigma 0.03, clamped to [0, 1], 400 per rank from
-// mt19937(4242 + 7919 * rank); the space between them holds empty leaves
-// that touch no occupied leaf at every rank count. After setup under
+// (0.75, 0.75, 0.75) with sigma 0.01, clamped to [0, 1], 400 per rank from
+// mt19937(4242 + 7919 * rank). Each blob then sits inside one depth-2 cell,
+// and that cell's sibling toward the root centre touches no occupied leaf,
+// at every rank count. Rank 0 prints the first solve's largest per-particle
+// gradient difference between the NearOccupied and All arms (not asserted).
+// After setup under
 // AdmissibleTopology and NearOccupied, rank 0 moves one particle to the
 // centre of the first pruned leaf (in cell-list order) whose centre is
 // inside root_box(), so the escape check passes. auto_maintain must return
@@ -1864,7 +1867,7 @@ TEST( MultiSolve, AutoAdmissible_NearOccupied )
 TEST( MultiSolve, OutsideLiveSet_Rebalances )
 {
     using namespace MultiSolveTest;
-    using DataTypes = Cabana::MemberTypes<double[3], double[1]>;
+    using DataTypes = Cabana::MemberTypes<double[3], double[1], int>;
     using AoSoA_t = Cabana::AoSoA<DataTypes, TEST_MEMSPACE>;
     using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
     using Solver_t =
@@ -1884,6 +1887,7 @@ TEST( MultiSolve, OutsideLiveSet_Rebalances )
         int num_cells = 0;
         int leaf = -1;
         double center[3] = { 0.0, 0.0, 0.0 };
+        std::vector<double> first_grad; // rank 0, 3 per particle by id
     };
 
     // `to`: where rank 0's particle 0 goes; null picks the leaf here.
@@ -1893,14 +1897,16 @@ TEST( MultiSolve, OutsideLiveSet_Rebalances )
         AoSoA_ht h( "two_blobs_h", npp );
         auto hp = Cabana::slice<0>( h );
         auto hq = Cabana::slice<1>( h );
+        auto hid = Cabana::slice<2>( h );
         std::mt19937 gen( 4242 + 7919 * rank );
-        std::normal_distribution<double> blob( 0.0, 0.03 );
+        std::normal_distribution<double> blob( 0.0, 0.01 );
         for ( int i = 0; i < npp; ++i )
         {
             const double c = ( i % 2 == 0 ) ? 0.25 : 0.75;
             for ( int d = 0; d < 3; ++d )
                 hp( i, d ) = std::clamp( c + blob( gen ), 0.0, 1.0 );
             hq( i, 0 ) = 1.0;
+            hid( i ) = rank * npp + i;
         }
         AoSoA_t particles( "two_blobs", npp );
         Cabana::deep_copy( particles, h );
@@ -1919,6 +1925,39 @@ TEST( MultiSolve, OutsideLiveSet_Rebalances )
         solver.template setup<0, 1>( particles, npp );
         arm.setup = solver.last_maintenance();
         arm.num_cells = static_cast<int>( solver.builder().cells().size() );
+
+        solver.template solve<0, 1>( particles, /*compute_gradient=*/true );
+        {
+            const int n_loc = solver.num_local_particles();
+            auto g_h = Kokkos::create_mirror_view_and_copy(
+                Kokkos::HostSpace(), solver.gradient() );
+            auto id_h = Canopy::create_mirror_view_and_copy(
+                Kokkos::HostSpace(), Cabana::slice<2>( particles ), "arm_id" );
+            std::vector<double> loc( 4 * n_loc );
+            for ( int i = 0; i < n_loc; i++ )
+            {
+                loc[4 * i] = id_h( i );
+                for ( int d = 0; d < 3; d++ )
+                    loc[4 * i + 1 + d] = g_h( i, 0, d );
+            }
+            const int len = 4 * n_loc;
+            std::vector<int> lens( nprocs ), displs( nprocs, 0 );
+            MPI_Gather( &len, 1, MPI_INT, lens.data(), 1, MPI_INT, 0,
+                        MPI_COMM_WORLD );
+            for ( int r = 1; r < nprocs; r++ )
+                displs[r] = displs[r - 1] + lens[r - 1];
+            std::vector<double> all( rank == 0 ? 4 * npp * nprocs : 0 );
+            MPI_Gatherv( loc.data(), len, MPI_DOUBLE, all.data(), lens.data(),
+                         displs.data(), MPI_DOUBLE, 0, MPI_COMM_WORLD );
+            if ( rank == 0 )
+            {
+                arm.first_grad.assign( 3 * npp * nprocs, 0.0 );
+                for ( int i = 0; i < npp * nprocs; i++ )
+                    for ( int d = 0; d < 3; d++ )
+                        arm.first_grad[3 * static_cast<int>( all[4 * i] ) + d] =
+                            all[4 * i + 1 + d];
+            }
+        }
 
         if ( to )
         {
@@ -1973,11 +2012,26 @@ TEST( MultiSolve, OutsideLiveSet_Rebalances )
 
     if ( rank == 0 )
     {
-        std::printf( "[t5b-outside] nprocs %d cells %d pruned_leaves %d leaf %d "
+        double max_rel = 0.0;
+        for ( std::size_t i = 0; i + 2 < all.first_grad.size(); i += 3 )
+        {
+            double dg2 = 0.0, g2 = 0.0;
+            for ( int d = 0; d < 3; ++d )
+            {
+                const double diff = near.first_grad[i + d] - all.first_grad[i + d];
+                dg2 += diff * diff;
+                g2 += all.first_grad[i + d] * all.first_grad[i + d];
+            }
+            max_rel = std::max( max_rel, g2 > 0.0 ? std::sqrt( dg2 / g2 )
+                                                  : std::sqrt( dg2 ) );
+        }
+        std::printf( "[t5b-outside] nprocs %d cells %d pruned_leaves %d "
+                     "first_grad_max_rel %.3e leaf %d "
                      "center (%.6f, %.6f, %.6f) near action %d reason %d "
                      "outside_live %lld | all cells %d action %d reason %d "
                      "outside_live %lld\n",
                      nprocs, near.num_cells, near.setup.num_pruned_leaves,
+                     max_rel,
                      near.leaf, near.center[0], near.center[1], near.center[2],
                      static_cast<int>( near.after.action ),
                      static_cast<int>( near.after.reason ),
