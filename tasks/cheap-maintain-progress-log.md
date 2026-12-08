@@ -137,3 +137,155 @@ from the application's profiled 200-step runs with the same Canopy build.
 - T1: its `keys_changed` sequence on `dense/` is the replica's sequence above.
 - T2: about 14,200 empty leaves on level 2001 is the expected count.
 - T6: the frozen-tree numbers are the replay prediction it checks against.
+
+## T1
+
+**Commits:** `88a6b00` (code, example, job script, README); this section and
+the design doc's T1 status in the commit that follows it.
+
+**Jobs:**
+
+- `f3pkMh4P8Dm1`: `scripts/tuolumne/run_maintain_replay.flux`, 1 node pdebug,
+  binary built from `88a6b00` (provenance at the top of the flux output). Job
+  rc 0, each launch rc 0, about 2 min wall. It shows the baseline: Rebalance
+  at every evaluation, `reason=KeysChanged`, at np 1 and np 4.
+  - Flux output: `build-tuolumne/maintain_replay/canopy-maintain-replay.f3pkMh4P8Dm1.log`
+  - `dense/` np 1: `build-tuolumne/maintain_replay/replay_dense_np01.f3pkMh4P8Dm1.log`
+  - `dense/` np 4: `build-tuolumne/maintain_replay/replay_dense_np04.f3pkMh4P8Dm1.log`
+  - `sparse/` np 4: `build-tuolumne/maintain_replay/replay_sparse_np04.f3pkMh4P8Dm1.log`
+
+**Decisions made before this session** (from the T1 prompt):
+
+- The driver takes flags only for `FmmConfig` fields that exist: `--ncrit`,
+  `--max-depth`, `--mac-theta`, `--bbox-tol` (all six tolerances),
+  `--quantize-root`, `--replication-depth`, `--imbalance-tolerance`,
+  `--softening`, `--near-softening-factor`, `--m2l-op-count-cap`, plus
+  `--label`. T2 adds `--complete-octants`; T5 adds `--maintain-policy`,
+  `--max-leaf-occupancy-factor` and `--rebalance-imbalance-tolerance`.
+- No `--order` flag. The order is the `Solver`'s `P_ORDER`, `constexpr int
+  P_ORDER = 3` in the driver, printed as `P=3` in `REPLAY_CONFIG`.
+
+**Decisions made in this session:**
+
+- `MaintenanceReport` is nested in `Solver`, beside `MaintenanceAction`, since
+  it holds one. Callers name it `Solver_t::MaintenanceReport`.
+- `_fill_report` runs at the end of every path. Paths and what they report:
+  `setup()` and `rebuild()` → `Rebuild`/`None`/`keys_changed -1`;
+  `auto_maintain` escape → `Rebuild`/`Escaped`/-1; `auto_maintain` key change
+  → `Rebalance`/`KeysChanged`/k; `auto_maintain` stable → `Migrate`/`None`/0;
+  `rebalance()` → `Rebalance`/`None`/-1; `migrate()` → `Migrate`/`None`/0, or
+  `Rebalance`/`KeysChanged`/k when it falls back to the topology-change path.
+- The key-set symmetric difference is a private helper,
+  `_count_key_changes`, used by `auto_maintain` (inside `TIMER_MAINT_KEY_DIFF`,
+  as before) and by `migrate()`. `migrate()`'s early-exit loop is replaced by
+  the full count so its report can carry `keys_changed`; same big-O, one hash
+  lookup per cell. Its decision (`k > 0` ⇔ some new key is missing or the sizes
+  differ) is unchanged. The `[Canopy diag]` lines print the same values.
+- `rank_imbalance` is computed: one `MPI_Allreduce(MPI_MAX)` of `_num_local`
+  per report; the global count is the sum of the replicated leaves'
+  `global_count`. Every path that fills the report is already a collective
+  entered by every rank, so the added collective cannot desynchronize them.
+
+**Report fields after T1:** `action`; `reason` ∈ {`None`, `KeysChanged`,
+`Escaped`} (`Strays`, `LeafOccupancy`, `RankImbalance` exist but are never
+reported); `keys_changed` as above; `strays` always −1; `max_leaf_count` the
+largest leaf `global_count` of the final tree; `rank_imbalance` max local ÷
+mean − 1 after the call; `num_cells`, `num_leaves` from the final cell list;
+`num_empty_leaves` counted (leaves with `global_count == 0`), always 0 today.
+
+**Rows for later levels:** every rank reads the whole level file (11.6 MB)
+and sets each local particle's position from the `Row` (`int`) AoSoA member,
+through a host mirror of the AoSoA. The first level is read as rank r's slice
+`[r·N/np, (r+1)·N/np)` only. Charges are drawn by streaming
+`mt19937(1234)`, U[−1, 1], three per row in row order up to the rank's last
+row.
+
+**Build:** `cmake .` was re-run in `build-tuolumne/` (with its existing
+cache) because the new subdirectory was not picked up, then
+`make -j 8 maintain_replay`. The project sets no warning flags and has no
+`.clang-tidy` or `compile_commands.json`. A one-off compile of
+`maintain_replay.cpp` with the build's flags plus `-Wall -Wextra` (output to
+`/tmp`) gives 8 warnings, all in files T1 did not touch
+(`Canopy_CommunicationPlan.hpp:1429`, `Canopy_DownwardSweep.hpp:3390`,
+`Canopy_TreeBuilder.hpp:239,452`), none in `Canopy_Solver.hpp` or the
+example. No test target was built.
+
+**`REPLAY` sequences** (identical at np 1 and np 4 except `imbalance`):
+
+```
+dense/   level  2002 2003 2004 2005 2006 2007 2008 2009 2010 2011 2012 2013
+         keys     92   93  121   73   98   67   75   93   98   84   66   75
+         cells 23627 23636 23629 23632 23648 23631 23642 23637 23615 23659 23653 23624
+         all action=Rebalance reason=KeysChanged; max_leaf 64; ilist_builds 2..13
+         setup (2001): 23613 cells, 18889 leaves
+         imbalance np 4: 0.019-0.029 (0.0265 at setup)
+sparse/  level  2010 2020 2030 2040 2050 2051
+         keys    640  563  638  621  650  101
+         all action=Rebalance reason=KeysChanged; ilist_builds 2..7
+```
+
+The `dense/` sequence equals the replica's and Canopy's `[Canopy diag]`
+first-of-group values in `## Measurements` at all 12 levels, so the driver's
+configuration matches the replica's (R6).
+
+**Baseline medians**, ms per evaluation, median over the 12 `dense/`
+evaluations of the mean across ranks (max across ranks in parentheses where
+it differs by more than 5 %). Whole maintain and whole solve are the driver's
+fenced `drv_call_wall`.
+
+```
+                               np 1     np 4
+auto_maintain (whole call)    679.8    296.4
+  comm_plan_build             491.6    192.3
+    commplan_dtt_traversal     97.5     30.9
+    commplan_finalize_m2l     297.8    135.7
+    commplan_finalize_p2p      92.2     22.1
+  maint_sweep_setup           129.0     38.1
+  repartition                  13.3     26.4
+  maint_compare_build          21.1     14.8
+  builder_build                18.9     12.8
+  sort_by_leaf                  2.7      1.4
+  maint_key_snapshot            1.1      1.9
+  maint_key_diff                0.2      0.2
+  maint_rebuild_check           0.1      0.1
+solve (whole call)            857.1    401.6 (581.1)
+  dn_build_ilist              382.4    165.4
+    ilist_s3_classify_pairs   257.3    126.1
+  m2l_kernel                   91.6     26.4
+  p2p_total                   370.7    181.3 (361.0)
+evaluation (maintain + solve) 1536.9   698.0
+```
+
+`sparse/` np 4 is within 3 % of `dense/` np 4 on every key above.
+
+Against the application's table in the design's Problem section, maintenance
+is close (680 vs 653 ms at np 1, 296 vs 248 at np 4), but the solve differs:
+`dn_build_ilist` 382 vs 283, `p2p_total` 371 vs 239 (`p2p_inter_kernel`),
+`m2l_kernel` 92 vs 142 at np 1. The application's charges, solve options and
+evaluation points are not the driver's, so the solve split is not expected to
+match; T6 compares against this table, not that one.
+
+At np 4, `p2p_total` max over ranks is twice its mean (361 vs 181 ms), while
+the particle imbalance is 2–3 %. P2P work is unbalanced across ranks under
+the ParMETIS partition already in the baseline: R4's concern holds before any
+topology is kept.
+
+np 1 binding: mpibind gives the single rank all four GPUs (`gpus 0,1,2,3`), as
+in the reference `scaling_ctq_shared_np01.flux`; Kokkos uses one device. np 4
+binds one GPU per rank.
+
+**Affects:**
+
+- T2: the driver lacks `--complete-octants`; add it in `maintain_replay.cpp`'s
+  option table and in the README paragraph's usage block. Compare its overhead
+  against the np 1 and np 4 medians above. `num_empty_leaves` is already
+  counted by `_fill_report`, so the `empty_leaves=` field will show T2's leaves
+  without further change.
+- T5: fill `strays`, `Strays`, `LeafOccupancy`, `RankImbalance` in
+  `_fill_report`'s callers; `rank_imbalance` is already computed after every
+  path and can be reused for the admissibility check only if it is taken after
+  `redistribute` (it is computed at the end of the path). Add the three flags
+  to the option table and README usage block.
+- T6: the baseline is the table above (evaluation 1,537 ms at np 1, 698 ms at
+  np 4), not the application's table; `p2p_total` max/mean is already 2.0 at
+  np 4, so judge R4 drift against that ratio, not against 1.

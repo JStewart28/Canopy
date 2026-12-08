@@ -1,6 +1,6 @@
 # Cheap maintenance for slowly moving particles
 
-**Status:** NOT STARTED
+**Status:** IN PROGRESS
 
 ## Problem
 
@@ -358,7 +358,7 @@ treats as settled.
 
 ## Task sequence
 
-### T1 — `MaintenanceReport` and the replay driver; baseline — **NOT STARTED**
+### T1 — `MaintenanceReport` and the replay driver; baseline — **DONE**
 
 **Depends on:** none.
 
@@ -373,8 +373,9 @@ treats as settled.
     `Escaped` or `None`.
   - The existing `[Canopy diag]` lines stay.
 - `examples/06_maintain_replay/` (`maintain_replay.cpp`, `CMakeLists.txt`),
-  added to `examples/CMakeLists.txt` under `Canopy_ENABLE_PROFILING` as
-  `05_scaling_breakdown` is.
+  added to `examples/CMakeLists.txt` by an unconditional `add_subdirectory`,
+  with the `if(Canopy_ENABLE_PROFILING)` guard inside the example's own
+  `CMakeLists.txt`, as `05_scaling_breakdown` is.
   - Arguments: a directory of `positions_<level>.f64`, plus flags for
     `ncrit`, `max_depth`, `mac_theta` and the replay configuration's other
     `FmmConfig` values. Defaults are the replay configuration (Problem). T2
@@ -393,11 +394,12 @@ treats as settled.
     and the timer keys as `05_scaling_breakdown` prints them
     (`CANOPY_TIMER … key=<k> min_s max_s mean_s`), with
     `Profiling::set_reporting(false)` on every rank.
-- `scripts/tuolumne/run_maintain_replay.flux`: 1 node, pdebug, `-t 15m`. Runs
-  the HIP build at np 1 and np 4 on `dense/`, then np 4 on `sparse/`, into one
-  log per launch.
-- `README.md`: the report in "Typical Usage Pattern"; the example in its
-  examples list.
+- `scripts/tuolumne/run_maintain_replay.flux`: 1 node, pdebug,
+  `# flux: --time-limit=15m`. Runs the HIP build at np 1 and np 4 on `dense/`,
+  then np 4 on `sparse/`, into one log per launch.
+- `README.md`: the report in "Typical Usage Pattern"; a paragraph for the
+  example, with its arguments, beside the `05_scaling_breakdown` paragraph
+  under "Profiling".
 
 **Removes:** nothing.
 
@@ -425,6 +427,15 @@ It runs a few minutes; wait for it in the session.
   `comm_plan_build`, `repartition`, `dn_build_ilist`, `m2l_kernel`,
   `p2p_total` and the whole maintain and solve, at np 1 and np 4. That is the
   baseline T6 compares against.
+
+**Met.** Job `f3pkMh4P8Dm1` (commit `88a6b00`, HIP, profiling level 2) exited
+0 with all three launches at rc 0. On `dense/` at np 1 and at np 4, all 12
+`REPLAY` lines are `action=Rebalance reason=KeysChanged` with `keys_changed`
+92, 93, 121, 73, 98, 67, 75, 93, 98, 84, 66, 75, equal to the replica's, and
+level 2001 has 18,889 leaves, the replica's count. `ilist_builds` goes 1 (setup
+solve) through 13, one per evaluation. On `sparse/` all 6 lines are Rebalance.
+The medians at np 1 and np 4 are in the log's `## T1`. Test stems were neither
+built nor run (none is named).
 
 ### T2 — Complete octants in `TreeBuilder::build()` — **NOT STARTED**
 
