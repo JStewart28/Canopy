@@ -13,13 +13,14 @@
 // tstLaplaceSolve — the solve-level gate for the solid-harmonic far field.
 //
 // One frozen FMM configuration is driven for 12 timesteps and the state
-// after the 12th solve is gated three ways, split by rank count because the
-// leaf partition is not reproducible run-to-run above two ranks
-// (TreePartitioner::partition_leaves uses Zoltan2 multijagged; see
-// src/Canopy_TreePartitioner.hpp:417-419 and README "Known Issues"):
+// after the 12th solve is gated three ways, split by rank count; the bitwise
+// gate stays at np 1-2 (README "Known Issues", the cell partition's
+// reproducibility):
 //
 //   bitForBitArtifacts  np 1-2  four internal artifacts, on their *bit
-//                               patterns*, against committed reference data
+//                               patterns*, against committed SERIAL-generated
+//                               reference data; Kokkos::Serial only, skipped
+//                               on every other backend
 //   crossRankAgreement  np 2-6  the np=k field reproduces the committed np=1
 //                               field to floating-point reassociation
 //   matchesDirectSum    np 1-6  the field matches a brute-force O(N^2) sum at
@@ -88,6 +89,7 @@
 #include <map>
 #include <random>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -157,24 +159,38 @@ enum FieldIdx
 // every rank count from 1 to 6, against the committed reference data, at the
 // frozen configuration above (600 particles, num_steps = 12, charges on
 // [0.5, 1.5], dt = 1.0e-4, softening = 0.0, migrate between steps) on the
-// SERIAL backend. Every rank count had a live far field at the last solve:
-// 103 cells, n_unique_ops 686 at np=1 and 111-386 per rank at np 2-6, with
-// total_fallback_pair_count() 0 throughout. The full per-rank-count tables
-// are in tasks/abstract-solver-backend-progress-log.md, section T1.
+// SERIAL backend (tasks/abstract-solver-backend-progress-log.md, section T1).
+// They were pinned before mac_satisfied rejected exact ties
+// (tasks/01_fix-tests-progress-log.md, F4), and were not moved by it. Since
+// that change every rank count still has a live far field at the last solve:
+// 103 cells, n_unique_ops 724 at np=1 and 121-400 per rank at np 2-6, with
+// total_fallback_pair_count() 0 throughout.
 //
-// LS_CROSS_RANK_TOL is 100x the worst measured cross-rank deviation, which is
-// 5.5987399483706545e-12 (np=4, gradient). The potential deviations run
-// 9.6e-14 to 1.1e-12 and the gradient deviations 6.4e-13 to 5.6e-12 across
-// np 2-6 — reassociation level, three orders of magnitude below the 1.0e-9
-// threshold above which a deviation would no longer be attributable to
-// summation order (see risk R8). Do not raise this to accommodate a failure:
-// re-measure at LS_NUM_STEPS = 1 and report.
+// LS_CROSS_RANK_TOL was set at 100x the worst cross-rank deviation measured
+// then, 5.5987399483706545e-12 (np=4, gradient), when L2P took its gradient by
+// central finite difference. That difference divided reassociation-level
+// noise in the potential by its step h, and the velocity update carried it
+// into the positions; the last FD-era measurement (canopy0 C11, flux job
+// f3cvvFhTd4Fh) put the worst SERIAL deviation at 3.1698852757250945e-12
+// (np=5, gradient).
 //
-// LS_DIRECT_SUM_TOL is 3x the worst measured direct-sum deviation, which is
-// 3.2093610363952985e-07 (np=2, potential). The gradient deviations are
-// 4.24e-08 at every rank count and the potential deviations agree to ten
-// digits across all six, as they should: the direct-sum error is truncation,
-// not partitioning.
+// Since L2P's gradient became analytic (canopy0 C11) the deviations are at
+// reassociation level proper: across np 2-6 on SERIAL (flux job f3cvrmBCmKd1)
+// the potential deviations run 9.6e-16 to 1.5e-15 and the gradient deviations
+// 3.1e-18 to 1.9e-16, worst 1.4936928404867131e-15 (np=2, potential); HIP at
+// np 2-4 (f3cvrmKe1Eco) is within the same range. The tolerance was left
+// where it was, a ~4e5x margin, and still sits below the 1.0e-9 threshold
+// above which a deviation would no longer be attributable to summation order
+// (see risk R8). Do not raise this to accommodate a failure: re-measure at
+// LS_NUM_STEPS = 1 and report.
+//
+// LS_DIRECT_SUM_TOL was set at 3x the worst direct-sum deviation measured
+// then, 3.2093610363952985e-07 (np=2, potential). With the analytic gradient
+// the worst is 3.306326554717661e-07 (np 2-3, potential), a 2.9x margin. The
+// gradient deviations are 4.3324813e-08 at every rank count, identical to
+// eleven digits, and the potential deviations agree to nine digits across all
+// six, as they should: the direct-sum error is truncation, not partitioning,
+// and C11 did not move it (4.33248e-08 under the finite difference too).
 //
 // The direct-sum check is a truncation bound in any case: the solid-harmonic
 // far-field error goes as theta^(P+1) = 0.5^7 ~ 8e-3 at this configuration,
@@ -222,6 +238,54 @@ static constexpr double LS_CROSS_RANK_R8_THRESHOLD = 1.0e-9;
 // ---------------------------------------------------------------------------
 static constexpr int LS_BUDGET_KEYS = 64;
 static constexpr double LS_BUDGET_POTENTIAL_TOL = 5.0e-2;
+
+// ---------------------------------------------------------------------------
+// The M2L key-DEMAND checks (testM2LKeyDemandConstrained and
+// testM2LKeyDemandDefault). Like the pair above these configure a solve of
+// the same problem beside the frozen one and reach no reference file.
+//
+// LS_DEMAND_BUDGET_KEYS is ONE column, deliberately the smallest cap that is
+// still a cap: the merge admits the first key it sees and refuses every one
+// after it, so m2l_n_unique_ops() is pinned at exactly 1 on every rank and
+// the demanded count is free to be whatever the tree wants. That makes
+// "demand > realized" a statement with a known left-hand side rather than a
+// comparison of two measurements, and it holds at every rank count without
+// re-measuring: the frozen configuration realizes 111-686 keys per rank, so
+// no rank can fail to have a second key to refuse. A budget of 64 columns —
+// what LS_BUDGET_KEYS uses — would NOT do: at a larger cap some rank at some
+// rank count overflows nothing (measured at 256 columns, rank 1 at np=3), and
+// then the strict inequality is vacuous rather than false.
+//
+// These cases assert on m2l_n_demanded_ops(), which is -1 in a build without
+// CANOPY_ENABLE_PROFILING. Both bodies branch on that define: under it they
+// assert the demand relation, and without it they assert the SENTINEL, so the
+// same suite is meaningful in both builds and a `~profiling` build cannot
+// quietly report 0 and be read as "this tree wants no keys".
+// ---------------------------------------------------------------------------
+static constexpr int LS_DEMAND_BUDGET_KEYS = 1;
+
+// ---------------------------------------------------------------------------
+// The M2L operator COUNT-CAP checks (testM2LOpCountCapConstrained and
+// testM2LOpCountCapBounds, and the default-cap assertion in
+// testM2LKeyDemandDefault).
+//
+// LS_COUNT_CAP_KEYS is the small cap the constrained case drives, with the
+// byte budget left at FmmConfig's 2 GB default so the COUNT is unambiguously
+// the constraint that bound: 2 GB at 21952 B per key is 97 823 columns, four
+// orders of magnitude above this, so a realized count of 4 can only have come
+// from the count cap. Four rather than one so the case is distinguishable
+// from the one-column byte-budget case above — a cap of 1 would pass equally
+// if the count cap were silently ignored and the budget had been applied
+// instead.
+//
+// LS_DEFAULT_OP_COUNT_CAP is DownwardSweep::M2L_OP_COUNT_CAP written out as a
+// literal, deliberately, and it is the one place in this file where a derived
+// value would be weaker than a literal: the claim being asserted is that the
+// default cap did not MOVE when it became configurable, and a value read off
+// the class would track any move and assert nothing.
+// ---------------------------------------------------------------------------
+static constexpr int LS_COUNT_CAP_KEYS = 4;
+static constexpr int LS_DEFAULT_OP_COUNT_CAP = 32768;
 
 static const char* const LS_DATA_FILE =
     CANOPY_TEST_DATA_DIR "/laplace_solve_P6.txt";
@@ -725,15 +789,24 @@ struct SolveOutcome
 // the callback so a mismatch can dump the full arrays without solving a
 // second time.
 // ---------------------------------------------------------------------------
-// `m2l_op_table_byte_budget` is the ONE configuration knob this driver takes,
-// and 0 means "leave FmmConfig's default in place" — which is what the three
-// bodies gating the frozen configuration pass, so their solves are the same
-// solve they always were. Only testOpTableByteBudget passes a non-zero value,
-// to make the operator table's byte budget bind before its count cap. The
-// frozen-configuration block above is untouched by it: a budget changes which
-// pairs get an operator column, not the problem being solved.
+// `m2l_op_table_byte_budget` and `m2l_op_count_cap` are the TWO configuration
+// knobs this driver takes — the two halves of the operator table's cap — and
+// 0 means "leave FmmConfig's default in place" for either, which is what the
+// three bodies gating the frozen configuration pass, so their solves are the
+// same solve they always were. testOpTableByteBudget passes a non-zero budget,
+// to make the table's byte budget bind before its count cap;
+// testM2LOpCountCapConstrained passes a non-zero count cap, to make the count
+// cap bind at a generous budget. The frozen-configuration block above is
+// untouched by either: a cap changes which pairs get an operator column, not
+// the problem being solved.
+//
+// 0 as "leave the default" means a count cap of 0 — legal in FmmConfig, and
+// meaning no column at all — cannot be driven through here. That case is
+// checked directly on a sweep by testM2LOpCountCapBounds, which needs no
+// solve to see zero columns.
 template <class MemorySpace, class ExecutionSpace, class Fn>
-void with_laplace_solve( Fn&& after, std::size_t m2l_op_table_byte_budget = 0 )
+void with_laplace_solve( Fn&& after, std::size_t m2l_op_table_byte_budget = 0,
+                         int m2l_op_count_cap = 0 )
 {
     constexpr int P = LS_P;
     using Scalar = double;
@@ -847,6 +920,8 @@ void with_laplace_solve( Fn&& after, std::size_t m2l_op_table_byte_budget = 0 )
     cfg.softening = 0.0;
     if ( m2l_op_table_byte_budget > 0 )
         cfg.m2l_op_table_byte_budget = m2l_op_table_byte_budget;
+    if ( m2l_op_count_cap > 0 )
+        cfg.m2l_op_count_cap = m2l_op_count_cap;
 
     Solver_t solver( MPI_COMM_WORLD, cfg );
     solver.template setup<Position, Charge>( particles, n_local_initial );
@@ -864,10 +939,8 @@ void with_laplace_solve( Fn&& after, std::size_t m2l_op_table_byte_budget = 0 )
     // migrate(), and never rebalance(), rebuild() or auto_maintain():
     // migrate moves particles to the ranks that already own their cells and
     // never repartitions, so the np 1-2 bitwise gate faces one partition
-    // rather than twelve. The partitioner is not reproducible run-to-run
-    // above two ranks (src/Canopy_TreePartitioner.hpp:417-419) and every
-    // further invocation is another opportunity for the np=2 cut to stop
-    // coming out the same way.
+    // rather than twelve. Every further partitioner invocation is another
+    // opportunity for the np=2 cut to stop coming out the same way.
     // -----------------------------------------------------------------------
     for ( int step = 0; step < LS_NUM_STEPS; step++ )
     {
@@ -1048,13 +1121,14 @@ void with_laplace_solve( Fn&& after, std::size_t m2l_op_table_byte_budget = 0 )
     std::printf( "[laplace-solve] nprocs=%d rank=%d steps=%d n_unique_ops=%d "
                  "fallback_pairs=%lld locals_ext=(%zu,%zu,%zu) "
                  "optab_ext=(%zu,%zu,%zu) a_extent=%zu initial_hash=%s "
-                 "op_budget=%zu op_cap=%d\n",
+                 "op_budget=%zu op_count_cap=%d op_cap=%d\n",
                  r.nprocs, r.rank, LS_NUM_STEPS, r.n_unique_ops,
                  r.fallback_pairs, r.locals_ext[0], r.locals_ext[1],
                  r.locals_ext[2], r.optab_ext[0], r.optab_ext[1],
                  r.optab_ext[2], r.a_bits.size(),
                  hex64( initial_hash ).c_str(),
-                 cfg.m2l_op_table_byte_budget, ds.m2l_effective_op_cap() );
+                 cfg.m2l_op_table_byte_budget, cfg.m2l_op_count_cap,
+                 ds.m2l_effective_op_cap() );
     std::fflush( stdout );
 
     SolveOutcome<DS> outcome;
@@ -1126,22 +1200,34 @@ inline void field_scales( const std::vector<double>& pot,
 // Test bodies.
 // ---------------------------------------------------------------------------
 
-// np 1-2 only. The partition is not reproducible run-to-run above two ranks,
-// so there is no stable baseline to compare bit patterns against there.
+// Kokkos::Serial at np 1-2 only. The reference data is SERIAL-generated, and
+// Serial is the only execution space with a fixed accumulation order. The
+// gate holds three records, (1,0), (2,0) and (2,1); np >= 3 is covered by
+// crossRankAgreement and matchesDirectSum.
 template <class MemorySpace, class ExecutionSpace>
 void testBitForBitArtifacts()
 {
+    if ( !std::is_same_v<ExecutionSpace, Kokkos::Serial> )
+        GTEST_SKIP() << "bit-for-bit artifacts are gated on Kokkos::Serial "
+                        "only, and this backend is "
+                     << ExecutionSpace::name()
+                     << ": the reference data in " << LS_DATA_FILE
+                     << " was generated on SERIAL, and device backends "
+                        "accumulate with atomics, so their bit patterns vary "
+                        "run to run. crossRankAgreement and matchesDirectSum "
+                        "cover this backend. See tasks/01_fix-tests.md F3.";
+
     int nprocs = 0;
     MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
     if ( nprocs >= 3 )
         GTEST_SKIP() << "bit-for-bit artifacts are gated at np 1-2 only: "
-                        "TreePartitioner::partition_leaves uses the Zoltan2 "
-                        "multijagged algorithm, which is not reproducible "
-                        "run-to-run above two parts, so cell ownership — and "
-                        "with it locals(), the M2L operator table and the "
-                        "realized key set — moves between runs at np >= 3. "
-                        "See README.md \"Known Issues\" and "
-                        "tasks/abstract-solver-backend.md T1.";
+                        "the reference data holds the (1,0), (2,0) and (2,1) "
+                        "records, and cell ownership — and with it locals(), "
+                        "the M2L operator table and the realized key set — "
+                        "is the ParMETIS cell partition's, whose "
+                        "reproducibility above two ranks README.md "
+                        "\"Known Issues\" records. crossRankAgreement and "
+                        "matchesDirectSum cover np >= 3.";
 
     with_laplace_solve<MemorySpace, ExecutionSpace>(
         []( const auto& outcome, const auto& ds )
@@ -1752,6 +1838,664 @@ void testOpTableByteBudget()
            "consequence of the budget";
 }
 
+//---------------------------------------------------------------------------//
+// The key-demand counter at a cap of ONE column.
+//
+// Demand is what the tree asks the operator table for; m2l_n_unique_ops() is
+// what the cap grants. At the default budget the two are equal and neither
+// can tell you which it is, so this body squeezes the cap to a single column
+// and checks that the realized count follows the cap while the demanded count
+// does not.
+//
+// It also PRINTS everything a second build has to agree with: the realized
+// count, the realized key list, the fallback pair count and the effective
+// cap. The demand counter must change no answer, and that is checked by
+// diffing those figures between a +profiling and a ~profiling build rather
+// than by reading the instrumentation — an accidental write into ops or
+// key_to_op would move the overflow set and present as a tolerance failure
+// somewhere else entirely.
+//---------------------------------------------------------------------------//
+template <class MemorySpace, class ExecutionSpace>
+void testM2LKeyDemandConstrained()
+{
+    using Kernel = Canopy::LaplaceKernel<double, LS_P, LS_NCOMPS>;
+
+    // DERIVED, never a literal, for the reason testOpTableByteBudget gives:
+    // a basis whose coefficient width changes must not silently change which
+    // cap this test is exercising.
+    constexpr std::size_t bytes_per_key = Kernel::bytes_per_key;
+    const std::size_t one_column_budget =
+        bytes_per_key * static_cast<std::size_t>( LS_DEMAND_BUDGET_KEYS );
+
+    int rank = 0, nprocs = 1;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+
+    int realized = -1;
+    int demanded = -2;
+    int eff_cap = -1;
+    bool saturated = true;
+    long long fallback = -1;
+    std::vector<int> cells_at_depth;
+    std::string realized_keys;
+
+    with_laplace_solve<MemorySpace, ExecutionSpace>(
+        [&]( const auto& outcome, const auto& ds )
+        {
+            realized = outcome.bits.n_unique_ops;
+            fallback = outcome.bits.fallback_pairs;
+            demanded = ds.m2l_n_demanded_ops();
+            saturated = ds.m2l_demand_saturated();
+            eff_cap = ds.m2l_effective_op_cap();
+            cells_at_depth = ds.m2l_cells_at_depth();
+
+            // The realized key list, verbatim and in column order. This is
+            // the artifact the two builds are compared on; it is a string so
+            // one printf carries it whatever the count turns out to be.
+            std::ostringstream ks;
+            for ( const auto& k : ds.m2l_realized_keys() )
+                ks << "{" << k.max_d << "," << k.dd << "," << k.ii << ","
+                   << k.jj << "," << k.kk << "}";
+            realized_keys = ks.str();
+        },
+        one_column_budget );
+
+    std::ostringstream ds_str;
+    for ( std::size_t d = 0; d < cells_at_depth.size(); ++d )
+        ds_str << ( d ? "," : "" ) << cells_at_depth[d];
+
+    // The evidence line. Printed on every rank and at every rank count, so
+    // `ctest -V` carries it into the log whether or not anything failed.
+    std::printf( "[laplace-solve] nprocs=%d rank=%d m2l_demand_constrained "
+                 "budget=%zu eff_cap=%d realized=%d demanded=%d "
+                 "saturated=%d fallback=%lld realized_keys=%s "
+                 "cells_at_depth=[%s]\n",
+                 nprocs, rank, one_column_budget, eff_cap, realized,
+                 demanded, saturated ? 1 : 0, fallback,
+                 realized_keys.c_str(), ds_str.str().c_str() );
+    std::fflush( stdout );
+
+    // The cap must actually bind at one column, or everything below is
+    // vacuous.
+    EXPECT_EQ( eff_cap, LS_DEMAND_BUDGET_KEYS )
+        << "a budget of " << one_column_budget << " B at " << bytes_per_key
+        << " B per key did not produce a cap of " << LS_DEMAND_BUDGET_KEYS
+        << " column";
+    EXPECT_EQ( realized, LS_DEMAND_BUDGET_KEYS )
+        << "np=" << nprocs << " rank=" << rank
+        << " a one-column cap must realize exactly one operator column: the "
+           "merge admits the first key and refuses every later one, and the "
+           "frozen configuration gives every rank more than one key";
+    EXPECT_GT( fallback, 0 )
+        << "np=" << nprocs << " rank=" << rank
+        << " a one-column cap routed no pair to the per-pair fallback, so "
+           "this case is comparing a solve against itself";
+
+    // The occupied-depth vector is ungated state and must be there in both
+    // builds; it is what explains a level-keyed basis's key total.
+    EXPECT_FALSE( cells_at_depth.empty() )
+        << "m2l_cells_at_depth() is empty after a solve";
+
+#ifdef CANOPY_ENABLE_PROFILING
+    EXPECT_GT( demanded, realized )
+        << "np=" << nprocs << " rank=" << rank
+        << " the demanded key count (" << demanded
+        << ") is not strictly greater than the one column the cap allowed. "
+           "Either the counter is reading the admitted set instead of the "
+           "seen set, or it is being inserted into after the cap test rather "
+           "than before it";
+    EXPECT_FALSE( saturated )
+        << "np=" << nprocs << " rank=" << rank
+        << " the demanded set hit M2L_DEMAND_COUNT_CAP on a 600-particle "
+           "tree, so the count is a lower bound and the inequality above "
+           "means less than it appears to";
+#else
+    EXPECT_EQ( demanded, -1 )
+        << "np=" << nprocs << " rank=" << rank
+        << " a build without CANOPY_ENABLE_PROFILING must report the "
+           "unavailable sentinel -1 and never 0: zero demand is a legal "
+           "measurement (a tree with no M2L pairs), so a 0 here would read "
+           "as 'this tree wants no keys' and retire the question with a "
+           "wrong answer";
+    EXPECT_FALSE( saturated )
+        << "np=" << nprocs << " rank=" << rank
+        << " a build without CANOPY_ENABLE_PROFILING counts nothing and so "
+           "cannot have saturated";
+#endif
+}
+
+//---------------------------------------------------------------------------//
+// The key-demand counter at the DEFAULT budget, where nothing overflows.
+//
+// The complement of the case above and the one that catches a counter that
+// over-counts: if demand exceeded realized here, the counter would be seeing
+// keys the merge does not — a canonicalization applied twice, say — and every
+// demand figure measured with it would be inflated.
+//---------------------------------------------------------------------------//
+template <class MemorySpace, class ExecutionSpace>
+void testM2LKeyDemandDefault()
+{
+    int rank = 0, nprocs = 1;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+
+    int realized = -1;
+    int demanded = -2;
+    int eff_cap = -1;
+    bool saturated = true;
+    long long fallback = -1;
+
+    // Budget omitted: FmmConfig's default, which is the frozen
+    // configuration's own budget.
+    with_laplace_solve<MemorySpace, ExecutionSpace>(
+        [&]( const auto& outcome, const auto& ds )
+        {
+            realized = outcome.bits.n_unique_ops;
+            fallback = outcome.bits.fallback_pairs;
+            demanded = ds.m2l_n_demanded_ops();
+            saturated = ds.m2l_demand_saturated();
+            eff_cap = ds.m2l_effective_op_cap();
+        } );
+
+    std::printf( "[laplace-solve] nprocs=%d rank=%d m2l_demand_default "
+                 "eff_cap=%d realized=%d demanded=%d saturated=%d "
+                 "fallback=%lld\n",
+                 nprocs, rank, eff_cap, realized, demanded,
+                 saturated ? 1 : 0, fallback );
+    std::fflush( stdout );
+
+    EXPECT_GT( realized, 0 );
+    EXPECT_EQ( fallback, 0 )
+        << "np=" << nprocs << " rank=" << rank
+        << " the default-budget solve routed pairs to the per-pair fallback, "
+           "so 'nothing overflowed' is not the configuration being tested";
+
+    // The count cap became configurable; its DEFAULT must not have moved,
+    // because the default is the whole reason every existing configuration's
+    // overflow set is unchanged. Ungated on purpose: this is a claim about
+    // the effective cap, not about the demand counter, so it holds in a build
+    // without CANOPY_ENABLE_PROFILING too and is checked in both.
+    EXPECT_EQ( eff_cap, LS_DEFAULT_OP_COUNT_CAP )
+        << "np=" << nprocs << " rank=" << rank
+        << " a configuration that sets neither cap must still run at the "
+           "operator-column cap this sweep has always had. A different value "
+           "here means the default moved, and with it which pairs overflow "
+           "in every configuration that never asked for a change";
+
+#ifdef CANOPY_ENABLE_PROFILING
+    EXPECT_EQ( demanded, realized )
+        << "np=" << nprocs << " rank=" << rank
+        << " nothing overflowed at the default budget, so every key the "
+           "merge saw got a column and demand must equal realized. A demand "
+           "above realized means the counter sees keys the merge does not — "
+           "a key canonicalized a second time, or counted per pair instead "
+           "of per distinct key";
+    EXPECT_FALSE( saturated );
+#else
+    EXPECT_EQ( demanded, -1 )
+        << "np=" << nprocs << " rank=" << rank
+        << " a build without CANOPY_ENABLE_PROFILING must report -1, not 0";
+    EXPECT_FALSE( saturated );
+#endif
+}
+
+//---------------------------------------------------------------------------//
+// The operator COUNT cap, driven small against a generous byte budget.
+//
+// The complement of testOpTableByteBudget and of the two demand cases above:
+// those make the BYTE budget bind, this makes the COUNT cap bind while the
+// budget is left at FmmConfig's 2 GB default — worth 97823 columns at this
+// basis's bytes_per_key, four orders of magnitude above the cap. So a
+// realized count of LS_COUNT_CAP_KEYS here can only have come from the count
+// cap, and a count cap that was accepted and then ignored would present as a
+// realized count in the hundreds rather than as a crash.
+//
+// The realized and effective-cap assertions are UNGATED: they are claims
+// about the cap in force and the columns it admitted, neither of which is
+// profiling state. Only the demand comparison sits under the define.
+//---------------------------------------------------------------------------//
+template <class MemorySpace, class ExecutionSpace>
+void testM2LOpCountCapConstrained()
+{
+    using Kernel = Canopy::LaplaceKernel<double, LS_P, LS_NCOMPS>;
+
+    int rank = 0, nprocs = 1;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+
+    int realized = -1;
+    int demanded = -2;
+    int eff_cap = -1;
+    bool saturated = true;
+    long long fallback = -1;
+    std::size_t budget = 0;
+    std::string realized_keys;
+
+    // Budget argument 0: leave FmmConfig's default in place. The cap is the
+    // only knob this case moves.
+    with_laplace_solve<MemorySpace, ExecutionSpace>(
+        [&]( const auto& outcome, const auto& ds )
+        {
+            realized = outcome.bits.n_unique_ops;
+            fallback = outcome.bits.fallback_pairs;
+            demanded = ds.m2l_n_demanded_ops();
+            saturated = ds.m2l_demand_saturated();
+            eff_cap = ds.m2l_effective_op_cap();
+            budget = ds.m2l_op_table_byte_budget();
+
+            std::ostringstream ks;
+            for ( const auto& k : ds.m2l_realized_keys() )
+                ks << "{" << k.max_d << "," << k.dd << "," << k.ii << ","
+                   << k.jj << "," << k.kk << "}";
+            realized_keys = ks.str();
+        },
+        0, LS_COUNT_CAP_KEYS );
+
+    std::printf( "[laplace-solve] nprocs=%d rank=%d m2l_count_cap_constrained "
+                 "count_cap=%d budget=%zu eff_cap=%d realized=%d demanded=%d "
+                 "saturated=%d fallback=%lld realized_keys=%s\n",
+                 nprocs, rank, LS_COUNT_CAP_KEYS, budget, eff_cap, realized,
+                 demanded, saturated ? 1 : 0, fallback,
+                 realized_keys.c_str() );
+    std::fflush( stdout );
+
+    // The budget must NOT be what bound, or this case is testing the knob
+    // beside the one it names.
+    const std::size_t columns_from_budget =
+        budget / static_cast<std::size_t>( Kernel::bytes_per_key );
+    EXPECT_GT( columns_from_budget,
+               static_cast<std::size_t>( LS_COUNT_CAP_KEYS ) )
+        << "the default byte budget of " << budget << " B at "
+        << Kernel::bytes_per_key << " B per key buys " << columns_from_budget
+        << " columns, which is not generous against a count cap of "
+        << LS_COUNT_CAP_KEYS;
+
+    EXPECT_EQ( eff_cap, LS_COUNT_CAP_KEYS )
+        << "np=" << nprocs << " rank=" << rank
+        << " the configured count cap did not reach m2l_effective_op_cap(), "
+           "so either FmmConfig::m2l_op_count_cap is not routed to the sweep "
+           "or the effective cap is still reading the constant";
+    EXPECT_EQ( realized, LS_COUNT_CAP_KEYS )
+        << "np=" << nprocs << " rank=" << rank
+        << " a cap of " << LS_COUNT_CAP_KEYS
+        << " columns must realize exactly that many: the merge admits the "
+           "first keys it sees and refuses every one after, and the frozen "
+           "configuration gives every rank 111-686 keys to choose from";
+    EXPECT_GT( fallback, 0 )
+        << "np=" << nprocs << " rank=" << rank
+        << " a cap of " << LS_COUNT_CAP_KEYS
+        << " columns routed no pair to the per-pair fallback, so the cap did "
+           "not bind and this case is comparing a solve against itself";
+
+#ifdef CANOPY_ENABLE_PROFILING
+    EXPECT_GT( demanded, LS_COUNT_CAP_KEYS )
+        << "np=" << nprocs << " rank=" << rank
+        << " the demanded key count (" << demanded
+        << ") is not strictly greater than the " << LS_COUNT_CAP_KEYS
+        << " columns the cap allowed, so nothing was actually refused";
+    EXPECT_FALSE( saturated )
+        << "np=" << nprocs << " rank=" << rank
+        << " the demanded set hit M2L_DEMAND_COUNT_CAP on a 600-particle "
+           "tree, so the count above is a lower bound";
+#else
+    EXPECT_EQ( demanded, -1 )
+        << "np=" << nprocs << " rank=" << rank
+        << " a build without CANOPY_ENABLE_PROFILING must report the "
+           "unavailable sentinel -1 and never 0";
+#endif
+}
+
+//---------------------------------------------------------------------------//
+// The count cap's boundary behaviour, checked on a bare sweep.
+//
+// No solve: every claim here is about what set_m2l_op_count_cap() does to
+// m2l_effective_op_cap(), which needs no tree. That also lets this case cover
+// a cap of 0 — legal, and meaning no column at all — which with_laplace_solve
+// cannot drive, since 0 is its "leave the default" sentinel.
+//
+// The negative case is the one worth having: a cap below 0 must RAISE rather
+// than clamp to 0, because clamping would turn a caller's typo into a run
+// where every pair takes the fallback path and the only symptom is that it is
+// slow.
+//---------------------------------------------------------------------------//
+template <class MemorySpace, class ExecutionSpace>
+void testM2LOpCountCapBounds()
+{
+    using Scalar = double;
+    using Solver_t =
+        Canopy::Solver<MemorySpace, ExecutionSpace, Scalar, LS_P, LS_NCOMPS>;
+    using DS = typename Solver_t::downward_type;
+    using Kernel = Canopy::LaplaceKernel<Scalar, LS_P, LS_NCOMPS>;
+
+    int rank = 0, nprocs = 1;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+
+    DS ds( MPI_COMM_WORLD );
+
+    // Untouched: the default cap, and the default budget that does not floor
+    // it.
+    EXPECT_EQ( ds.m2l_op_count_cap(), LS_DEFAULT_OP_COUNT_CAP );
+    EXPECT_EQ( ds.m2l_effective_op_cap(), LS_DEFAULT_OP_COUNT_CAP )
+        << "a sweep handed no cap and no budget must run at the cap this "
+           "sweep has always had";
+
+    // 0 columns: legal, and every pair takes the overflow path because the
+    // merge's admit test is `ops.size() < effective_op_cap`, which no key
+    // can satisfy at 0.
+    ds.set_m2l_op_count_cap( 0 );
+    EXPECT_EQ( ds.m2l_effective_op_cap(), 0 )
+        << "a count cap of 0 must yield zero columns, not one";
+
+    ds.set_m2l_op_count_cap( LS_COUNT_CAP_KEYS );
+    EXPECT_EQ( ds.m2l_effective_op_cap(), LS_COUNT_CAP_KEYS );
+
+    // The byte budget still floors the count cap: a cap far above what the
+    // budget buys must not raise the effective cap past the budget.
+    ds.set_m2l_op_count_cap( LS_DEFAULT_OP_COUNT_CAP );
+    ds.set_m2l_op_table_byte_budget(
+        static_cast<std::size_t>( Kernel::bytes_per_key ) *
+        static_cast<std::size_t>( LS_DEMAND_BUDGET_KEYS ) );
+    EXPECT_EQ( ds.m2l_effective_op_cap(), LS_DEMAND_BUDGET_KEYS )
+        << "the count cap stopped being floored by the byte budget, so a "
+           "configuration can now ask for more columns than its memory "
+           "budget allows";
+
+    // Negative: raise, do not clamp.
+    EXPECT_THROW( ds.set_m2l_op_count_cap( -1 ), std::runtime_error )
+        << "a negative count cap was accepted; clamping it to 0 would make a "
+           "caller typo present as a full-fallback run rather than an error";
+    // And the rejected value must not have been stored.
+    EXPECT_EQ( ds.m2l_op_count_cap(), LS_DEFAULT_OP_COUNT_CAP )
+        << "a rejected count cap was written to the sweep anyway";
+
+    std::printf( "[laplace-solve] nprocs=%d rank=%d m2l_count_cap_bounds "
+                 "default_cap=%d zero_cap_eff=%d floored_eff=%d "
+                 "negative_raises=1\n",
+                 nprocs, rank, LS_DEFAULT_OP_COUNT_CAP, 0,
+                 ds.m2l_effective_op_cap() );
+    std::fflush( stdout );
+}
+
+//---------------------------------------------------------------------------//
+// The PER-REASON fallback breakdown, and the sum identity it has to satisfy.
+//
+// Every pair that reaches the per-pair m2l_translate path does so for exactly
+// one of two reasons, and the counters that separate them are the instrument
+// T8b in tasks/add-canopy-t6.md (in the Beatnik repo) needs: a level-4 FMM
+// configuration there shows non-zero fallback at ranks where NO rank reaches
+// the count cap, so the cap cannot be the reason and something else is.
+//
+//   range guard   the classify pass never hashed a key for the pair, because
+//                 max_d or one of dd, ii, jj, kk fell outside the key
+//                 encoding's bounds. A REPRESENTABILITY limit.
+//   count cap     the key was hashed and the merge then refused it a column.
+//                 A BUDGET.
+//
+// This case drives the COUNT CAP reason, by reusing the configuration
+// testM2LOpCountCapConstrained established: a cap of LS_COUNT_CAP_KEYS
+// columns against the default 2 GB byte budget, which that case already shows
+// realizes exactly that many columns with non-zero fallback at every rank
+// count. On this frozen 600-particle tree the range guard is not expected to
+// fire at all -- a healthy MAC traversal produces no out-of-range pair -- so
+// the breakdown here should read fb_count_cap == fallback and
+// fb_range_guard == 0. Both are asserted; the point is the IDENTITY, not
+// either value.
+//
+// THE DROPPED COUNTER MUST BE ZERO. A refused pair whose target depth lies
+// outside [0, max_depth] is placed in neither an operator column nor the
+// fallback table, so it is invisible to total_fallback_pair_count() and its
+// contribution is never evaluated anywhere. That is a wrong velocity rather
+// than a slow one, and the sum identity is what catches it.
+//
+// THE FAILURE DIRECTION IS WHY THIS CASE EXISTS IN BOTH TREES. In a
+// ~profiling build all three counters are the -1 SENTINEL and not 0, and the
+// identity is SKIPPED rather than evaluated: -1 + -1 == fallback is false for
+// any real fallback, and a check that "passed" on a row of sentinels would be
+// a vacuous pass. The #else branch therefore asserts the sentinels explicitly
+// and asserts nothing about the sum (risk R7).
+//---------------------------------------------------------------------------//
+template <class MemorySpace, class ExecutionSpace>
+void testM2LFallbackReasonBreakdown()
+{
+    int rank = 0, nprocs = 1;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+
+    int realized = -1;
+    int eff_cap = -1;
+    long long fallback = -1;
+    long long fb_range = -2;
+    long long fb_cap = -2;
+    long long fb_dropped = -2;
+
+    // Budget argument 0: leave FmmConfig's default in place, so the COUNT cap
+    // is unambiguously what refused every refused key.
+    with_laplace_solve<MemorySpace, ExecutionSpace>(
+        [&]( const auto& outcome, const auto& ds )
+        {
+            realized = outcome.bits.n_unique_ops;
+            fallback = outcome.bits.fallback_pairs;
+            eff_cap = ds.m2l_effective_op_cap();
+            fb_range = ds.m2l_n_fallback_pairs_range_guard();
+            fb_cap = ds.m2l_n_fallback_pairs_count_cap();
+            fb_dropped = ds.m2l_n_fallback_pairs_depth_dropped();
+        },
+        0, LS_COUNT_CAP_KEYS );
+
+    std::printf( "[laplace-solve] nprocs=%d rank=%d m2l_fallback_reasons "
+                 "count_cap=%d eff_cap=%d realized=%d fallback=%lld "
+                 "fb_range_guard=%lld fb_count_cap=%lld fb_dropped=%lld "
+                 "breakdown_available=%d\n",
+                 nprocs, rank, LS_COUNT_CAP_KEYS, eff_cap, realized, fallback,
+                 fb_range, fb_cap, fb_dropped, ( fb_range >= 0 ) ? 1 : 0 );
+    std::fflush( stdout );
+
+    // UNGATED: the cap bound and pairs were refused, which is profiling-
+    // independent and is the precondition that makes the breakdown worth
+    // reading at all.
+    EXPECT_EQ( eff_cap, LS_COUNT_CAP_KEYS );
+    EXPECT_GT( fallback, 0 )
+        << "np=" << nprocs << " rank=" << rank
+        << " a cap of " << LS_COUNT_CAP_KEYS
+        << " columns refused no pair, so there is no breakdown to check";
+
+#ifdef CANOPY_ENABLE_PROFILING
+    // THE IDENTITY. Asserted rather than inspected: a breakdown that does not
+    // account for every fallback pair is a breakdown that can name the wrong
+    // reason and read as a measurement.
+    EXPECT_EQ( fb_range + fb_cap, fallback )
+        << "np=" << nprocs << " rank=" << rank
+        << " the per-reason fallback counters (" << fb_range << " range-guard + "
+        << fb_cap << " count-cap = " << ( fb_range + fb_cap )
+        << ") do not sum to total_fallback_pair_count() (" << fallback
+        << "), so some pair reaches the fallback path for a reason neither "
+           "counter is counting";
+    EXPECT_EQ( fb_dropped, 0 )
+        << "np=" << nprocs << " rank=" << rank << " " << fb_dropped
+        << " refused pair(s) have a target depth outside [0, max_depth] and "
+           "were placed in NEITHER an operator column nor the fallback "
+           "table. Their contribution is never evaluated: this is a wrong "
+           "velocity, not a slow one";
+    EXPECT_GT( fb_cap, 0 )
+        << "np=" << nprocs << " rank=" << rank
+        << " the count cap bound (eff_cap=" << eff_cap
+        << ", realized=" << realized
+        << ") yet no fallback pair is attributed to it, so the two reasons "
+           "are being told apart wrongly";
+    EXPECT_EQ( fb_range, 0 )
+        << "np=" << nprocs << " rank=" << rank << " " << fb_range
+        << " pair(s) exceeded the key encoding's own bounds on this frozen "
+           "600-particle tree, where a healthy MAC traversal should produce "
+           "none. Not a failure of the counter -- a finding about the tree";
+#else
+    // R7, in all three counters: -1 is "this Canopy build carries no
+    // profiling" and 0 is a legal count, so a 0 here would read as "no pair
+    // took the fallback for that reason" -- a measurement this build did not
+    // make. And the sum identity above is deliberately NOT evaluated: it
+    // would be checking -1 + -1 against a real fallback total.
+    EXPECT_EQ( fb_range, -1 )
+        << "np=" << nprocs << " rank=" << rank
+        << " a build without CANOPY_ENABLE_PROFILING must report the "
+           "unavailable sentinel -1 for the range-guard counter, never 0";
+    EXPECT_EQ( fb_cap, -1 )
+        << "np=" << nprocs << " rank=" << rank
+        << " a build without CANOPY_ENABLE_PROFILING must report the "
+           "unavailable sentinel -1 for the count-cap counter, never 0";
+    EXPECT_EQ( fb_dropped, -1 )
+        << "np=" << nprocs << " rank=" << rank
+        << " a build without CANOPY_ENABLE_PROFILING must report the "
+           "unavailable sentinel -1 for the dropped counter, never 0";
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// The run-time reporting switch (Canopy::Profiling::set_reporting). With it
+// off, one setup() and one solve() must print no "[Canopy Diagnostics]"
+// table and no "[Canopy diag]" line on any rank, while the timers keep
+// accumulating into timer_totals(). Same particle set as with_laplace_solve,
+// but a single solve and no time loop: the case is about output, not the
+// field. The flag is restored on every exit path, because every later case
+// in this binary expects the default (on).
+// ---------------------------------------------------------------------------
+template <class MemorySpace, class ExecutionSpace>
+void testReportingSwitch()
+{
+#ifndef CANOPY_ENABLE_PROFILING
+    // Without profiling the switch exists and does nothing.
+    Canopy::Profiling::set_reporting( true );
+    EXPECT_FALSE( Canopy::Profiling::reporting_enabled() );
+#else
+    constexpr int P = LS_P;
+    using Scalar = double;
+    using DataTypes = Cabana::MemberTypes<Scalar[3], Scalar[1], Scalar[3],
+                                          int>;
+    using AoSoA_t = Cabana::AoSoA<DataTypes, MemorySpace>;
+    using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
+    using Solver_t =
+        Canopy::Solver<MemorySpace, ExecutionSpace, Scalar, P, LS_NCOMPS>;
+
+    int rank = 0, nprocs = 1;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+
+    ASSERT_TRUE( Canopy::Profiling::reporting_enabled() )
+        << "the reporting switch must default to on";
+
+    struct RestoreReporting
+    {
+        ~RestoreReporting() { Canopy::Profiling::set_reporting( true ); }
+    } restore;
+
+    const int n_total = LS_NUM_PARTICLES;
+    const int i_begin = rank * n_total / nprocs;
+    const int i_end = ( rank + 1 ) * n_total / nprocs;
+    const int n_local = i_end - i_begin;
+
+    AoSoA_ht particles_h( "particles_h", n_local );
+    {
+        std::mt19937 gen( 1234 + P );
+        std::uniform_real_distribution<double> pos_dist( 0.05, 0.95 );
+        std::uniform_real_distribution<double> q_dist( 0.5, 1.5 );
+        auto hp = Cabana::slice<Position>( particles_h );
+        auto hq = Cabana::slice<Charge>( particles_h );
+        auto hv = Cabana::slice<Velocity>( particles_h );
+        auto hid = Cabana::slice<GlobalId>( particles_h );
+        for ( int g = 0; g < n_total; g++ )
+        {
+            const double x = pos_dist( gen );
+            const double y = pos_dist( gen );
+            const double z = pos_dist( gen );
+            const double q = q_dist( gen );
+            if ( g < i_begin || g >= i_end )
+                continue;
+            const int i = g - i_begin;
+            hp( i, 0 ) = x;
+            hp( i, 1 ) = y;
+            hp( i, 2 ) = z;
+            hq( i, 0 ) = q;
+            hv( i, 0 ) = hv( i, 1 ) = hv( i, 2 ) = 0.0;
+            hid( i ) = g;
+        }
+    }
+    AoSoA_t particles( "particles", n_local );
+    Cabana::deep_copy( particles, particles_h );
+
+    Canopy::FmmConfig cfg;
+    cfg.ncrit = LS_NCRIT;
+    cfg.max_depth = LS_MAX_DEPTH;
+    cfg.xmin_tol = cfg.xmax_tol = 0.1;
+    cfg.ymin_tol = cfg.ymax_tol = 0.1;
+    cfg.zmin_tol = cfg.zmax_tol = 0.1;
+    cfg.ncrit_tol = 0.1;
+    cfg.replication_depth = 2;
+    cfg.imbalance_tolerance = 0.05;
+    cfg.mac_theta = LS_MAC_THETA;
+    cfg.softening = 0.0;
+
+    // Collective precondition: every rank turns it off before any Canopy
+    // collective runs.
+    Canopy::Profiling::set_reporting( false );
+    Canopy::Profiling::reset_timer_totals();
+
+    std::fflush( stdout );
+    std::fflush( stderr );
+    ::testing::internal::CaptureStdout();
+    ::testing::internal::CaptureStderr();
+    {
+        Solver_t solver( MPI_COMM_WORLD, cfg );
+        solver.template setup<Position, Charge>( particles, n_local );
+        solver.template solve<Position, Charge>( particles,
+                                                 /*compute_gradient=*/true );
+    }
+    std::fflush( stdout );
+    std::fflush( stderr );
+    const std::string out = ::testing::internal::GetCapturedStdout();
+    const std::string err = ::testing::internal::GetCapturedStderr();
+
+    const auto count = []( const std::string& s, const char* needle )
+    {
+        int n = 0;
+        for ( auto pos = s.find( needle ); pos != std::string::npos;
+              pos = s.find( needle, pos + 1 ) )
+            ++n;
+        return n;
+    };
+    const int n_diagnostics = count( out, "[Canopy Diagnostics]" ) +
+                              count( err, "[Canopy Diagnostics]" );
+    const int n_diag = count( out, "[Canopy diag]" ) +
+                       count( err, "[Canopy diag]" );
+
+    const auto& totals = Canopy::Profiling::timer_totals();
+    const auto it = totals.find( Canopy::Profiling::TIMER_DOWNWARD_TOTAL );
+    const bool has_downward = ( it != totals.end() );
+    const double t_downward = has_downward ? it->second : -1.0;
+
+    // Echoed after the capture ends, so ctest -V shows it.
+    std::printf( "[laplace-solve] nprocs=%d rank=%d reporting_switch "
+                 "captured_bytes=%zu canopy_diagnostics_lines=%d "
+                 "canopy_diag_lines=%d downward_total=%.6g\n",
+                 nprocs, rank, out.size() + err.size(), n_diagnostics, n_diag,
+                 t_downward );
+    std::fflush( stdout );
+
+    EXPECT_EQ( n_diagnostics, 0 )
+        << "np=" << nprocs << " rank=" << rank
+        << " reporting off must print no [Canopy Diagnostics] line; captured "
+           "stdout:\n"
+        << out;
+    EXPECT_EQ( n_diag, 0 )
+        << "np=" << nprocs << " rank=" << rank
+        << " reporting off must print no [Canopy diag] line; captured "
+           "stderr:\n"
+        << err;
+    EXPECT_TRUE( has_downward )
+        << "np=" << nprocs << " rank=" << rank
+        << " timer_totals() must still gain downward_total with reporting off";
+    EXPECT_GT( t_downward, 0.0 ) << "np=" << nprocs << " rank=" << rank;
+#endif
+}
+
 } // namespace LaplaceSolveTest
 
 //---------------------------------------------------------------------------//
@@ -1780,6 +2524,52 @@ TEST( LaplaceSolve, matchesDirectSum )
 TEST( LaplaceSolve, opTableByteBudget )
 {
     LaplaceSolveTest::testOpTableByteBudget<TEST_MEMSPACE, TEST_EXECSPACE>();
+}
+
+//---------------------------------------------------------------------------//
+
+TEST( LaplaceSolve, m2lKeyDemandConstrained )
+{
+    LaplaceSolveTest::testM2LKeyDemandConstrained<TEST_MEMSPACE,
+                                                  TEST_EXECSPACE>();
+}
+
+//---------------------------------------------------------------------------//
+
+TEST( LaplaceSolve, m2lKeyDemandDefault )
+{
+    LaplaceSolveTest::testM2LKeyDemandDefault<TEST_MEMSPACE,
+                                              TEST_EXECSPACE>();
+}
+
+//---------------------------------------------------------------------------//
+
+TEST( LaplaceSolve, m2lOpCountCapConstrained )
+{
+    LaplaceSolveTest::testM2LOpCountCapConstrained<TEST_MEMSPACE,
+                                                   TEST_EXECSPACE>();
+}
+
+//---------------------------------------------------------------------------//
+
+TEST( LaplaceSolve, m2lOpCountCapBounds )
+{
+    LaplaceSolveTest::testM2LOpCountCapBounds<TEST_MEMSPACE, TEST_EXECSPACE>();
+}
+
+//---------------------------------------------------------------------------//
+
+TEST( LaplaceSolve, m2lFallbackReasonBreakdown )
+{
+    LaplaceSolveTest::testM2LFallbackReasonBreakdown<TEST_MEMSPACE,
+                                                     TEST_EXECSPACE>();
+}
+
+//---------------------------------------------------------------------------//
+
+TEST( LaplaceSolve, reportingSwitch )
+{
+    LaplaceSolveTest::testReportingSwitch<TEST_MEMSPACE, TEST_EXECSPACE>();
 }
 
 //---------------------------------------------------------------------------//

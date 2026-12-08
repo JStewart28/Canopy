@@ -6,6 +6,8 @@ expose the true accuracy of the FMM solve.
 **Backend / config:** `MPI_SERIAL`, np=4, `P_ORDER=8`, `mac_theta=0.5`,
 `softening=0.0`, `ncrit=16`, `max_depth=6`, 200 particles/rank (800 total).
 
+**Job logs deleted (2026-10-13).** The `*.log` files for flux jobs `f3Uwgc6SaXHH`, `f3Uwir8mAnBZ` were deleted once this work was complete. Citations of those job IDs below are provenance only; the figures quoted from them are the sole surviving record.
+
 ## Answer in one line
 
 The maintenance mode is **not** the cause. `migrate`, `rebalance`, and `rebuild`

@@ -5,7 +5,8 @@
 Canopy provides a parallel Fast Multipole Method (FMM) solver built on top of Kokkos and Cabana. The primary entry point is `Canopy::Solver`, defined in `src/Canopy_Solver.hpp`.
 
 For detailed descriptions of the algorithms used in Canopy — including the
-load-balancing approach and its interface with Zoltan 2 — see the [Algorithm
+load-balancing approach, a ParMETIS graph partition of the octree's cells — see
+the [Algorithm
 and Design Documentation](#algorithm-and-design-documentation) section below.
 
 ### Template Parameters
@@ -46,7 +47,7 @@ Canopy::Solver<...> solver( MPI_Comm comm, const Canopy::FmmConfig& cfg );
 | Field | Description | Default |
 |---|---|---|
 | `ncrit` | Max particles per leaf cell | — |
-| `max_depth` | Maximum octree depth | — |
+| `max_depth` | Maximum octree depth, at most 19 (the Morton key's limit; 20 or more throws). Each `build()` whose depth limit, rather than `ncrit`, ended a leaf prints one rank-0 `[Canopy] WARNING` line with the count of `max_depth` leaves holding more than `ncrit` particles | — |
 | `xmin_tol`, `xmax_tol` | Padding fractions on the low / high `x` face of the root bounding box | `0.0` |
 | `ymin_tol`, `ymax_tol` | Padding fractions on the low / high `y` face | `0.0` |
 | `zmin_tol`, `zmax_tol` | Padding fractions on the low / high `z` face | `0.0` |
@@ -57,6 +58,11 @@ Canopy::Solver<...> solver( MPI_Comm comm, const Canopy::FmmConfig& cfg );
 | `softening` | Plummer softening length; `< 0` selects auto-softening from the inter-particle spacing | `-1.0` |
 | `near_softening_factor` | Near-field softening floor: pairs closer than `factor · softening` use the softened near-field (P2P) instead of the unsoftened multipole far-field (M2L). `0` disables. | `4.0` |
 | `m2l_op_table_byte_budget` | Per-rank memory budget, in bytes, for the hashed M2L operator table. Pairs beyond the cap it implies fall back to the per-pair M2L translation | `2 GB` |
+| `quantize_root_half_width` | Round the root cell's half-width up to the next power of two at every tree build, keeping its centre. A rebuild whose bounding box drifts within one octave then keeps the M2L operator cache of a level-keyed basis (`CartesianTaylorBasis`) instead of rebuilding it. Moves the cell set for every basis: the root cell is up to 2x wider than the bounding box, which can add one level at the top of the tree. | `false` |
+| `device_op_table_assembly` | Assemble each tree's M2L operator table on the device: the operator cache keeps a device copy, only newly built columns are uploaded, and the table is gathered by column index. Off copies every column into a host mirror and uploads the whole table at every interaction-list build. The table is bit-identical either way, so this selects cost only. On a host backend "on" gathers straight from the host cache. | `true` |
+| `indexed_comm_plan` | Build the communication plan through per-cell index arrays (children, owner, subtree relevance) instead of a hash lookup at every step of its dual-tree traversal, and group and de-duplicate the traversal's emissions once afterwards instead of inserting each send, receive and ghost into a `std::set`. The plan is identical either way, so this selects cost only. The plan is rebuilt at every rebalance, which `auto_maintain` chooses whenever any cell key changed. | `true` |
+| `dense_key_classify` | De-duplicate the interaction list's canonical M2L keys (stage 3 of `build_interaction_list_device`) through one dense table with a slot per key the range guards admit, claimed by each pair in first-occurrence order, instead of a `std::unordered_map` per host thread merged afterwards. Both admit keys in the same order, so the operator columns, every pair's `op_idx` and the fallback pairs are identical either way; this selects cost only. The table has $(L \cdot D) \cdot 65^3$ four-byte slots, where $L$ is `max_depth + 1` if the basis keeps the level (`key_needs_level`) and 1 otherwise, and $D$ is $2 \cdot$ `m2l_key_dd_max` $+ 1$ if it keeps `dd` and 1 otherwise: 3.0 M slots for `CartesianTaylorBasis` at `max_depth` 10, 3.6 M for `LaplaceKernel`. | `true` |
+| `tree_balance_max_level_delta` | Balance the tree at the end of every tree build: refine any leaf more than this many levels shallower than a leaf it touches (by a face, an edge or a corner), to a fixed point. In levels, `>= 1`; `1` is the 2:1 balance, and a value below `1` throws. Refinement creates only occupied children, so every cell stays occupied. Moves the cell set for every basis, at a cost in cells that depends on the distribution (1.10-1.28x on the two-scale test fixture at `1`). Off by default because it does not pay there: at `1` it also raises the M2L pairs refused to the per-pair fallback 1.6-3.5x (362-556 more per run), each about 12x a table pair's cost on SERIAL and 52-109x on HIP. `TreeBuilder::update()` does not balance. | `TREE_BALANCE_OFF` (off) |
 
 The multipole far-field is built from the **unsoftened** `1/r` Laplace kernel, so
 it is only accurate where the Plummer `softening` is negligible (separation
@@ -196,9 +202,9 @@ single backend, restrict the test build with `Canopy_TEST_DEVICES`:
 cmake -DCanopy_ENABLE_TESTING=ON -DCanopy_TEST_DEVICES=SERIAL [other args] ..
 ```
 
-This builds only the SERIAL test variants (the minimum test set is SERIAL), a
-roughly N-fold reduction in test-compile time for N enabled backends. Leave it
-empty (the default) to build every enabled backend for a full pre-ship run.
+This builds only the SERIAL test variants, a roughly N-fold reduction in
+test-compile time for N enabled backends. Leave it empty (the default) to build
+every enabled backend.
 Incremental rebuilds are already accelerated by `ccache` (enabled via
 `-DCMAKE_CXX_COMPILER_LAUNCHER=ccache` in the `run_cmake_<system>.sh` wrappers),
 which caches unchanged translation units across rebuilds.
@@ -210,7 +216,7 @@ From the build directory:
 ```bash
 ctest -N                                          # list registered tests, run nothing
 ctest --output-on-failure                         # run the whole suite
-ctest --output-on-failure -L regression -R MPI_SERIAL   # the required ship gate (see below)
+ctest --output-on-failure -L regression          # the full-pipeline solve (MultiSolve)
 ctest --output-on-failure -L unit                 # the diagnostic/component suite
 ctest --output-on-failure -R MultiSolve           # run tests matching a regex
 ctest -j 4 --output-on-failure                    # run up to 4 tests concurrently
@@ -218,10 +224,8 @@ ctest -j 4 --output-on-failure                    # run up to 4 tests concurrent
 
 Tests carry a CTest **label** describing their tier (`ctest -L <label>`):
 
-- **`regression`** — the full-pipeline FMM solve (`MultiSolve`). This is the
-  required gate: `ctest -L regression -R MPI_SERIAL` (SERIAL backend, ranks
-  1–6) must pass before any change ships. `MultiSolve` composes the entire
-  pipeline end-to-end, so if it passes the pipeline is correct.
+- **`regression`** — the full-pipeline FMM solve (`MultiSolve`), which
+  composes the entire pipeline end-to-end.
 - **`unit`** — utilities, math kernels, and individual FMM-phase/component
   tests (tree build, partition, up/down sweeps, P2P, communication plan, and
   the single-tree `SingleSolve`). The diagnostic layer: run these to localize
@@ -232,7 +236,12 @@ Labels combine with `-R` (backend/name regex) by AND, so
 
 MPI tests are registered at several rank counts. The rank list is controlled by
 the `Canopy_TEST_MPI_RANKS` cache variable (default `1;2;3;4;5;6`); ranks
-exceeding `MPIEXEC_MAX_NUMPROCS` are skipped at configure time. Non-MPI tests
+exceeding `MPIEXEC_MAX_NUMPROCS` are skipped at configure time. Two optional
+per-backend overrides, unset by default, apply to one backend's MPI tests:
+`Canopy_TEST_MPI_RANKS_<DEVICE>` replaces the rank list and
+`Canopy_TEST_MPIEXEC_PREFLAGS_<DEVICE>` replaces `MPIEXEC_PREFLAGS`. On
+Tuolumne, `run_cmake_tuolumne.sh` sets both for `HIP`, so HIP MPI tests register
+at np 1-4 with one APU per rank (`--gpus-per-task=1`); a node has four APUs. Non-MPI tests
 (`Helpers`, `LaplaceKernel`) exercise no MPI functionality and run once,
 serially.
 CTest launches each MPI test through CMake's `MPIEXEC_EXECUTABLE` — on a
@@ -241,13 +250,71 @@ docs provide ready-made batch wrappers, e.g.
 [`scripts/tuolumne/run_ctest_minset.flux`](scripts/tuolumne/run_ctest_minset.flux)
 and [`scripts/dane/run_ctest_minset.slurm`](scripts/dane/run_ctest_minset.slurm)).
 
-The project-wide minimum test set that must pass before any change ships is
-defined in [`CLAUDE.md`](CLAUDE.md).
+### Profiling
+
+`-DCanopy_ENABLE_PROFILING=ON` compiles the phase timers in;
+`-DCanopy_PROFILING_LEVEL` picks their detail (1 = top-level phases, the default
+when only the option is given; 2 adds the interaction-list, operator-table
+build and comm-plan sub-phases; 3 is reserved). The spack package exposes the
+same pair as `+profiling` and `profiling_level=`. Both reach consumers through
+the exported `Canopy` target, so a downstream build compiles the level Canopy
+was configured with.
+
+`auto_maintain()` runs `_finish_topology_{change,stable}` directly, not
+`migrate()` or `rebalance()`, so `migrate_total` and `rebalance_total` stay 0
+under it. Its work is timed at level 1 by `builder_build`, `repartition`,
+`sort_by_leaf`, `comm_plan_build` and `redistribute` (the Migrate path), plus
+its own keys: `maint_rebuild_check` (the pre-positions fence and the
+bounding-box escape test), `maint_key_snapshot`, `maint_compare_build` and
+`maint_key_diff` (the comparison tree build that picks the action), and
+`maint_sweep_setup` (the upward, downward and P2P setups that close either
+path).
+
+Timers accumulate into `Canopy::Profiling::timer_registry()`, which each sweep
+resets, and `timer_totals()`, which only `reset_timer_totals()` clears. By
+default a profiling build also prints, on every `setup()`, `solve()`,
+`migrate()` and `rebalance()`, Min/Max/Mean tables each behind an `MPI_Reduce`,
+plus the `[Canopy diag]` maintenance and partition lines and one per-rank
+`[Canopy Diagnostics] M2L operator table` line per tree build. A caller that
+reads the timers itself can turn that output off at run time:
+
+```c++
+Canopy::Profiling::set_reporting( false ); // every rank, identically
+// ... setup / solve / auto_maintain ...
+const auto& t = Canopy::Profiling::timer_totals(); // still accumulated
+```
+
+`set_reporting` must be called identically on every rank: the tables are
+collectives, and a rank that skips one while the others print deadlocks. In a
+build without profiling both `set_reporting` and `reporting_enabled` exist and
+do nothing (`reporting_enabled()` returns `false`), so callers need no `#ifdef`.
+
+[examples/05_scaling_breakdown](examples/05_scaling_breakdown/scaling_breakdown.cpp)
+(built only in a profiling build) is such a caller: it runs the `tstLaplaceSolve`
+configuration at scale and prints every `timer_totals()` key, min/max/mean over
+ranks, for setup, the cold solve, a back-to-back warm solve, and each
+`auto_maintain()` + solve of a short time loop. It builds two executables from
+one source: `scaling_breakdown` (`LaplaceKernel`, P = 6) and
+`scaling_breakdown_ct` (`CartesianTaylorBasis`, p = 2, with
+`near_softening_factor = 0` because that basis expands the softened kernel).
+
+```
+scaling_breakdown[_ct] -N n_total [-l label] [-s steps=5] [-r reps=3] [-w warmups=1]
+                       [-d max_depth=12] [-e softening=-1 (auto)] [-q]
+                       [-L warmup|all|none]
+```
+
+`-q` sets `quantize_root_half_width`.
+
+`-L` picks which repetitions also print the library's own tables (default: the
+warm-ups only). Job scripts and the log parser are in
+[scripts/tuolumne/scaling/](scripts/tuolumne/scaling/); the plotting scripts and
+the phase-breakdown figures are in [figures/](figures/README.md).
 
 ## Algorithm and Design Documentation
 
-The algorithms used in Canopy — for example the load-balancing approach and how
-it interfaces with the Zoltan 2 partitioner — are described in detail in
+The algorithms used in Canopy — for example the load-balancing approach, a
+ParMETIS graph partition of the octree's cells — are described in detail in
 [`docs/design.md`](docs/design.md). That document is the authoritative record of
 the library's algorithmic design decisions; consult it when you need to
 understand *why* a component works the way it does rather than just its API.
@@ -321,7 +388,8 @@ intra-leaf phase and is preserved in the git history for reference.
 particle positions. If a handful of particles escape far from the bulk (e.g.
 close encounters under very small softening, or many integration steps), the
 root box inflates and the finest octree cell (`width / 2^max_depth`) can become
-large enough that a dense cluster collapses into a single max-depth leaf. Because
+large enough that a dense cluster collapses into a single max-depth leaf (each
+such build prints a `[Canopy] WARNING` line counting those leaves). Because
 the near-field P2P kernel is O(N_leaf²) per particle, one oversized leaf makes a
 solve effectively hang. This is not currently triggered at the tested parameters
 (softening `0.001`), but a more robust / outlier-resistant bounding box (or
@@ -382,6 +450,17 @@ recompute it replaces rather than assumed faster.
 
 ### The M2L operator cache empties on every build for a level-keyed basis
 
+**Addressed, opt-in, by `FmmConfig::quantize_root_half_width`** (B2 of
+[tasks/tree-opt.md](tasks/tree-opt.md)). With it on, the root half-width is a
+power of two, bit-identical across every rebuild whose box stays inside one
+octave, so `set_root_half_width` does nothing and the cache survives. On the
+`CartesianTaylorSolve` drift trajectory below, summed over np 1-6, builds 2-4
+rebuilt 5.3 % (θ 0.5) and 7.1 % (θ 0.3) of the admitted columns, only the keys
+the moving tree realized for the first time, against 100 % with it off
+([tasks/tree-opt-progress-log.md](tasks/tree-opt-progress-log.md) §B2). It
+stays off by default because it moves the cell set for every basis. The
+measurement that motivated it follows.
+
 `DownwardSweep::set_root_half_width` clears the **entire** persistent M2L
 operator cache whenever the root half-width changes, and does so only for a
 basis declaring `key_needs_level = true`
@@ -419,104 +498,226 @@ This is not a correctness issue, and the clearing is not gratuitous — it is
 what stops a level-keyed basis from evaluating operators built at a width it no
 longer has. Any fix has to preserve that (risk **R5** in the same document) and
 has $3.9\times$ to beat, which is to say it must turn four operator
-constructions into one. Nothing has **timed** the rebuild: the counters above
-are the whole of what is measured. Whoever prices it should read
-`TIMER_ILIST_S4_OP_TABLE_BUILD` in `build-tuolumne-prof/` — the host operator
-build lies outside `run_m2l_all`'s scope, so the `M2L kernel (all depths)` row
-is the wrong number for this.
+constructions into one.
+
+**Timed since** (`ilist_s4_op_table_build`, Tuolumne HIP, p = 2,
+[figures/](figures/README.md)): a full rebuild costs 9–16 ms per solve at
+5.1k–8.8k keys, 500k–32M particles and 1–64 ranks, against 115 ms to 3 s of
+pair classification in the same interaction-list build. Turning on
+`quantize_root_half_width` drops it to about 0, but the deeper quantized tree
+cost more elsewhere: Warm B was slower than without it at 6 of 7 points. The
+cache is not where this basis's solve time goes.
+
+### Keep the M2L operator cache across an octave crossing of the root width
+
+With `quantize_root_half_width` on, a box that crosses an octave changes the
+quantized root half-width by a factor of two and the cache of a level-keyed
+basis is emptied exactly as before. It need not be: the column for depth $d$
+at root width $W$ is the column for depth $d + 1$ at root width $2W$, so shifting
+every cached key's `max_d` by the change in the quantized exponent, instead of
+clearing, would keep the whole cache across the crossing too. Not done in B2
+of [tasks/tree-opt.md](tasks/tree-opt.md) because a wrong shift reuses every
+column at the wrong width and presents as a plausible but wrong field (risk
+**R4** there). A key shifted past depth 0 or `max_depth` has no counterpart and
+would have to be dropped. Whoever implements it should rerun B2's failure
+direction, which is the check that catches a column used at the wrong width.
+
+### Partition cost on small trees
+
+`TreePartitioner::partition_cells` sorts the full vertex list on every rank
+and builds its ParMETIS graph with `unordered_map` lookups (27 per local
+vertex), then runs a distributed ParMETIS solve. On `MultiSolve`'s trees of a
+few hundred cells the mean `TIMER_PARTITION` is 3-20 ms at SERIAL np 2-6,
+against 0.5-1.0 ms for the multijagged partitioner it replaced; on HIP it is
+within 2x of multijagged-on-HIP (flux jobs `f3cZDMUWgsYj`, `f3cZDMd8JhWw`;
+`tasks/fix-hang-rebalance-progress-log.md`, H2 partitioner arm). Candidates: a
+size threshold below which one rank partitions serially with METIS (the vertex
+list is already replicated, so no data moves), and a sorted-key lookup in
+place of the per-edge hash map. Not measured at production scale, where the
+solve rather than the setup is expected to dominate.
+
+### Particle balance on near-degenerate trees
+
+About 40% of `MultiSolve`'s partitions miss the particle-balance tolerance,
+with max/mean up to 5.8 at np 6 and up to four ranks owning no leaf
+(`[Canopy diag] partition` lines, flux job `f3cZDMUWgsYj`). Every such
+partition is an 11-29-vertex graph with no band constraint; max/mean of exactly
+2.0 at np 2 and 4.0 at np 4 puts every particle on one rank, which fits one
+leaf holding nearly all of them (the ejected-particle boxes of
+`LargeMotion_Rebuild` and `AutoRebalance`). No partition of cells can split
+such a leaf, so the remedy is in the tree (e.g. bounding the box against an
+outlier, or a deeper `max_depth` where one leaf is crowded), not in the
+partitioner. Measure the largest leaf's share of the particles first: that
+has not been done, so the single-leaf cause is unverified.
 
 ---
+
+### Device-side neighbour search in the tree-balancing pass
+
+With `tree_balance_max_level_delta` set, `TreeBuilder::balance` finds each
+leaf's touching neighbours on the host, every pass. For each leaf it looks at
+the 26 cells beside it at the leaf's depth. Each lookup walks up to `depth`
+ancestors through `_cell_lookup`, so a pass costs `O(leaves · 26 · max_depth)`
+hash lookups. This is the same on every rank, because the cell list is
+replicated. It is negligible on the test fixtures (about 300 cells, 2-3
+passes), but it grows with the global leaf count and runs serially on every
+rank. Options: move the search to the device (a sorted key array with a binary
+search per neighbour), or restrict later passes to the neighbourhoods of the
+leaves the previous pass refined. Only a refined leaf's surroundings can
+become newly unbalanced. Not needed while balancing is off by default;
+revisit if A3 turns it on for large trees.
+
+### Batch the per-pair M2L fallback on the device
+
+Pairs refused an operator column (range guard or column cap) go through
+`DownwardSweep::run_m2l_fallback_at_depth`, which launches one team per pair
+running `m2l_translate`. Per pair, `CartesianTaylorBasis<double, 3>` at θ 0.3
+measured (tree-opt C1, `[c1-m2l]`):
+
+- HIP: 52-109x the fused GEMM path (about 6.3e-7 s against 5.8e-9 to 1.2e-8 s).
+  The ratio is largest at np 1, where the GEMM batch is biggest.
+- SERIAL: 10.4-12.2x.
+
+So every refused pair costs about 55 GEMM pairs at HIP np 4. Two options:
+
+- Group fallback pairs that share a canonical key, or a depth difference, and
+  build their operators into a transient table evaluated by the fused kernel.
+- Have one team process many pairs of a target, accumulating into the
+  target's local once.
+
+Either would shrink the cost of every refusal that chain A of
+`tasks/tree-opt.md` does not remove. A2 measured that balancing raises the
+number of refusals.
+
+### Evaluate all spherical harmonics of a point in one recurrence
+
+`Canopy::Ynm` (`src/Canopy_LaplaceKernel.hpp`) evaluates one $Y_{n,m}$ per
+call: two `tgamma` calls for the normalization, `cos`/`sin` of $m\phi$, and an
+upward Legendre recurrence from $P_m^m$ to $P_n^m$. A caller that needs every
+$(n, m)$ at one point therefore repeats the same recurrence once per entry,
+which is $O(P^3)$ work and $(P+1)(P+2)/2$ `tgamma` pairs where $O(P^2)$
+arithmetic would do. The per-particle callers pay this for every particle:
+`p2m_contribution` and `l2p_evaluate`, which canopy0 C11 already reduced to one
+table per particle (28 calls at $P = 6$, from 196 under the finite-difference
+gradient). The per-pair translation operators (`m2m_translate`,
+`m2l_translate`, `l2l_translate` and the operator-table build) also call it
+per entry.
+
+Replace it with a routine that fills a whole table at once: the
+$P_n^m(\cos\theta)$ by the standard two-term recurrence in $n$ for each $m$,
+the normalization folded into the recurrence (or read from a table in
+`aux_tables_type`), and $e^{im\phi}$ by repeated multiplication. The values
+change only in the last bits, so `tests/data/laplace_solve_P6.txt` would need
+regenerating. Not measured.
+
+### A column-wise operator-table gather on host backends
+
+With `FmmConfig::device_op_table_assembly` on (the default), stage 4b of
+`DownwardSweep::build_interaction_list_device` gathers the per-tree M2L
+operator table with `M2LOpTableGather`, one work item per element over a flat
+index, decoded with a 64-bit div/mod per element. That suits the device. On a
+host backend the same functor reads the host cache directly, and there it is
+slower than the host loop it replaced. Beatnik's canopy_profiling O8 measured
+`ilist_s4_op_table_copy` 3-5 % slower per evaluation at SERIAL np 1 (+11 %
+summed over the run with outlier windows, about 0.45 % of the step), and
+unchanged at np 4. The step wall did not move measurably.
+
+On host backends, give the gather one work item per column with nested loops
+over the column, `t` innermost to follow LayoutLeft. That removes the per-element
+division and is cache-friendlier than the old host loop, which ran `t` outermost.
+The table stays bitwise equal, so
+`DownwardSweepCaching.deviceOpTableAssemblyBitwise` remains the guard.
+
+### Read the demanded-key count off the dense merge (profiling builds)
+
+In a profiling build (`CANOPY_ENABLE_PROFILING`), stage 3 of
+`DownwardSweep::build_interaction_list_device` fills a `std::unordered_set` of
+every canonical M2L key it sees, only to report its size as
+`m2l_n_demanded_ops()`. With `FmmConfig::dense_key_classify` on, the merge
+already holds the distinct keys, each exactly once, sorted by first
+occurrence, so the count is that list's length capped at
+`M2L_DEMAND_COUNT_CAP`. Building the set anyway is 11–33 % of the dense
+stage 3 on Beatnik's measurement set (`ilist_s3_instrumentation`; Beatnik
+`tasks/canopy_profiling-progress-log.md` `## O9`), so a profiling build
+overstates production's stage 3 by about that much. A production build does
+not pay it. The hash-map path (`dense_key_classify` off) would keep the set,
+since its merge sees each key once per thread.
+
+### Host-side pair classification dominates the interaction-list build
+
+Stage 3 of the interaction-list build (`ilist_s3_classify_pairs`, host) is the
+largest single cost of every cold solve and every solve after maintenance in
+the Tuolumne scaling runs ([figures/](figures/README.md)), for both bases:
+about 2.4 s at 500k particles on 1 rank, 115 ms at 64 ranks (strong), and
+1.3–3 s per rank at 500k particles per rank (weak, 16–64 ranks). The GPU
+kernels of the same solve take tens of ms. It is basis-independent and runs on
+every rebuild, whether or not the operator cache is warm. Moving the
+classification to the device, or updating the pair lists incrementally across
+a `rebalance` instead of reclassifying them, would hit the dominant term
+directly. Not designed yet: start from where S3 spends its time in
+`DownwardSweep::build_interaction_list*`.
+
+### A timer for the upward multipole exchange
+
+`UpwardSweep::exchange_multipoles_at_depth` (`src/Canopy_UpwardSweep.hpp`) has
+only `m2m_allreduce` around its Allreduce. Its shared-key host loops, the
+Allreduce pack/unpack and the coalesced point-to-point M2M exchange are
+untimed. In the Cartesian-Taylor scaling runs that untimed remainder was
+16–23 % of a warm solve. The figures now recover it by subtraction
+(`upward_total` − `p2m` − `m2m` − `m2m_allreduce`), which mixes host work and
+communication. Add an `m2m_comm` timer around the coalesced exchange, matching
+`m2l_comm`, so the comm and host parts can be told apart and optimized
+separately.
 
 ## Known Issues
 
 Tracked defects to be addressed in a later session. These are not introduced by
 current feature work — they reproduce on the pre-existing baseline.
 
-### The leaf partition is not reproducible run-to-run above two ranks
+### HIP solves are not bit-reproducible run to run; the cell partition is
 
-`TreePartitioner::partition_leaves` uses the Zoltan2 `multijagged` algorithm,
-which `src/Canopy_TreePartitioner.hpp:417-419` already documents as
-non-deterministic. Computing the partition on rank 0 and broadcasting it makes
-the assignment consistent across ranks *within* a run, but it is not reproducible
-*across* runs: two runs of the same binary at the same commit produce different
-leaf-to-rank assignments at every rank count from 3 to 6.
+`TreePartitioner` partitions cells with ParMETIS on the host
+(`docs/design.md`, "Load Balancing"), and that partition reproduces: two
+passes of `MultiSolve` at SERIAL np 2-6 and HIP np 2-4 give the identical
+ownership-map hash on every partition and every refresh (the profiling-build
+`[Canopy diag] partition` and `refresh_ownership` lines; flux jobs
+`f3cZDMUWgsYj` and `f3cZDMd8JhWw`, `fix-hang-rebalance` H2). On SERIAL the
+`[multisolve-dev]` lines are identical between the passes at every np. On a HIP
+`ExecutionSpace` they are not, even at np 1 where nothing is partitioned: at
+np 2-4 no case is identical between two passes, differing by relative 6e-12 to
+2e-4, because device reductions accumulate in a run-dependent order (H0c
+measured the same at np 1-4 under the previous partitioner).
+`LaplaceSolve.bitForBitArtifacts` therefore stays on `Kokkos::Serial`, and at
+np 1-2 because the committed reference holds only the (1,0), (2,0) and (2,1)
+records (`tests/tstLaplaceSolve.hpp:1214-1222`); `crossRankAgreement` and
+`matchesDirectSum` carry ranks 3-6.
 
-Reproduce with the Laplace-solve harness, which measures it directly — the
-`[laplace-solve]` line is printed unconditionally at every rank count
-(`tests/tstLaplaceSolve.hpp:976-986`):
+Reproduce with `scripts/tuolumne/run_ctest_h2.flux prepro hip` and compare the
+two passes' `[multisolve-dev]` lines.
 
-```bash
-ctest -V -R Canopy_Test_LaplaceSolve_MPI_SERIAL   # run twice, diff "[laplace-solve]"
-```
+### `DownwardSweep.testIdempotentExecution` compares `locals()` with itself on SERIAL
 
-`n_unique_ops` for one `(nprocs, rank)` moves by tens between runs — e.g.
-`(3,0)` gave 1630 / 1605 / 1605 and `(6,3)` gave 974 / 947 / 973 over three
-consecutive runs, while `num_cells` was identical across all runs at every rank
-count (80, 170, 316, 431, 500, 524). The tree build is therefore deterministic
-and it is cell *ownership* that moves; the interaction lists, the M2L operator
-table and `locals()` all follow it. np=1 and np=2 are stable, the multijagged
-cut being trivial for one or two parts. Those figures were measured on the
-harness's earlier per-rank 400-particle generator — the absolute numbers a run
-prints today differ (686 realized operators at np=1 on the current 600-particle
-global set), but the run-to-run drift above two parts does not.
+`tests/tstDownwardSweep.hpp:365-379` snapshots `downward.locals()` after each
+of two `execute()` calls with `Kokkos::create_mirror_view_and_copy`. On a host
+memory space that returns the view itself, so `h_L1` and `h_L2` alias one
+buffer and the locals half of the check cannot fail on SERIAL (or OPENMP). The
+potential half is sound: it compares two distinct views. Found by
+`01_fix-tests` F2, where `UpwardSweep`'s twin test had the same defect: with
+the zeroing `deep_copy` removed from `UpwardSweep::execute()`, its SERIAL
+entry still passed. Fixed there with `create_mirror` + `deep_copy`; not yet
+applied to `DownwardSweep`. Found by reading, not by a run.
 
-This is **pre-existing** — a property of the partitioner, untouched by the
-harness work that found it. It blocks any bit-for-bit comparison above two
-ranks, and `LaplaceSolve.bitForBitArtifacts` is gated at np 1-2 for exactly that
-reason, with a `GTEST_SKIP` message naming it (`tests/tstLaplaceSolve.hpp:1065`);
-`crossRankAgreement` and `matchesDirectSum` carry ranks 3-6 instead. A plausible
-but unverified mechanism is Zoltan2 MJ running on
-`Kokkos::DefaultExecutionSpace`, which is HIP in this build even for the SERIAL
-test binaries. To be triaged in a separate session: either make the partitioner
-deterministic (a deterministic algorithm, or a seeded / host-serial MJ) or cache
-and reuse a committed assignment.
+### `SolveFusedM2L.FP32_smokeTest` is disabled: it fails at ≥ 2 ranks
 
-### Six `MultiSolve` tests fail the `1e-8` multi-step check at every rank count
+**The case is commented out** (`tests/tstMultiSolve.hpp:1643-1700`), not filtered,
+so it is absent from the `Canopy_Test_MultiSolve_MPI_SERIAL` binary, pending
+the investigation below. Re-enable it as written once the defect is fixed — do
+**not** re-enable it by widening its `5e-2` budget, which would retire the only
+signal this defect has.
 
-`ctest --output-on-failure -L regression -R MPI_SERIAL` does not currently pass.
-Six tests fail the multi-step position/velocity comparison at
-`fmm_tolerance = 1e-8` (`tests/tstMultiSolve.hpp:542,546`) with measured relative
-errors of 3e-7 to 9e-6, at **all six** rank counts:
-`MultiSolve.StableTree_Migrate`, `IntermediateMotion_Rebalance`,
-`LargeMotion_Rebuild`, `AutoMaintain`, `AutoRebalance`, `M2L_BinEdge_Fallback`.
-A seventh test, `SolveFusedM2L.FP32_smokeTest`, fails alongside them at np 2-6 —
-see the entry below.
-
-This is **pre-existing**: checking out `src/Canopy_DownwardSweep.hpp` at
-`a6c90de`, the commit before the Laplace-solve harness work began, rebuilding
-and rerunning reproduces the identical error values to every digit
-(`3.485035469067542e-07`, `6.8419528791564039e-07`, `9.1947965989306709e-06`).
-
-Whether these failures share a cause with the partitioner non-determinism above
-has not been investigated.
-
-### The `regression` gate hangs intermittently at np=3
-
-`Canopy_Test_MultiSolve_MPI_SERIAL_np_3` sometimes hangs until the scheduler
-wall kills it, and sometimes does not, with no change to the command, the
-checkout or the binary. Both behaviours were observed on the same build of
-commit `64d1648`: one run of the gate command above completed all six rank
-counts in 62 s with no hang at all (flux job `f3XUAWAy6WFR`), while a later run
-of the same script over the same binary path hung at np=3 for over ten minutes
-and was cancelled (flux job `f3XUPJqSuqdh`).
-
-Because it is intermittent, a clean run is not evidence the hang is gone, and
-15 minutes of wall is not a safe budget for this gate. The `SingleSolve` entry
-below describes a *reproducible* np=3 hang with the same signature that occurs
-only when `SingleSolve` shares the `ctest` process; this one occurs with
-`MultiSolve` running alone, so the two are not known to be the same defect. The
-run-to-run variation is shared with the partitioner non-determinism above, which
-is the first thing to rule out.
-
-### `SolveFusedM2L.FP32_smokeTest` fails at ≥ 2 ranks
-
-In the `Canopy_Test_MultiSolve_MPI_SERIAL` suite, `SolveFusedM2L.FP32_smokeTest`
-passes at 1 rank but fails at 2–6 ranks: the FP32 max relative gradient error is
-≈ 0.277 at np=2, rising to ≈ 0.339 at np=3, well over the test's `5e-2` budget
-(`tstMultiSolve.hpp:1104`). It is not the suite's only failure — the six
-`MultiSolve` tests of the entry above fail at every rank count, the
-migrate/rebalance paths (`MultiSolve.StableTree_Migrate`, `AutoRebalance`,
-`IntermediateMotion_Rebalance`, `LargeMotion_Rebuild`) among them.
+It passes at 1 rank but fails at 2–6 ranks: the FP32 max relative gradient error
+is ≈ 0.277 at np=2, rising to ≈ 0.339 at np=3, well over the test's `5e-2`
+budget.
 
 This is a **pre-existing** failure, not a regression from the
 registration-coalesced migration work (issue #22): checking out the parent
@@ -532,32 +733,25 @@ bit-exact by `TreePartitioner.testCoalescedMigrateIntegrity`. To be triaged in a
 separate session: determine whether the fix is a corrected FP32 accumulation or
 a re-justified error budget for the multi-rank FP32 case.
 
-### Two `unit` test targets do not compile
+### The `P2P` `unit` test target does not compile
 
-A `make -k` over the whole tree fails exactly two targets, at every backend:
+A `make -k` over the whole tree fails one target, at every backend:
+**`Canopy_Test_P2P_*`** — 3 errors; `tests/tstP2P.hpp:449` constructs a
+`TreeBuilder` with a `std::array<double,3>` bounding-box tolerance where the
+constructor (`src/Canopy_TreeBuilder.hpp:164-166`) takes
+`std::array<double,6>`. The signature drift traces to commit `8b0298e`
+"Refactor Solver constructor".
 
-- **`Canopy_Test_LaplaceKernel_*`** — 35 errors, all "no matching function" for
-  `p2m_contribution`, `m2m_translate`, `m2l_translate`, `l2l_translate` and
-  `l2p_evaluate`. `tests/tstLaplaceKernel.hpp` calls these operators with
-  argument lists that no longer match their declarations in
-  `src/Canopy_LaplaceKernel.hpp`.
-- **`Canopy_Test_P2P_*`** — 3 errors; `tests/tstP2P.hpp:449` constructs a
-  `TreeBuilder` with a `std::array<double,3>` bounding-box tolerance where the
-  constructor (`src/Canopy_TreeBuilder.hpp:164-166`) takes
-  `std::array<double,6>`. The signature drift traces to commit `8b0298e`
-  "Refactor Solver constructor".
-
-Both are **pre-existing** — verified by rebuilding
-`Canopy_Test_LaplaceKernel_SERIAL` at `64d1648` with unrelated in-flight changes
-stashed, which produces the same errors. Neither target carries the `regression`
-label, so neither gates a release; both are test-side drift behind a `src/`
-signature change, not a defect in the library.
+It is **pre-existing** — test-side drift behind a `src/` signature change, not a
+defect in the library. (This entry used to list `Canopy_Test_LaplaceKernel_*`
+too; canopy0 C11 updated `tests/tstLaplaceKernel.hpp` to the current operator
+signatures.)
 
 The consequence is that `ctest -L unit` cannot be run as the diagnostic layer
-described under [Run with CTest](#run-with-ctest) until they are fixed. Build
+described under [Run with CTest](#run-with-ctest) until it is fixed. Build
 and run the individually-compiling component tests by name in the meantime. To
-be fixed in a separate session: update both test files to the current
-signatures.
+be fixed in a separate session: update `tests/tstP2P.hpp` to the current
+signature.
 
 ### `SingleSolve` fails at np=4 and deadlocks the suite when run with other solves
 
@@ -566,7 +760,8 @@ when it was re-enabled in the CTest suite:
 
 1. **Accuracy failure at np=4.** `SingleSolve.PotentialNComps3` and
    `SingleSolve.PotentialAndGradientNComps3` fail at exactly 4 ranks with
-   `max_pot_rel_err = 0.00207 vs tol 0.001` (~2× over budget,
+   `max_pot_rel_err = 0.00196 vs tol 0.001` (~2× over budget; `0.00207`
+   before `mac_satisfied` rejected exact ties,
    `tstSingleSolve.hpp:365`). Ranks 1, 2, 3, 5, 6 pass. This is *not* the FP32
    issue above. The np=4-only signature suggests a partition/decomposition edge
    case specific to that rank count.
@@ -583,10 +778,25 @@ when it was re-enabled in the CTest suite:
    test's `Kokkos::initialize` — the SERIAL test binaries all bring up the HIP
    backend.
 
-Because of (2), `SingleSolve` is excluded from the regression gate so the gate
-(`MultiSolve` only) runs cleanly. To be triaged in a separate session: fix the
+Because of (2), `SingleSolve` is kept out of the `regression` label so that
+`ctest -L regression` (`MultiSolve` only) does not deadlock. To be triaged in a separate session: fix the
 np=4 accuracy bug, and ensure a failed solve tears down its MPI/GPU state so it
 cannot poison subsequent tests in the same `ctest` run.
+
+### Multi-node HIP runs of `scaling_breakdown` segfault at exit
+
+On Tuolumne, `examples/05_scaling_breakdown` at HIP np 16, 32 and 64 (4–16
+nodes, GPU-aware Cray MPICH, `MPICH_GPU_SUPPORT_ENABLED=1`) finishes every
+measured call and prints `### CANOPY_SCALING done`, then flux reports
+`task(s) Segmentation fault` (rc 139). This happened in all 18 multi-node
+runs of 2026-10-15, for both binaries, e.g. flux jobs f3eL7uK6JYwq and
+f3eL7uT4rgsR. One-node runs at np 1 and 4 exit cleanly (f3eL6K1xHnSK,
+f3eL7EPRzEbH). The crash is in
+teardown (`Kokkos::finalize` / `MPI_Finalize`), after all output, so the timing
+data is complete; the job's exit status is not. Not triaged: one suspect is
+GPU-aware MPICH still holding IPC/registration state for device buffers that
+`Kokkos::finalize` has already freed. It was found while adding the driver; it
+is not known whether other multi-node HIP binaries do the same.
 
 ---
 

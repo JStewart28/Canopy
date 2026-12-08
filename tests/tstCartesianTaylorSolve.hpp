@@ -71,10 +71,12 @@
 #include <mpi.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <random>
 #include <sstream>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -334,10 +336,11 @@ static constexpr double CTS_REFERENCE_BAR = 1.0e-3;
 //
 // CTS_DEV_TOL_THETA_REF IS THE BAR ITSELF, not a measurement, because the bar
 // is T4's exit criterion. The theta = 0.3 arm runs at CTS_P_THETA_REF = 3 and
-// achieves 7.0132e-04 on the gradient and 1.8963e-05 on the potential
-// (f3YfvsefN86T), so it clears the bar by 1.43x. It is NOT pinned at 2x the
-// measurement — that would be 1.40e-03, above the bar, which would be a
-// weaker gate than the criterion itself.
+// achieves 7.0717918545e-04 on the gradient and 1.9263340835e-05 on the
+// potential (tree-opt V1, flux jobs f3cajPhDd7dZ and f3cajPqbu44f: identical
+// over three runs at SERIAL np 1-6 and HIP np 1-4), so it clears the bar by
+// 1.41x. It is NOT pinned at 2x the measurement — that would be 1.41e-03,
+// above the bar, which would be a weaker gate than the criterion itself.
 //
 // WHY THAT ARM IS AT p = 3 WHILE THE REFERENCE IS ORDER 2. At p = 2 its
 // gradient is 8.996e-03, a factor of 9 over the bar, and that is structural
@@ -352,9 +355,9 @@ static constexpr double CTS_REFERENCE_BAR = 1.0e-3;
 // reference's velocity has, which is what makes the comparison a comparison.
 //
 // CTS_DEV_TOL_THETA_CANOPY is 2x the worst measured theta = 0.5 figure,
-// 1.8651556395e-02 (gradient; the potential is 9.9666798509e-04), measured on
-// job f3Yg13MRtyp3 at np 1-6 — the six rank counts agree to 15 significant
-// figures. That arm stays at CTS_P = 2, the reference's order, because its job
+// 1.8651551291e-02 (gradient; the potential is 9.9666786091e-04), identical
+// over three runs at SERIAL np 1-6 and HIP np 1-4 (tree-opt V1, flux jobs
+// f3cajPhDd7dZ and f3cajPqbu44f); 3.74e-02 is 2.005x it. That arm stays at CTS_P = 2, the reference's order, because its job
 // is to record what Canopy's own default admissibility delivers rather than to
 // meet a bar, and it has no bar to meet. It lands ABOVE the 1e-3 bar on both
 // fields, which is the expected ordering and the whole point of running two
@@ -370,6 +373,27 @@ static_assert( CTS_DEV_TOL_THETA_REF <= CTS_REFERENCE_BAR,
                "that bar, not this constant; raising this past it silently "
                "changes what the test means. Work R1 and R2 in "
                "tasks/cartesian-taylor-basis.md instead." );
+
+// THE DRIFT CASES' BOUNDS (B2 of tasks/tree-opt.md, R9, R10). Relative to
+// the global field scale, worst of potential and gradient, as the gating arms.
+// Measured on each case's OWN trajectory (CTS_DT_SCALE_DRIFT, p = CTS_P = 2
+// at both angles), not inherited from the gating arms. Each is 2x the worst
+// over SERIAL np 1-6 (flux job f3civx1CZ2qD) and HIP np 1-4 (f3civx9mCtEj),
+// rounded up at the third figure; the gradient is the worst field in every
+// case, and every figure agrees across np and backend to 12 figures:
+//
+//   case                  knob  max_grad_dev       max_pot_dev       bound
+//   drift theta 0.5       off   1.8799053015e-02   1.0217956014e-03  3.76e-02
+//   drift theta 0.3       off   9.5675103599e-03   3.3292179793e-04  1.92e-02
+//   drift_q theta 0.5     on    1.8211525767e-02   1.0861234562e-03  3.65e-02
+//   drift_q theta 0.3     on    7.6584280953e-03   2.1453247968e-04  1.54e-02
+//
+// The knob-on figures are a different tree's (root half-width 0.25 against
+// 0.1386), so they are not the knob-off figures with the cache kept.
+static constexpr double CTS_DEV_TOL_DRIFT_THETA_CANOPY = 3.76e-02;
+static constexpr double CTS_DEV_TOL_DRIFT_THETA_REF = 1.92e-02;
+static constexpr double CTS_DEV_TOL_DRIFT_Q_THETA_CANOPY = 3.65e-02;
+static constexpr double CTS_DEV_TOL_DRIFT_Q_THETA_REF = 1.54e-02;
 
 // AoSoA member indices. Velocity and GlobalId exist for the time loop:
 // GlobalId is what pairs a particle back to the global set after migration
@@ -412,15 +436,71 @@ struct GatheredState
 };
 
 // ---------------------------------------------------------------------------
+// C1 of tasks/tree-opt.md: one rank's M2L figures from a run of
+// with_cartesian_taylor_solve. Times in s, from the profiling timer totals
+// (the registry itself is reset inside solve()): 0 if the timer did not run,
+// the -1 sentinel if its level is not compiled in.
+// ---------------------------------------------------------------------------
+struct M2LPathTiming
+{
+    // ilist_s4_op_table_build (level 2) over the cold first solve.
+    double cold_op_table_build_s = -1.0;
+    // m2l_kernel (level 1) over a warm re-solve of the unchanged last tree.
+    double warm_m2l_kernel_s = -1.0;
+    // At the warm re-solve: total_m2l_pair_count(), the fallback-path share
+    // of it, and the columns admitted.
+    long long pairs = 0;
+    long long fallback_pairs = 0;
+    int n_unique_ops = 0;
+};
+
+inline void cts_reset_timer_totals()
+{
+#ifdef CANOPY_ENABLE_PROFILING
+    Canopy::Profiling::reset_timer_totals();
+#endif
+}
+
+inline double cts_m2l_kernel_s()
+{
+#ifdef CANOPY_ENABLE_PROFILING
+    const auto& reg = Canopy::Profiling::timer_totals();
+    auto it = reg.find( Canopy::Profiling::TIMER_M2L_KERNEL );
+    return it == reg.end() ? 0.0 : it->second;
+#else
+    return -1.0;
+#endif
+}
+
+inline double cts_op_table_build_s()
+{
+#if defined( CANOPY_ENABLE_PROFILING ) && CANOPY_PROFILING_LEVEL >= 2
+    const auto& reg = Canopy::Profiling::timer_totals();
+    auto it = reg.find( Canopy::Profiling::TIMER_ILIST_S4_OP_TABLE_BUILD );
+    return it == reg.end() ? 0.0 : it->second;
+#else
+    return -1.0;
+#endif
+}
+
+// ---------------------------------------------------------------------------
 // Drive the configuration above at `mac_theta` for CTS_NUM_STEPS solves and
-// hand the gathered last-step state to `after`.
+// hand the gathered last-step state to `after`. `quantize_root_half_width`
+// sets FmmConfig's knob of that name (B2 of tasks/tree-opt.md); every case
+// that predates it runs with it off. `m2l_op_count_cap` >= 0 sets
+// FmmConfig::m2l_op_count_cap (C1); negative leaves its default. A non-null
+// `timing` resets the profiling timers before the first solve, re-solves the
+// last tree once more after the loop, and fills `timing` (C1).
 //
 // Every rank asserts its own far field was live before anything is compared.
 // ---------------------------------------------------------------------------
 template <class MemorySpace, class ExecutionSpace, int P,
           template <class, int, int> class Basis, class Fn>
 void with_cartesian_taylor_solve( double mac_theta, double pos_half_span,
-                                  double dt_scale, Fn&& after )
+                                  double dt_scale, Fn&& after,
+                                  bool quantize_root_half_width = false,
+                                  int m2l_op_count_cap = -1,
+                                  M2LPathTiming* timing = nullptr )
 {
     using Scalar = double;
     using DataTypes = Cabana::MemberTypes<Scalar[3],          // Position
@@ -504,9 +584,21 @@ void with_cartesian_taylor_solve( double mac_theta, double pos_half_span,
     // the softened kernel itself, so the floor would only narrow the far
     // field for no reason and hide exactly what this test measures.
     cfg.near_softening_factor = 0.0;
+    cfg.quantize_root_half_width = quantize_root_half_width;
+    if ( m2l_op_count_cap >= 0 )
+        cfg.m2l_op_count_cap = m2l_op_count_cap;
+    // At cap 0 no column is built and every pair takes m2l_translate.
+    const bool no_columns = m2l_op_count_cap == 0;
 
     Solver_t solver( MPI_COMM_WORLD, cfg );
     solver.template setup<Position, Charge>( particles, n_local_initial );
+
+    // B2's per-build cache check: the keys realized since the sweep's root
+    // half-width last changed (the cache's key set, absent a cap overflow),
+    // and the cumulative build count and width at the previous solve.
+    std::set<std::array<int, 5>> cached_keys;
+    long long prev_keys_built = 0;
+    double prev_sweep_hw = 0.0;
 
     // -----------------------------------------------------------------------
     // The step loop: solve -> migrate -> solve -> rebalance -> solve ->
@@ -518,8 +610,12 @@ void with_cartesian_taylor_solve( double mac_theta, double pos_half_span,
     // -----------------------------------------------------------------------
     for ( int step = 0; step < CTS_NUM_STEPS; step++ )
     {
+        if ( timing && step == 0 )
+            cts_reset_timer_totals();
         solver.template solve<Position, Charge>( particles,
                                                  /*compute_gradient=*/true );
+        if ( timing && step == 0 )
+            timing->cold_op_table_build_s = cts_op_table_build_s();
 
         // -------------------------------------------------------------------
         // THE PER-STEP OPERATOR-CACHE MEASUREMENT (T5, risk R6).
@@ -555,12 +651,7 @@ void with_cartesian_taylor_solve( double mac_theta, double pos_half_span,
         // -------------------------------------------------------------------
         {
             const auto& ds_step = solver.downward();
-            const auto& step_box = solver.builder().root_box();
-            double step_root_hw = 0.0;
-            for ( int d = 0; d < 3; d++ )
-                step_root_hw =
-                    std::max( step_root_hw,
-                              0.5 * ( step_box.max[d] - step_box.min[d] ) );
+            const double step_root_hw = solver.builder().root_half_width();
 
             std::printf( "[ct-cache] theta=%.17g p_order=%d half_span=%.17g "
                          "nprocs=%d rank=%d step=%d dt_scale=%.17g dt=%.17g "
@@ -588,7 +679,57 @@ void with_cartesian_taylor_solve( double mac_theta, double pos_half_span,
             // COLLECTIVE, so one rank leaving early hangs every other rank
             // until the job's walltime and destroys the log these numbers
             // have to be read out of.
-            if ( step == 0 )
+            // THE CACHE RULE, per build (B2). A changed width empties the
+            // cache, so the build makes every admitted column; an unchanged
+            // one keeps it, so the build makes exactly the admitted keys the
+            // cache has not seen since the last change -- 0 when the key set
+            // did not grow. Printed in both knob states; the knob decides
+            // only how often the width changes.
+            {
+                const long long inc =
+                    ds_step.m2l_op_keys_built_count() - prev_keys_built;
+                const bool width_changed =
+                    step == 0 || ds_step.root_half_width() != prev_sweep_hw;
+                if ( width_changed )
+                    cached_keys.clear();
+                long long new_keys = 0;
+                for ( const auto& k : ds_step.m2l_realized_keys() )
+                    new_keys += cached_keys
+                                        .insert( { k.max_d, k.dd, k.ii, k.jj,
+                                                   k.kk } )
+                                        .second
+                                    ? 1
+                                    : 0;
+                std::printf( "[ct-cache-inc] theta=%.17g p_order=%d "
+                             "nprocs=%d rank=%d step=%d dt_scale=%.17g "
+                             "quantize=%d width_changed=%d "
+                             "keys_built_inc=%lld new_keys=%lld "
+                             "n_unique_ops=%d sweep_root_half_width=%.17g\n",
+                             mac_theta, P, nprocs, rank, step, dt_scale,
+                             quantize_root_half_width ? 1 : 0,
+                             width_changed ? 1 : 0, inc, new_keys,
+                             ds_step.m2l_n_unique_ops(),
+                             ds_step.root_half_width() );
+                std::fflush( stdout );
+                if ( width_changed )
+                    EXPECT_EQ( inc, ds_step.m2l_n_unique_ops() )
+                        << "step " << step << ": the width changed, so every "
+                           "admitted column must have been rebuilt (rank "
+                        << rank << ")";
+                else
+                    EXPECT_EQ( inc, new_keys )
+                        << "step " << step << ": the width is unchanged, so "
+                           "only keys the cache had not seen may be built "
+                           "(rank "
+                        << rank << ")";
+                prev_keys_built = ds_step.m2l_op_keys_built_count();
+                prev_sweep_hw = ds_step.root_half_width();
+            }
+
+            if ( step == 0 && no_columns )
+                EXPECT_EQ( ds_step.m2l_op_keys_built_count(), 0 )
+                    << "a column was built at cap 0 (rank " << rank << ")";
+            else if ( step == 0 )
                 EXPECT_GT( ds_step.m2l_op_keys_built_count(), 0 )
                     << "m2l_op_keys_built_count() is 0 after the first "
                        "solve: no M2L operator was ever built, so the "
@@ -633,16 +774,32 @@ void with_cartesian_taylor_solve( double mac_theta, double pos_half_span,
             solver.template migrate<Position>( particles );
     }
 
+    // The warm re-solve: nothing moved, so the interaction list and the
+    // operator table must be reused as they stand.
+    if ( timing )
+    {
+        const auto& dw = solver.downward();
+        const int builds = dw.interaction_list_build_count();
+        const long long built = dw.m2l_op_keys_built_count();
+        cts_reset_timer_totals();
+        solver.template solve<Position, Charge>( particles,
+                                                 /*compute_gradient=*/true );
+        timing->warm_m2l_kernel_s = cts_m2l_kernel_s();
+        timing->pairs = dw.total_m2l_pair_count();
+        timing->fallback_pairs = dw.total_fallback_pair_count();
+        timing->n_unique_ops = dw.m2l_n_unique_ops();
+        EXPECT_EQ( dw.interaction_list_build_count(), builds )
+            << "the warm re-solve rebuilt the interaction list (rank " << rank
+            << ")";
+        EXPECT_EQ( dw.m2l_op_keys_built_count(), built )
+            << "the warm re-solve built a column (rank " << rank << ")";
+    }
+
     const auto& ds = solver.downward();
     const int n_unique_ops = ds.m2l_n_unique_ops();
     const long long fallback_pairs = ds.total_fallback_pair_count();
 
-    double root_hw = 0.0;
-    {
-        const auto& box = solver.builder().root_box();
-        for ( int d = 0; d < 3; d++ )
-            root_hw = std::max( root_hw, 0.5 * ( box.max[d] - box.min[d] ) );
-    }
+    const double root_hw = solver.builder().root_half_width();
 
     // Always echo, so a later failure is attributable from a ctest -V log
     // without a rebuild (T4 step 6). A non-zero fallback count is NOT a
@@ -678,11 +835,20 @@ void with_cartesian_taylor_solve( double mac_theta, double pos_half_span,
     // leaving early would hang every other rank until the job's walltime,
     // which destroys the very log the failure has to be read out of. The
     // non-fatal form fails the test and still lets the gather complete.
-    EXPECT_GT( n_unique_ops, 0 )
-        << "m2l_n_unique_ops() is 0: no pair is MAC-admissible, so the far "
-           "field this test exists to measure was never evaluated and the "
-           "direct-sum comparison below would pass vacuously "
-        << tag;
+    if ( no_columns )
+    {
+        EXPECT_EQ( n_unique_ops, 0 ) << "a column was admitted at cap 0 " << tag;
+        EXPECT_GT( fallback_pairs, 0 )
+            << "no pair reached the fallback at cap 0, so the far field was "
+               "never evaluated "
+            << tag;
+    }
+    else
+        EXPECT_GT( n_unique_ops, 0 )
+            << "m2l_n_unique_ops() is 0: no pair is MAC-admissible, so the far "
+               "field this test exists to measure was never evaluated and the "
+               "direct-sum comparison below would pass vacuously "
+            << tag;
 
     // -----------------------------------------------------------------------
     // Gather the last-step state to rank 0 in GlobalId order. Particles pair
@@ -896,7 +1062,7 @@ template <class MemorySpace, class ExecutionSpace, int P,
           template <class, int, int> class Basis>
 void runArm( double mac_theta, double tol, const char* arm,
              double pos_half_span = CTS_POS_HALF_SPAN,
-             double dt_scale = 1.0 )
+             double dt_scale = 1.0, bool quantize_root_half_width = false )
 {
     with_cartesian_taylor_solve<MemorySpace, ExecutionSpace, P, Basis>(
         mac_theta, pos_half_span, dt_scale,
@@ -963,7 +1129,127 @@ void runArm( double mac_theta, double tol, const char* arm,
                 << ": the gradient does not match the direct SOFTENED sum at "
                    "the pinned deviation. R1 then R2 in "
                    "tasks/cartesian-taylor-basis.md.";
-        } );
+        },
+        quantize_root_half_width );
+}
+
+// C1 of tasks/tree-opt.md: the two M2L paths' agreement, as a fraction of
+// the default-cap field's global max (the scales runArm uses), 2x the worst
+// over SERIAL np 1-6 (flux job f3cthX8moa3R) and HIP np 1-4 (f3cthZYvbgC7),
+// rounded up at the third figure. Worst max_grad_dev 3.2709134320e-15
+// (SERIAL np 2), worst max_pot_dev 3.1129740174e-15 (SERIAL np 1). HIP's
+// figures move between runs (device reduction order); its worst over two
+// runs (f3cthZYvbgC7, f3ctpMeC6syq) is 2.9400310164e-15 (potential, np 1).
+static constexpr double CTS_PATH_DEV_TOL = 6.55e-15;
+
+// ---------------------------------------------------------------------------
+// C1: the same solve at column cap 0 (every pair through m2l_translate) and
+// at FmmConfig's default cap (the fused GEMM), at theta 0.3 and order 3, the
+// downstream configuration. dt_scale 0 keeps every particle in place, so the
+// two runs differ only in which path evaluated the far field. Prints each
+// rank's per-pair m2l_kernel ratio, and asserts the two fields agree.
+// ---------------------------------------------------------------------------
+template <class MemorySpace, class ExecutionSpace>
+void runPathAgreement()
+{
+    constexpr int P = CTS_P_THETA_REF;
+    const int default_cap = Canopy::FmmConfig{}.m2l_op_count_cap;
+
+    GatheredState gs_fb, gs_gemm;
+    M2LPathTiming t_fb, t_gemm;
+    auto keep = []( GatheredState& dst )
+    { return [&dst]( const GatheredState& gs, int, int ) { dst = gs; }; };
+    with_cartesian_taylor_solve<MemorySpace, ExecutionSpace, P,
+                                Canopy::CartesianTaylorBasis>(
+        CTS_THETA_REF, CTS_POS_HALF_SPAN, 0.0, keep( gs_fb ), false, 0,
+        &t_fb );
+    with_cartesian_taylor_solve<MemorySpace, ExecutionSpace, P,
+                                Canopy::CartesianTaylorBasis>(
+        CTS_THETA_REF, CTS_POS_HALF_SPAN, 0.0, keep( gs_gemm ), false,
+        default_cap, &t_gemm );
+
+    int rank = 0, nprocs = 1;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+
+    // Per pair, in s: the cap-0 run evaluates every pair by m2l_translate;
+    // the default-cap run evaluates pairs - fallback_pairs by the GEMM.
+    const long long gemm_pairs = t_gemm.pairs - t_gemm.fallback_pairs;
+    std::printf( "[c1-m2l] nprocs=%d rank=%d p_order=%d theta=%.17g "
+                 "cap0: pairs=%lld fallback_pairs=%lld n_unique_ops=%d "
+                 "warm_m2l_kernel_s=%.6e cold_op_table_build_s=%.6e "
+                 "cap%d: pairs=%lld fallback_pairs=%lld n_unique_ops=%d "
+                 "warm_m2l_kernel_s=%.6e cold_op_table_build_s=%.6e",
+                 nprocs, rank, P, CTS_THETA_REF, t_fb.pairs,
+                 t_fb.fallback_pairs, t_fb.n_unique_ops,
+                 t_fb.warm_m2l_kernel_s, t_fb.cold_op_table_build_s,
+                 default_cap, t_gemm.pairs, t_gemm.fallback_pairs,
+                 t_gemm.n_unique_ops, t_gemm.warm_m2l_kernel_s,
+                 t_gemm.cold_op_table_build_s );
+    if ( t_fb.warm_m2l_kernel_s < 0.0 || t_gemm.warm_m2l_kernel_s < 0.0 )
+        std::printf( " ratio SKIPPED (profiling off: timers read -1)\n" );
+    else if ( t_fb.fallback_pairs > 0 && gemm_pairs > 0 &&
+              t_gemm.warm_m2l_kernel_s > 0.0 )
+    {
+        const double per_fb = t_fb.warm_m2l_kernel_s / t_fb.fallback_pairs;
+        const double per_gemm = t_gemm.warm_m2l_kernel_s / gemm_pairs;
+        std::printf( " per_pair_fallback_s=%.6e per_pair_gemm_s=%.6e "
+                     "ratio=%.4f\n",
+                     per_fb, per_gemm, per_fb / per_gemm );
+    }
+    else
+        std::printf( " ratio SKIPPED (no pairs on a path)\n" );
+    std::fflush( stdout );
+
+    EXPECT_EQ( t_fb.n_unique_ops, 0 );
+    EXPECT_EQ( t_fb.fallback_pairs, t_fb.pairs )
+        << "a pair escaped the fallback at cap 0 (rank " << rank << ")";
+    EXPECT_EQ( t_fb.pairs, t_gemm.pairs )
+        << "the two runs' trees carry different pairs (rank " << rank << ")";
+    EXPECT_GT( t_gemm.n_unique_ops, 0 );
+
+    if ( rank != 0 )
+        return;
+    ASSERT_TRUE( gs_fb.valid ) << gs_fb.err;
+    ASSERT_TRUE( gs_gemm.valid ) << gs_gemm.err;
+    ASSERT_EQ( gs_fb.n, gs_gemm.n );
+    const int n = gs_gemm.n;
+    double pos_dev = 0.0, pot_scale = 0.0, grad_scale = 0.0;
+    for ( int i = 0; i < 3 * n; i++ )
+        pos_dev = std::max( pos_dev, std::abs( gs_fb.pos[i] - gs_gemm.pos[i] ) );
+    for ( int i = 0; i < CTS_NCOMPS * n; i++ )
+    {
+        pot_scale = std::max( pot_scale, std::abs( gs_gemm.pot[i] ) );
+        const double* g = &gs_gemm.grad[3 * i];
+        grad_scale = std::max(
+            grad_scale, std::sqrt( g[0] * g[0] + g[1] * g[1] + g[2] * g[2] ) );
+    }
+    ASSERT_GT( pot_scale, 0.0 );
+    ASSERT_GT( grad_scale, 0.0 );
+    double pot_dev = 0.0, grad_dev = 0.0;
+    for ( int i = 0; i < CTS_NCOMPS * n; i++ )
+    {
+        pot_dev = std::max( pot_dev, std::abs( gs_fb.pot[i] - gs_gemm.pot[i] ) /
+                                         pot_scale );
+        const double dx = gs_fb.grad[3 * i + 0] - gs_gemm.grad[3 * i + 0];
+        const double dy = gs_fb.grad[3 * i + 1] - gs_gemm.grad[3 * i + 1];
+        const double dz = gs_fb.grad[3 * i + 2] - gs_gemm.grad[3 * i + 2];
+        grad_dev = std::max( grad_dev, std::sqrt( dx * dx + dy * dy + dz * dz ) /
+                                           grad_scale );
+    }
+    std::printf( "[c1-paths] nprocs=%d p_order=%d theta=%.17g "
+                 "max_pos_dev=%.17g max_pot_dev=%.17g max_grad_dev=%.17g "
+                 "tol=%.17g\n",
+                 nprocs, P, CTS_THETA_REF, pos_dev, pot_dev, grad_dev,
+                 CTS_PATH_DEV_TOL );
+    std::fflush( stdout );
+    EXPECT_EQ( pos_dev, 0.0 ) << "dt_scale 0 moved a particle";
+    EXPECT_LE( pot_dev, CTS_PATH_DEV_TOL )
+        << "np=" << nprocs << ": the cap-0 (m2l_translate) and default-cap "
+           "(GEMM) potentials disagree beyond the measured deviation";
+    EXPECT_LE( grad_dev, CTS_PATH_DEV_TOL )
+        << "np=" << nprocs << ": the cap-0 (m2l_translate) and default-cap "
+           "(GEMM) gradients disagree beyond the measured deviation";
 }
 
 } // namespace CartesianTaylorSolveTest
@@ -1021,14 +1307,10 @@ TEST( CartesianTaylorSolve, matchesDirectSumThetaCanopy )
 // invalidate_interaction_list(), i.e. keys_built == cache_size at every rank
 // (tasks/abstract-solver-backend-progress-log.md section T9).
 //
-// THESE BODIES MAKE NO ACCURACY CLAIM AND ASSERT NO DEVIATION, which is why
-// they call the harness directly rather than through runArm. They run a
-// LONGER trajectory than the gating arms (CTS_DT_SCALE_DRIFT) precisely so
-// the box drifts visibly, and neither pinned tolerance was measured on that
-// trajectory. The only assertions they carry are the harness's two non-fatal
-// guards: m2l_n_unique_ops() > 0 (the far field was live) and
-// m2l_op_keys_built_count() > 0 after the first solve (an operator was built,
-// so the per-step increments are not a difference of zeros).
+// SINCE B2 (tasks/tree-opt.md, R9) THESE BODIES ASSERT A DEVIATION: runArm's
+// direct-softened-sum comparison, at a bound measured on this LONGER
+// trajectory (CTS_DT_SCALE_DRIFT), not the gating arms' constants, which were
+// not. The harness also asserts the cache rule per build ([ct-cache-inc]).
 //
 // BOTH ARMS RUN AT CTS_P = 2. The pair brackets both admissibilities at the
 // order the reference treecode itself runs, and — the consequence worth
@@ -1039,24 +1321,63 @@ TEST( CartesianTaylorSolve, matchesDirectSumThetaCanopy )
 //---------------------------------------------------------------------------//
 TEST( CartesianTaylorSolve, operatorCacheAcrossDriftThetaCanopy )
 {
-    CartesianTaylorSolveTest::with_cartesian_taylor_solve<
-        TEST_MEMSPACE, TEST_EXECSPACE, CartesianTaylorSolveTest::CTS_P,
-        Canopy::CartesianTaylorBasis>(
+    CartesianTaylorSolveTest::runArm<TEST_MEMSPACE, TEST_EXECSPACE,
+                                     CartesianTaylorSolveTest::CTS_P,
+                                     Canopy::CartesianTaylorBasis>(
         CartesianTaylorSolveTest::CTS_THETA_CANOPY,
-        CartesianTaylorSolveTest::CTS_POS_HALF_SPAN,
-        CartesianTaylorSolveTest::CTS_DT_SCALE_DRIFT,
-        []( const CartesianTaylorSolveTest::GatheredState&, int, int ) {} );
+        CartesianTaylorSolveTest::CTS_DEV_TOL_DRIFT_THETA_CANOPY,
+        "drift_theta_canopy", CartesianTaylorSolveTest::CTS_POS_HALF_SPAN,
+        CartesianTaylorSolveTest::CTS_DT_SCALE_DRIFT, false );
 }
 
 TEST( CartesianTaylorSolve, operatorCacheAcrossDriftThetaRef )
 {
-    CartesianTaylorSolveTest::with_cartesian_taylor_solve<
-        TEST_MEMSPACE, TEST_EXECSPACE, CartesianTaylorSolveTest::CTS_P,
-        Canopy::CartesianTaylorBasis>(
+    CartesianTaylorSolveTest::runArm<TEST_MEMSPACE, TEST_EXECSPACE,
+                                     CartesianTaylorSolveTest::CTS_P,
+                                     Canopy::CartesianTaylorBasis>(
         CartesianTaylorSolveTest::CTS_THETA_REF,
-        CartesianTaylorSolveTest::CTS_POS_HALF_SPAN,
-        CartesianTaylorSolveTest::CTS_DT_SCALE_DRIFT,
-        []( const CartesianTaylorSolveTest::GatheredState&, int, int ) {} );
+        CartesianTaylorSolveTest::CTS_DEV_TOL_DRIFT_THETA_REF,
+        "drift_theta_ref", CartesianTaylorSolveTest::CTS_POS_HALF_SPAN,
+        CartesianTaylorSolveTest::CTS_DT_SCALE_DRIFT, false );
+}
+
+//---------------------------------------------------------------------------//
+// The same two trajectories with FmmConfig::quantize_root_half_width on (B2).
+// The quantized root half-width stays in one octave over the whole run, so
+// the cache survives every rebuild and [ct-cache-inc] reports, per build,
+// only the keys the tree realizes for the first time. The direct-sum bound is
+// what says the reused columns are still at the right width (R4, R9).
+//---------------------------------------------------------------------------//
+TEST( CartesianTaylorSolve, operatorCacheAcrossDriftQuantizedThetaCanopy )
+{
+    CartesianTaylorSolveTest::runArm<TEST_MEMSPACE, TEST_EXECSPACE,
+                                     CartesianTaylorSolveTest::CTS_P,
+                                     Canopy::CartesianTaylorBasis>(
+        CartesianTaylorSolveTest::CTS_THETA_CANOPY,
+        CartesianTaylorSolveTest::CTS_DEV_TOL_DRIFT_Q_THETA_CANOPY,
+        "drift_q_theta_canopy", CartesianTaylorSolveTest::CTS_POS_HALF_SPAN,
+        CartesianTaylorSolveTest::CTS_DT_SCALE_DRIFT, true );
+}
+
+TEST( CartesianTaylorSolve, operatorCacheAcrossDriftQuantizedThetaRef )
+{
+    CartesianTaylorSolveTest::runArm<TEST_MEMSPACE, TEST_EXECSPACE,
+                                     CartesianTaylorSolveTest::CTS_P,
+                                     Canopy::CartesianTaylorBasis>(
+        CartesianTaylorSolveTest::CTS_THETA_REF,
+        CartesianTaylorSolveTest::CTS_DEV_TOL_DRIFT_Q_THETA_REF,
+        "drift_q_theta_ref", CartesianTaylorSolveTest::CTS_POS_HALF_SPAN,
+        CartesianTaylorSolveTest::CTS_DT_SCALE_DRIFT, true );
+}
+
+//---------------------------------------------------------------------------//
+// C1 of tasks/tree-opt.md: the fallback and GEMM M2L paths agree, and the
+// per-pair cost of each.
+//---------------------------------------------------------------------------//
+TEST( CartesianTaylorSolve, m2lPathsAgreeAndCost )
+{
+    CartesianTaylorSolveTest::runPathAgreement<TEST_MEMSPACE,
+                                               TEST_EXECSPACE>();
 }
 
 //---------------------------------------------------------------------------//

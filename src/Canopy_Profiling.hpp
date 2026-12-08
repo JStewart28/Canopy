@@ -34,6 +34,43 @@
 #  endif
 #endif
 
+namespace Canopy
+{
+namespace Profiling
+{
+
+// ---------------------------------------------------------------------------
+// Run-time reporting switch. When off, every print_* table, the
+// "[Canopy diag]" maintenance and partition lines, and the per-rank M2L
+// operator-table line are suppressed; timers still accumulate into
+// timer_registry() and timer_totals(). Default on.
+//
+// PRECONDITION: set identically on every rank of every communicator Canopy
+// uses. The print_* functions are collectives (MPI_Reduce); turning them off
+// on some ranks only deadlocks the rest. A mismatch is not detected.
+//
+// Without CANOPY_ENABLE_PROFILING both functions exist and do nothing:
+// set_reporting() is ignored and reporting_enabled() is false.
+// ---------------------------------------------------------------------------
+#ifdef CANOPY_ENABLE_PROFILING
+inline bool& reporting_flag()
+{
+    static bool s_on = true;
+    return s_on;
+}
+
+inline bool reporting_enabled() { return reporting_flag(); }
+
+inline void set_reporting( bool on ) { reporting_flag() = on; }
+#else
+inline bool reporting_enabled() { return false; }
+
+inline void set_reporting( bool ) {}
+#endif
+
+} // namespace Profiling
+} // namespace Canopy
+
 #ifdef CANOPY_ENABLE_PROFILING
 
 #include <Kokkos_Core.hpp>
@@ -101,6 +138,17 @@ static constexpr const char* TIMER_COMMPLAN_FINALIZE_P2P       = "commplan_final
 static constexpr const char* TIMER_ILIST_S1_COLLECT_ENTRIES   = "ilist_s1_collect_entries";
 static constexpr const char* TIMER_ILIST_S2_SORT_BY_DEPTH     = "ilist_s2_sort_by_depth";
 static constexpr const char* TIMER_ILIST_S3_CLASSIFY_PAIRS    = "ilist_s3_classify_pairs";
+// Stage 3's three parts, nested inside TIMER_ILIST_S3_CLASSIFY_PAIRS: the
+// sharded per-pair classify, the serial merge of the per-thread key lists,
+// and the parallel local-to-global remap.
+static constexpr const char* TIMER_ILIST_S3_CLASSIFY_SHARD    = "ilist_s3_classify_shard";
+static constexpr const char* TIMER_ILIST_S3_MERGE             = "ilist_s3_merge";
+static constexpr const char* TIMER_ILIST_S3_REMAP             = "ilist_s3_remap";
+// Nested in TIMER_ILIST_S3_MERGE, and only on the dense-key path
+// (DownwardSweep::set_dense_key_classify): the profiling-only demanded-key
+// set, timed on its own. The hash-map path fills that set inside its merge
+// loop, where it cannot be timed apart.
+static constexpr const char* TIMER_ILIST_S3_INSTRUMENTATION   = "ilist_s3_instrumentation";
 static constexpr const char* TIMER_ILIST_S4_OP_TABLE_BUILD    = "ilist_s4_op_table_build";
 static constexpr const char* TIMER_ILIST_S4_OP_TABLE_COPY     = "ilist_s4_op_table_copy";
 static constexpr const char* TIMER_ILIST_S5_CSR_PARTITION_SORT = "ilist_s5_csr_partition_sort";
@@ -126,6 +174,16 @@ static constexpr const char* TIMER_REDISTRIBUTE     = "redistribute";
 static constexpr const char* TIMER_REBALANCE_TOTAL  = "rebalance_total";
 static constexpr const char* TIMER_REPARTITION      = "repartition";
 
+// auto_maintain() — the work around the timed children above: the
+// bounding-box escape check, the old-key snapshot, the comparison tree build
+// and key-set difference that pick the action, and the sweep setups that
+// close the Rebalance and Migrate paths.
+static constexpr const char* TIMER_MAINT_REBUILD_CHECK = "maint_rebuild_check";
+static constexpr const char* TIMER_MAINT_KEY_SNAPSHOT  = "maint_key_snapshot";
+static constexpr const char* TIMER_MAINT_COMPARE_BUILD = "maint_compare_build";
+static constexpr const char* TIMER_MAINT_KEY_DIFF      = "maint_key_diff";
+static constexpr const char* TIMER_MAINT_SWEEP_SETUP   = "maint_sweep_setup";
+
 // ---------------------------------------------------------------------------
 // Timer registry — process-local accumulator map, key -> elapsed seconds.
 // Using a function-local static so this is safe in a header-only library:
@@ -142,9 +200,25 @@ inline void reset_timers()
     timer_registry().clear();
 }
 
+// Totals that reset_timers() leaves alone. The sweeps' and P2P's execute()
+// each reset the registry on entry, so after a whole Solver::solve() the
+// registry holds only P2P's keys; to time a phase across solve(), call
+// reset_timer_totals() before it and read timer_totals() after.
+inline std::unordered_map<std::string, double>& timer_totals()
+{
+    static std::unordered_map<std::string, double> s_totals;
+    return s_totals;
+}
+
+inline void reset_timer_totals()
+{
+    timer_totals().clear();
+}
+
 inline void accumulate( const char* key, double elapsed )
 {
     timer_registry()[key] += elapsed;
+    timer_totals()[key] += elapsed;
 }
 
 // ---------------------------------------------------------------------------
@@ -273,6 +347,10 @@ inline std::vector<PhaseEntry> ilist_phase_entries()
         { "S1 collect entries",      TIMER_ILIST_S1_COLLECT_ENTRIES, 1 },
         { "S2 sort by depth",        TIMER_ILIST_S2_SORT_BY_DEPTH,   1 },
         { "S3 classify pairs",       TIMER_ILIST_S3_CLASSIFY_PAIRS,  1 },
+        { "S3a classify shard",      TIMER_ILIST_S3_CLASSIFY_SHARD,  2 },
+        { "S3b serial merge",        TIMER_ILIST_S3_MERGE,           2 },
+        { "demanded-key set",        TIMER_ILIST_S3_INSTRUMENTATION, 3 },
+        { "S3c remap",               TIMER_ILIST_S3_REMAP,           2 },
         { "S4 op-table build",       TIMER_ILIST_S4_OP_TABLE_BUILD,  1 },
         { "S4 op-table deep_copy",   TIMER_ILIST_S4_OP_TABLE_COPY,   1 },
         { "S5 CSR partition+sort",   TIMER_ILIST_S5_CSR_PARTITION_SORT, 1 },
@@ -314,6 +392,9 @@ inline std::vector<PhaseEntry> rebalance_phase_entries()
 inline void print_solve_breakdown( MPI_Comm comm,
                                    double t_up, double t_dn, double t_p2p )
 {
+    if ( !reporting_enabled() )
+        return;
+
     int rank, nprocs;
     MPI_Comm_rank( comm, &rank );
     MPI_Comm_size( comm, &nprocs );
@@ -361,7 +442,8 @@ inline void print_solve_breakdown( MPI_Comm comm,
 //
 // Gathers per-rank timing data via three MPI_Reduce calls (MIN, MAX, SUM)
 // to rank 0. Only rank 0 prints the formatted table. Other ranks return
-// immediately after the reduce, so this is a collective call.
+// immediately after the reduce, so this is a collective call. With reporting
+// off it returns before the reduce, on every rank.
 //
 // Parameters:
 //   comm         - MPI communicator (same one used for the solve)
@@ -371,6 +453,9 @@ inline void print_solve_breakdown( MPI_Comm comm,
 inline void print_timing_table( MPI_Comm comm, const char* section_name,
                                  const std::vector<PhaseEntry>& phases )
 {
+    if ( !reporting_enabled() )
+        return;
+
     int rank, nprocs;
     MPI_Comm_rank( comm, &rank );
     MPI_Comm_size( comm, &nprocs );

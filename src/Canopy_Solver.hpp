@@ -81,7 +81,7 @@ struct FmmConfig
     // The downward sweep builds one dense operator column per distinct
     // translation key; this bounds how much memory that table may occupy.
     // The cap that actually binds is the smaller of this budget's worth of
-    // columns and the sweep's M2L_OP_COUNT_CAP (32768) — see
+    // columns and m2l_op_count_cap below — see
     // DownwardSweep::m2l_effective_op_cap(). Pairs beyond the cap are refused
     // a column and fall back to the per-pair M2L translation, which is the
     // same mathematics evaluated pair by pair; they are counted by
@@ -89,10 +89,73 @@ struct FmmConfig
     //
     // A column costs the basis's bytes_per_key: num_coeffs_per_cell *
     // m2l_num_src_coeffs * sizeof(coeff_type), which is 21952 B at P = 6 and
-    // 58320 B at P = 8 in double precision. At the 2 GB default the count cap
-    // binds first at every order this solver supports, so lowering this is
-    // the only way to make the budget the binding constraint.
+    // 58320 B at P = 8 in double precision. At the 2 GB default and the
+    // default count cap the count cap binds first at every order this solver
+    // supports, so lowering this is the only way to make the budget the
+    // binding constraint.
     std::size_t m2l_op_table_byte_budget = 2ull * 1024ull * 1024ull * 1024ull;
+
+    // Per-rank cap on the NUMBER of M2L operator columns: the companion of
+    // the byte budget above, and the constraint that actually binds. The cap
+    // in force is the smaller of the two — see
+    // DownwardSweep::m2l_effective_op_cap() — and pairs beyond it are refused
+    // a column and fall back to the per-pair M2L translation exactly as a
+    // byte-budget overflow does.
+    //
+    // The default is the sweep's M2L_OP_COUNT_CAP, the cap that has always
+    // been in force, so every configuration that leaves this alone keeps
+    // today's overflow set bit for bit. Raise it for a level-keyed basis on a
+    // deep tree: such a basis's keys carry the absolute level, so every
+    // occupied depth multiplies the COUNT while the per-key byte cost is
+    // unchanged, and at the CartesianTaylor basis's 3200 B per key the 2 GB
+    // budget is worth 671088 columns — twenty times this cap, which is
+    // therefore the only constraint that ever binds there.
+    //
+    // 0 is legal and builds no column at all; a negative value is rejected
+    // by DownwardSweep::set_m2l_op_count_cap() rather than clamped.
+    int m2l_op_count_cap = 32768;
+
+    // Round the root cell's half-width UP to the next power of two at every
+    // tree build (TreeBuilder::quantized_half_width), keeping its centre.
+    // A rebuild whose bounding box drifts within one octave then hands the
+    // downward sweep a bit-identical width, so a key_needs_level basis
+    // (CartesianTaylorBasis) keeps its whole M2L operator cache instead of
+    // rebuilding it. Off by default because it moves the cell set for EVERY
+    // basis: the root cell becomes up to 2x wider than the bounding box,
+    // which can add one level at the top of the tree.
+    bool quantize_root_half_width = false;
+
+    // Assemble each tree's M2L operator table on the device: keep a device
+    // copy of the operator cache, upload only newly built columns, and gather
+    // the table there by column index. Off copies every column into a host
+    // mirror and uploads the whole table at every interaction-list build.
+    // The table is bit-identical either way; this selects cost only. See
+    // DownwardSweep::set_device_op_table_assembly().
+    bool device_op_table_assembly = true;
+
+    // Build the communication plan through per-cell index arrays rather than
+    // a hash lookup at every step of its dual-tree traversal, and group and
+    // de-duplicate the traversal's emissions once afterwards. The plan is
+    // identical either way; this selects cost only. Off is the hash-driven
+    // build. See CommunicationPlan::set_indexed_build().
+    bool indexed_comm_plan = true;
+
+    // De-duplicate the interaction list's canonical M2L keys through one
+    // dense table indexed by the key, claimed in first-occurrence order,
+    // instead of a std::unordered_map per host thread merged afterwards. The
+    // operator columns, every pair's op_idx and the fallback pairs are
+    // identical either way; this selects cost only. Off is the hash-map
+    // classify. See DownwardSweep::set_dense_key_classify().
+    bool dense_key_classify = true;
+
+    // Balance the tree at the end of every tree build: refine any leaf more
+    // than this many levels shallower than a leaf it touches (by a face, an
+    // edge or a corner), to a fixed point. In levels, >= 1; 1 is the 2:1
+    // balance. Refinement creates only occupied children, so every cell
+    // stays occupied. A value below 1 is rejected by TreeBuilder's
+    // constructor. The default, TREE_BALANCE_OFF, never refines and keeps
+    // today's tree bit for bit. Not applied by TreeBuilder::update().
+    int tree_balance_max_level_delta = TREE_BALANCE_OFF;
 };
 
 // ============================================================================
@@ -174,7 +237,8 @@ class Solver
                     std::array<double, 6>{ cfg.xmin_tol, cfg.xmax_tol,
                                            cfg.ymin_tol, cfg.ymax_tol,
                                            cfg.zmin_tol, cfg.zmax_tol },
-                    cfg.ncrit_tol )
+                    cfg.ncrit_tol, cfg.quantize_root_half_width,
+                    cfg.tree_balance_max_level_delta )
         , _partitioner( comm, cfg.replication_depth, cfg.imbalance_tolerance )
         , _comm_plan( comm, cfg.mac_theta )
         , _upward( comm )
@@ -190,6 +254,19 @@ class Solver
         // knobs a subsystem has to be told about; the sweep's own default
         // applies to a sweep driven directly by a test.
         _downward.set_m2l_op_table_byte_budget( cfg.m2l_op_table_byte_budget );
+
+        // Column-count cap for the same table, routed here for the same
+        // reason. Throws on a negative value rather than clamping it.
+        _downward.set_m2l_op_count_cap( cfg.m2l_op_count_cap );
+
+        // How the per-tree operator table is assembled; routed the same way.
+        _downward.set_device_op_table_assembly( cfg.device_op_table_assembly );
+
+        // How the communication plan is built; routed the same way.
+        _comm_plan.set_indexed_build( cfg.indexed_comm_plan );
+
+        // How stage 3 of the interaction-list build de-duplicates M2L keys.
+        _downward.set_dense_key_classify( cfg.dense_key_classify );
 
         // Explicit softening (including an explicit 0 for an unsoftened run):
         // apply it now. A negative value defers to the distribution-based
@@ -351,8 +428,8 @@ class Solver
         // Full rebuild of the global tree from current positions.
         // Cheaper paths (TreeBuilder::update) can be substituted later
         // once stable — rebalance still saves work over rebuild() because
-        // the partition step is a re-partition rather than the initial
-        // partition. Today both are equivalent in TreePartitioner.
+        // the partition step is a re-partition (ParMETIS AdaptiveRepart from
+        // the current owners) rather than the initial partition.
         CANOPY_RESET_TIMERS();
         {
             CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_REBALANCE_TOTAL );
@@ -401,19 +478,25 @@ class Solver
         // them on the host or feed them back into the builder. On
         // unified-memory APUs (MI300A) this fence is required for
         // correctness, not just timing.
-        Kokkos::fence( "auto_maintain: pre-positions" );
+        bool escaped = false;
+        {
+            CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_MAINT_REBUILD_CHECK );
+            Kokkos::fence( "auto_maintain: pre-positions" );
+            auto positions = Cabana::slice<PositionIdx>( particles );
+            escaped = _builder.needs_rebuild( positions, _num_local );
+        }
 
         // 1) Bounding-box escape ⇒ full rebuild.
         {
-            auto positions = Cabana::slice<PositionIdx>( particles );
-            if ( _builder.needs_rebuild( positions, _num_local ) )
+            if ( escaped )
             {
                 _full_setup<PositionIdx, ChargeIdx>( particles, _num_local );
 #if defined( CANOPY_ENABLE_PROFILING )
                 {
                     int _diag_rank = 0;
                     MPI_Comm_rank( MPI_COMM_WORLD, &_diag_rank );
-                    if ( _diag_rank == 0 )
+                    if ( _diag_rank == 0 &&
+                         Profiling::reporting_enabled() )
                         std::fprintf(
                             stderr,
                             "[Canopy diag] auto_maintain k_changed=NA "
@@ -429,11 +512,15 @@ class Solver
         // from current positions and compare. The cell list is identical on
         // every rank, so the comparison is deterministic.
         std::unordered_set<MortonKey> old_keys;
-        old_keys.reserve( _builder.cells().size() );
-        for ( const auto& c : _builder.cells() )
-            old_keys.insert( c.key );
+        {
+            CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_MAINT_KEY_SNAPSHOT );
+            old_keys.reserve( _builder.cells().size() );
+            for ( const auto& c : _builder.cells() )
+                old_keys.insert( c.key );
+        }
 
         {
+            CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_MAINT_COMPARE_BUILD );
             auto positions = Cabana::slice<PositionIdx>( particles );
             _builder.build( positions, _num_local );
         }
@@ -447,9 +534,12 @@ class Solver
         const size_t n_new = _builder.cells().size();
         const size_t n_old = old_keys.size();
         size_t k_in_new_not_old = 0;
-        for ( const auto& c : _builder.cells() )
-            if ( old_keys.find( c.key ) == old_keys.end() )
-                ++k_in_new_not_old;
+        {
+            CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_MAINT_KEY_DIFF );
+            for ( const auto& c : _builder.cells() )
+                if ( old_keys.find( c.key ) == old_keys.end() )
+                    ++k_in_new_not_old;
+        }
         const size_t matched = n_new - k_in_new_not_old;
         const size_t k_changed = ( n_new - matched ) + ( n_old - matched );
         const bool topology_changed = ( k_changed > 0 );
@@ -466,7 +556,7 @@ class Solver
             {
                 int _diag_rank = 0;
                 MPI_Comm_rank( MPI_COMM_WORLD, &_diag_rank );
-                if ( _diag_rank == 0 )
+                if ( _diag_rank == 0 && Profiling::reporting_enabled() )
                     std::fprintf(
                         stderr,
                         "[Canopy diag] auto_maintain k_changed=%zu "
@@ -479,16 +569,19 @@ class Solver
 
         // 3) Topology stable ⇒ cheap migrate path (reuse comm_plan).
         //    _builder is already freshly built; redistribute uses its keys.
-        RedistributeResult rr =
-            _partitioner.redistribute( _builder, particles, _num_local );
-        (void)rr;
+        {
+            CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_REDISTRIBUTE );
+            RedistributeResult rr =
+                _partitioner.redistribute( _builder, particles, _num_local );
+            (void)rr;
+        }
         _num_local = _partitioner.num_local_particles();
         _finish_topology_stable<PositionIdx>( particles );
 #if defined( CANOPY_ENABLE_PROFILING )
         {
             int _diag_rank = 0;
             MPI_Comm_rank( MPI_COMM_WORLD, &_diag_rank );
-            if ( _diag_rank == 0 )
+            if ( _diag_rank == 0 && Profiling::reporting_enabled() )
                 std::fprintf(
                     stderr,
                     "[Canopy diag] auto_maintain k_changed=%zu "
@@ -559,7 +652,7 @@ class Solver
             }
 
             // Step 5b: refresh ownership against the FINAL tree using the
-            // leaf assignment cached from step 2's partition_leaves. At scale
+            // cell assignment cached from step 2's partition_cells. At scale
             // (~4e8 particles) the post-migration build can produce a tree
             // with substantially fewer cells than the pre-partition build
             // (see MI300A investigation: 4.2M -> 867k). Without this
@@ -569,12 +662,11 @@ class Solver
             // phantom-send M2M plan and an MPI_ERR_TRUNCATE later in the
             // upward sweep.
             //
-            // We DO NOT re-run Zoltan2 here: multijagged is non-deterministic
-            // (per partition_leaves comment) so a second call would emit a
-            // different assignment, triggering a multi-GB Cabana::migrate
-            // that overflows MPI's signed int count. Instead we vote per
-            // leaf using local particle keys for any leaf that wasn't in
-            // step 2's tree.
+            // We DO NOT re-partition here: a second partition can emit a
+            // different assignment, triggering a second multi-GB particle
+            // migration. Cells of step 2's tree keep their partitioned
+            // owners; a leaf that wasn't in it is voted on by local particle
+            // keys, and an internal cell that wasn't by the vote rule.
             {
                 CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_PARTITION );
                 _partitioner.refresh_ownership_for_current_tree(
@@ -644,12 +736,15 @@ class Solver
         // Tree topology and comm plan just changed; invalidate the cache.
         _downward.invalidate_interaction_list();
 
-        Kokkos::fence( "_finish_topology_change: pre-setup" );
-        _upward.setup( _builder.cells(), _partitioner.cell_owner_map(),
-                       _builder.particle_keys(), _num_local );
-        _push_root_half_width();
-        _downward.setup( _upward, _num_local );
-        _p2p.setup( _builder, _partitioner, _comm_plan );
+        {
+            CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_MAINT_SWEEP_SETUP );
+            Kokkos::fence( "_finish_topology_change: pre-setup" );
+            _upward.setup( _builder.cells(), _partitioner.cell_owner_map(),
+                           _builder.particle_keys(), _num_local );
+            _push_root_half_width();
+            _downward.setup( _upward, _num_local );
+            _p2p.setup( _builder, _partitioner, _comm_plan );
+        }
         CANOPY_PRINT_COMMPLAN_TIMERS( _comm );
     }
 
@@ -672,12 +767,15 @@ class Solver
           _partitioner.sort_particles_by_leaf( _builder, particles ); }
 
         // Reuse existing comm_plan (topology unchanged).
-        Kokkos::fence( "_finish_topology_stable: pre-setup" );
-        _upward.setup( _builder.cells(), _partitioner.cell_owner_map(),
-                       _builder.particle_keys(), _num_local );
-        _push_root_half_width();
-        _downward.setup( _upward, _num_local );
-        _p2p.setup( _builder, _partitioner, _comm_plan );
+        {
+            CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_MAINT_SWEEP_SETUP );
+            Kokkos::fence( "_finish_topology_stable: pre-setup" );
+            _upward.setup( _builder.cells(), _partitioner.cell_owner_map(),
+                           _builder.particle_keys(), _num_local );
+            _push_root_half_width();
+            _downward.setup( _upward, _num_local );
+            _p2p.setup( _builder, _partitioner, _comm_plan );
+        }
         CANOPY_PRINT_COMMPLAN_TIMERS( _comm );
     }
 
@@ -742,28 +840,21 @@ class Solver
     // into the per-level unit lengths its operator builder is given
     // (unit_w[d] = w_root / 2^d).
     //
-    // The HALF-WIDTH, and the LARGEST of the three half extents of the root
-    // bounding box — the same reduction TreeBuilder performs when it stamps
-    // the root cell, which is what makes every cell a cube and w_root a single
-    // scalar.
+    // The width the root cell was BUILT at, read from the builder and never
+    // re-derived from root_box(): with quantize_root_half_width the root cell
+    // is wider than the box, and a sweep told the box's width would build
+    // every column at the wrong scale (tree-opt.md R4).
     //
-    // Called immediately before each _downward.setup(), because the box is
+    // Called immediately before each _downward.setup(), because the width is
     // recomputed by every _builder.build() and so can move on any of the three
     // setup flows. The setter is a no-op on an unchanged value and empties the
     // operator cache only for a basis that declares key_needs_level, so a
     // drifting box does not defeat the cache for a basis whose operators are
-    // scale-normalized.
+    // scale-normalized, and a quantized width that stays in one octave does
+    // not defeat it for any basis.
     void _push_root_half_width()
     {
-        const auto& box = _builder.root_box();
-        double w_root = 0.0;
-        for ( int d = 0; d < 3; d++ )
-        {
-            const double hw = 0.5 * ( box.max[d] - box.min[d] );
-            if ( hw > w_root )
-                w_root = hw;
-        }
-        _downward.set_root_half_width( w_root );
+        _downward.set_root_half_width( _builder.root_half_width() );
     }
 
     // Derive and apply the auto-softening length from the current global
