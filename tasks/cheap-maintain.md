@@ -969,37 +969,74 @@ so R3's residual holds.
 
 **Depends on:** T5b.
 
-**Fill in:** `src/Canopy_Solver.hpp` (the defaults, only if they change);
-`README.md` (the rows and the measured reason). The defaults in question are
-`maintain_policy`, `complete_octants` and `empty_leaf_pairs`.
+**Fill in:**
+
+- `examples/06_maintain_replay/maintain_replay.cpp`: the gradient flags.
+  - `--gradient-out-level L --gradient-out FILE`: after the solve at level
+    `L`, rank 0 gathers every particle's `solver.gradient()` entries
+    (`src/Canopy_Solver.hpp:768`) by its `Row` member and writes them to
+    `FILE` as f64, row-major, rows in `Row` order.
+  - `--gradient-ref FILE`: after the solve at the same level, reads `FILE`
+    and prints one rank-0 line
+    `REPLAY_FIELD level=<L> max_abs_diff=<d> field_scale=<s> rel=<d/s>`.
+    `field_scale` is the largest per-particle 2-norm of the reference's
+    gradient entries, and `max_abs_diff` the largest per-particle 2-norm of
+    the difference.
+- `scripts/tuolumne/`: the job scripts for Do step 1, a 1-node script and a
+  4-node one for np 16.
+- `README.md`: the two flags in the replay example's usage block; the default
+  rows and the measured reason.
+- `src/Canopy_Solver.hpp`: the defaults, only if they change.
+- `tests/tstLaplaceSolve.hpp`, only if the defaults change: its `FmmConfig`
+  sets `maintain_policy = ExactTopology`, `complete_octants = false` and
+  `empty_leaf_pairs = All` explicitly, so its committed reference hashes
+  (`tests/CMakeLists.txt:73-77`) still describe its tree.
+
+The defaults in question are `maintain_policy`, `complete_octants` and
+`empty_leaf_pairs`.
 
 **Do:**
 
-1. Run T1's job with `--maintain-policy admissible --complete-octants 1
-   --empty-leaf-pairs near-occupied` at
-   np 1 and np 4 on `dense/` and `sparse/`. Add np 16 (4 nodes, pdebug,
-   `-t 15m`) on `dense/`.
+1. Run, in one 1-node job (pdebug, `--time-limit=15m`):
+   - the default configuration (`ExactTopology`) at np 1 and np 4 on
+     `dense/`, with `--gradient-out-level 2013`;
+   - `--maintain-policy admissible --complete-octants 1 --empty-leaf-pairs
+     near-occupied` at np 1 and np 4 on `dense/`, each after the
+     `ExactTopology` launch at the same np, with `--gradient-ref` pointing at
+     that launch's file;
+   - the same admissible flags at np 1 and np 4 on `sparse/`.
+
+   Then the admissible flags at np 16 on `dense/` (4 nodes, pdebug,
+   `--time-limit=15m`).
 2. Log per run:
    - the action and reason sequence, and how many Rebalances are
      `OutsideLiveSet`;
    - the evaluations between Rebalances;
    - the per-evaluation medians of T1's keys, plus `maint_rebin` and
-     `maint_admissibility`, against T1's baseline.
-3. Check one solve's field against the `ExactTopology` run at the same level.
-   Max relative difference of the gradient over all particles, which must be
-   within the basis's expected truncation (θ^(p+1) = 0.3⁴ ≈ 8.1e-3 relative to
-   field scale) and is logged.
+     `maint_admissibility`, against the same job's `ExactTopology` launch at
+     the same np, with T1's table beside them.
+3. Log the `REPLAY_FIELD` lines at level 2013 on `dense/`, np 1 and np 4.
+   `rel` must be within the basis's expected truncation (θ^(p+1) = 0.3⁴ ≈
+   8.1e-3).
 4. Make `AdmissibleTopology` with `complete_octants` and `NearOccupied` the
-   default **iff** the
-   median whole-evaluation time (maintain + solve) at np 1 and np 4 is lower
-   than T1's. Otherwise leave the defaults and log the arithmetic. Either is a
-   successful outcome. If the default changes, re-run T5's gate and record the
-   measured deviations of every `MultiSolve` case before and after (R5).
+   default **iff** the median whole-evaluation time (maintain + solve) on
+   `dense/` is lower than the same job's `ExactTopology` launch's at np 1 and
+   at np 4. Otherwise leave the defaults and log the arithmetic. Either is a
+   successful outcome. If the defaults change:
+   - pin `tests/tstLaplaceSolve.hpp`'s configuration (Fill in);
+   - before and after the change, record the measured deviations of every
+     `MultiSolve` and `CartesianTaylorSolve` case (R5);
+   - pass, after the change:
+
+     ```bash
+     ctest --output-on-failure -R '^Canopy_Test_(CartesianTaylorSolve|FarFieldContract|LaplaceSolve|MultiSolve|TreeBuilder|DownwardSweep)_MPI_SERIAL_np_[1-6]$'
+     ctest --output-on-failure -R '^Canopy_Test_(CartesianTaylorSolve|FarFieldContract|LaplaceSolve|MultiSolve|TreeBuilder|DownwardSweep)_MPI_HIP_np_[1-4]$'
+     ```
 
 **Exit criterion:**
 
-- The log's `## T6` has the per-run table and the decision with its
-  arithmetic.
+- The log's `## T6` has the per-run table, the `REPLAY_FIELD` values, and the
+  decision with its arithmetic against the same-job `ExactTopology` medians.
 - On `dense/` under `AdmissibleTopology`, at most one Rebalance occurs in the
   12 evaluations after setup. The frozen-tree replica predicts zero: largest
   leaf 79 ≤ 128, no stray with complete octants. More than one
@@ -1007,6 +1044,7 @@ so R3's residual holds.
 - `ExactTopology` on the same data still gives 12 Rebalances. That is the
   failure direction, showing the comparison is between two different paths.
 - `README.md` states the defaults and the measured reason.
+- If the defaults changed, both `ctest` commands of Do step 4 pass.
 
 ## Known risks
 
