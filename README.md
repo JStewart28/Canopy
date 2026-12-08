@@ -783,6 +783,146 @@ communication. Add an `m2m_comm` timer around the coalesced exchange, matching
 `m2l_comm`, so the comm and host parts can be told apart and optimized
 separately.
 
+### Skip empty live cells in the M2L and P2P kernels
+
+With `complete_octants` on, the empty leaves stay in the M2L and P2P pair
+lists unless `empty_leaf_pairs = NearOccupied` drops them, and `NearOccupied`
+keeps every empty leaf touching an occupied one. On the recorded
+deforming-sheet trajectory (`examples/06_maintain_replay`, `dense/`) it drops
+the pairs of only 163 of about 14,180 empty leaves. The rest contribute exact
+zeros but cost kernel time: under `AdmissibleTopology` the median
+`m2l_kernel` is 704 ms against 92 ms on the tree without empty leaves at np 1
+(179 ms against 26 ms at np 4), and `p2p_total` 475 ms against 371 ms
+(`tasks/cheap-maintain-progress-log.md`, `## T6`). Filtering empty sources out
+of the device CSR, or an occupancy mask the kernels test before a pair's work,
+would remove that cost without changing the plan. With the next entry, this
+is what keeps `AdmissibleTopology` slower than `ExactTopology` at np 1 and so
+off by default.
+
+### Cheaper sweep setups on a kept complete-octant tree
+
+On `AdmissibleTopology`'s kept path, the upward, downward and P2P setups
+(`maint_sweep_setup`) run over the complete tree at every evaluation. They are
+the largest maintenance cost there: 537 ms at np 1 and 126 ms at np 4, against
+130 ms and 38 ms under `ExactTopology` on the tree without empty leaves
+(same measurement as above). The kept path keeps the communication plan and
+the device interaction list, so most of what the setups derive from the tree
+is unchanged; only the particle-dependent parts need redoing. Restricting the
+setups to those parts, or skipping work for empty cells, would cut the cost of
+every kept evaluation.
+
+### Build the rebin mirrors only when `rebin` needs them
+
+`TreeBuilder::build()` ends with `build_rebin_mirrors()`
+(`src/Canopy_TreeBuilder.hpp`) under every `maintain_policy`: five device View
+allocations and a host child lookup over all cells. Only `AdmissibleTopology`
+calls `rebin`, yet `ExactTopology` pays it twice per evaluation (the
+comparison build and the rebuild). Building the mirrors on the first `rebin`
+after a `build()` removes the cost from the default path. Not measured. If the
+next entry is done, the default path calls `rebin` too and this one is moot.
+
+### Replace the second tree build of a maintenance call with `rebin`
+
+Every `ExactTopology` maintenance call builds the tree twice: the comparison
+build (`maint_compare_build`), then `_builder.build()` again after
+`repartition` (`Solver::_finish_topology_change`) or `redistribute`
+(`Solver::_finish_topology_stable`), only to recompute the keys of particles
+that changed rank. Moving particles between ranks changes neither the global
+particle set nor the bounding box, so the second build reproduces the cell list
+it already has, at one `MPI_Allreduce` per octree level plus host cell-list
+assembly. `TreeBuilder::rebin` bins particles into the existing cells with one
+count reduction, and `rebinUnmoved` checks that it gives the build's keys.
+`builder_build` is 19.5 / 11.2 / 10.4 / 11.5 / 11.9 ms per evaluation at np
+1 / 4 / 16 / 32 / 64 on the recorded deforming-sheet trajectory
+(`tasks/cheap-maintain.md`, Background), every evaluation a Rebalance.
+
+### Rebuild the communication plan incrementally, or into flat arrays
+
+Under `ExactTopology` any change of cell keys rebuilds the communication plan
+in full, on the host, on every rank (`CommunicationPlan::build`, called from
+`Solver::_finish_topology_change`). It is the largest term of
+`auto_maintain`: on the same trajectory `comm_plan_build` is 483 / 150 / 42 /
+24 / 14 ms per evaluation at np 1 / 4 / 16 / 32 / 64, of 653 ms for the whole
+call at np 1. Its largest part is `commplan_finalize_m2l` (256 ms at np 1),
+which pushes each target's sources into a
+`std::unordered_map<MortonKey, std::vector<…>>` and sorts every list; the
+dual-tree traversal is 126 ms and `commplan_finalize_p2p` 97 ms. Options:
+emit flat index arrays in place of the key-hashed lists, build in parallel or
+on the device, or update the plan for only the cells whose keys changed.
+`AdmissibleTopology` avoids the build on a kept tree, but is off by default.
+
+### Copy only the shared cells' locals around the M2L Allreduce
+
+`DownwardSweep::snapshot_shared_locals_at_depth` and
+`allreduce_shared_locals_at_depth` run at every depth. The snapshot mirrors
+all of `_device_cells` to the host, even when no shared cell sits at that
+depth. Where one does, the snapshot mirrors all of `_locals`, and the
+Allreduce mirrors `_locals` again and copies it back to the device whole, to
+read and write a handful of shared cells. Gathering and scattering the shared
+cells' slices on the device, with the per-depth shared-cell list built once
+per setup, removes $O(n_{cells} \cdot N_t \cdot N_{comps})$ transfers from
+every solve. These are the "Shared-locals snapshot" (`dn_pre_m2l`) and
+"Shared-locals Allreduce host copies" bars that
+[figures/README.md](figures/README.md) finds dominant in weak scaling at
+np 64.
+
+### Recover the M2L kernel time lost behind the basis interface
+
+Moving the fused M2L contraction into `LaplaceKernel::m2l_core` /
+`m2l_post_cell`, with raw-byte team scratch zero-filled byte by byte in
+`DownwardSweep::run_m2l_fused`, made `m2l_kernel` about 18 % slower: summed
+over one np 1 `LaplaceSolve` run, 0.053–0.055 s before against
+0.062–0.068 s after (`tasks/abstract-solver-backend-progress-log.md`, T3,
+"R3"), and 0.070 s at T5. That is about 0.5 % of `solve()`. A word-granular
+zero-fill and raw pointers in place of the unmanaged accumulator views were
+each tried and did not recover it. Finding the cause needs a kernel-level
+profile rather than the 1 ms timers.
+
+### Per-pair launch cost of the HIP M2L kernel
+
+On HIP the fused M2L costs 5.8e-9 s per pair at np 1 and 1.1–1.2e-8 s at
+np 4 (`CartesianTaylorBasis<double, 3>`, θ 0.3, 8640-particle cube, warm
+solve; `tasks/tree-opt-progress-log.md`, C1, `[c1-m2l]`). Each rank's pair
+batch shrinks with np while the fixed cost per launch does not:
+`DownwardSweep::execute()` runs, per depth, a fused launch, the fallback
+launch and a `Kokkos::fence()`, and the warm `m2l_kernel` is only 5.5–12 ms
+per rank. That launch overhead is the cause is inferred, not timed. Fusing
+the depths that need no shared-cell Allreduce between them into one launch,
+or dropping fences between independent launches, would cut it.
+
+### A gradient-only solve
+
+`Solver::solve(particles, bool compute_gradient)` always allocates and zeroes
+the potential, and P2P (`phi[c] += qj * inv_r` in `src/Canopy_P2P.hpp`) and
+both bases' `l2p_evaluate` always accumulate it. A caller that needs only the
+gradient pays for it anyway. Replacing the `bool` with an enum (potential,
+gradient, both) lets each phase skip what is not asked for. This is task C8
+of `tasks/canopy0.md`, not yet implemented. Not measured.
+
+### Per-cell source radius in the MAC
+
+`CommunicationPlan`'s `mac_satisfied` bounds each cell by its cube's
+circumradius, $\sqrt{3}(h_A + h_B)$. On a sheet or another anisotropic
+distribution the particles occupy far less, so pairs that would meet the
+MAC with the true extent $\max_j |y_j - c|$ go to P2P or are refined. A
+per-cell radius computed in the upward sweep accepts more M2L pairs at the
+same accuracy (`tasks/canopy0.md`, F4 and C5 step 5, not yet implemented).
+It interacts with the near-softening floor, should be a `FmmConfig` mode and
+must be measured. A radius that depends on particle positions also makes the
+communication plan depend on them, which works against keeping the plan under
+Migrate and `AdmissibleTopology`.
+
+### Store `m2l_pre_cell`'s result per source cell
+
+`DownwardSweep::run_m2l_fused` calls `KernelType::m2l_pre_cell` once per
+(target, source) pair, inside the target's team, with only team scratch to
+hold the result. The hook exists for a compressed (form $V_\ell^\top M^B$) or
+FFT (forward transform) M2L, whose advantage comes from doing that once per
+source cell. As placed, every target that sees a source redoes it. A
+per-source-cell buffer filled before the pair loop gives such a basis its flop
+advantage. Every shipped basis's `m2l_pre_cell` is a no-op, so nothing pays
+this today (`tasks/abstract-solver-backend-progress-log.md`, T3 and T6).
+
 ## Known Issues
 
 Tracked defects to be addressed in a later session. These are not introduced by
