@@ -1816,3 +1816,161 @@ Mechanical pass (`review_checks.py`):
    against `ExactTopology`, which covers it at replay scale.
 
 **Affects:** none
+
+## T6
+
+**Commits:**
+- `db219c0`: the driver's `--gradient-out-level`, `--gradient-out` and `--gradient-ref` flags, `REPLAY_FIELD`, the usage text, the README usage block, and the two job scripts.
+- `d0adbb0`: README states the defaults and the measured reason, lists the T6 job scripts, and adds `maintain_replay` to the multi-node exit-segfault known issue.
+
+This section and the design doc's T6 status are in the commit that follows.
+
+**Jobs:**
+
+- `f3po4pck1zF1`: `scripts/tuolumne/run_maintain_replay_t6.flux`, 1 node, pdebug.
+  - HEAD `db219c0`, with `git status --porcelain -- src examples tests` empty. The binary was rebuilt from clean objects (15:05:31, md5 `d6f9fb8d…`).
+  - COMPLETED, rc 0, queue wait 1 s, run time 2.7 min. All six launches end in `REPLAY_DONE` with rc 0.
+  - Flux output: `build-tuolumne/maintain_replay/canopy-maintain-replay-t6.f3po4pck1zF1.log`.
+  - Per-launch logs, `build-tuolumne/maintain_replay/replay_t6_L<n>_<data>_np<NN>.f3po4pck1zF1.log`:
+    - L1, `dense` np 1, exact, writes the gradient;
+    - L2, `dense` np 1, admissible, compares;
+    - L3, `dense` np 4, exact, writes;
+    - L4, `dense` np 4, admissible, compares;
+    - L5, `sparse` np 1, admissible;
+    - L6, `sparse` np 4, admissible.
+  - Gradient files: `build-tuolumne/maintain_replay/gradient_exact_np0{1,4}_L2013.f3po4pck1zF1.f64`, 34,781,328 bytes each (483,074 × 9 × 8).
+  - It shows the whole criterion: the same-job baseline, the action sequences in both directions, `REPLAY_FIELD`, and the decision.
+- `f3po4qi1KLiT`: `scripts/tuolumne/run_maintain_replay_t6_np16.flux`, 4 nodes, pdebug.
+  - Same HEAD and binary as above. Queue wait 69 s, run time 48 s.
+  - Flux output: `build-tuolumne/maintain_replay/canopy-maintain-replay-t6-np16.f3po4qi1KLiT.log`.
+  - Launch log: `build-tuolumne/maintain_replay/replay_t6_L7_dense_np16.f3po4qi1KLiT.log`.
+  - Status FAILED, rc 139. The launch prints `REPLAY_DONE`, all 12 evaluations and the medians, then flux reports `task(s) Segmentation fault`. This is README Known Issues "Multi-node HIP runs of `scaling_breakdown` segfault at exit", a teardown crash after all output, which predates this work. I did not rerun it: the data is complete, and np 16 does not enter the decision.
+  - mpibind, on each of the 4 nodes: tasks 0–3 get `gpus 0`, `1`, `2` and `3` respectively, with 8 threads on 24 cores each. That is one APU per rank and four ranks per node, as intended.
+
+**Decisions made before this session** (from the T6 prompt):
+- The field comes from two new driver flags, `--gradient-out-level L --gradient-out FILE` and `--gradient-ref FILE`, which prints `REPLAY_FIELD`. Each `ExactTopology` launch writes the file, and the admissible launch at the same np reads it. The comparison is at level 2013 on `dense/`, at np 1 and at np 4.
+- The default decision compares against the same job's `ExactTopology` launch at the same np, on the same binary. T1's table is shown for information only.
+- If the defaults changed, the six-stem gate would run with `tests/tstLaplaceSolve.hpp` pinned. They did not change, so neither happened.
+- File layout: N_total rows in `Row` order, each row the particle's gradient entries as f64 in the view's `(comp, dim)` index order. The view is `(num_particles, NComps, 3)` (`src/Canopy_DownwardSweep.hpp:191`).
+  - The rows are gathered with `MPI_Gatherv` to rank 0, which every rank enters.
+  - `field_scale` is the largest per-particle 2-norm of the reference, and `max_abs_diff` the largest per-particle 2-norm of the difference.
+- The dump and the comparison run outside `measure()`. Rank 0 writes and reads the files, in `build-tuolumne/maintain_replay/` with the job ID in the name.
+- np 16 runs only the admissible configuration on `dense/`.
+
+**Decisions made in this session:**
+- `gradient()` index i is the particle at AoSoA index i after `solve`. `solve` passes the AoSoA's position slice to the downward sweep and to P2P, and both index `positions` and `gradient_out` with the same particle index (`src/Canopy_P2P.hpp:867-909`). `gather_gradient` takes each row's `Row` from the same AoSoA index.
+- `gather_gradient` checks that the gradient's extent equals `num_local_particles()`, that the gathered row count equals N, and that every row arrives exactly once. Any failure calls `fail`.
+- One level serves both files. `--gradient-out-level` without a file, or a file without the level, is a usage error. Both files may be given at once. A level that is not in the directory is a `fail` before setup. The level may be the setup level, since the hook runs after every solve, including the first.
+- A `REPLAY_GRADIENT_OUT level= rows= file=` line records each write, so a log shows which file a later `--gradient-ref` read. It is documented in the file header and README.
+- The exact launches pass no policy flags, which is the default configuration. The admissible launches pass `--maintain-policy admissible --complete-octants 1 --empty-leaf-pairs near-occupied`.
+- README Known Issues: the multi-node exit-segfault paragraph names `maintain_replay` at np 16 (CLAUDE.md "Record known issues").
+- Design doc, cosmetic: the Current state bullet now reflects the state after T6.
+
+**Signatures added:** none public. These are file-static in the example: `gather_gradient( MPI_Comm, const Solver_t&, const AoSoA_t&, long long )` and `GRAD_PER_ROW`.
+
+**Removes:** nothing. The diff leaves nothing dead: `gather_gradient` and `GRAD_PER_ROW` are used by the `gradient_io` lambda, which runs after every solve.
+
+**Build:** `make -j 16 maintain_replay` in `build-tuolumne/`, without `spack env activate`.
+- I deleted the object and the binary and rebuilt from clean objects before submitting.
+- One compile of `maintain_replay.cpp` with the build's flags plus `-Wall -Wextra` (host pass, into `/tmp`) gives four warnings, all predating T6: `Canopy_CommunicationPlan.hpp:1568`, `Canopy_DownwardSweep.hpp:3411`, and `Canopy_TreeBuilder.hpp:312` and `:544`.
+- No test target was built.
+
+**Action sequences** (levels 2002–2013 on `dense/`, 2010–2051 on `sparse/`):
+- L1 and L3, `dense/` exact, np 1 and np 4: 12 × Rebalance/`KeysChanged`.
+  - `keys_changed` is 92 93 121 73 98 67 75 93 98 84 66 75, equal to `## T1`.
+  - `ilist_builds` runs 2..13.
+  - This is the failure direction: the two paths differ.
+- L2 and L4, `dense/` admissible, np 1 and np 4: 12 × Migrate/None, so 0 Rebalances and 0 `OutsideLiveSet`.
+  - The evaluations between Rebalances: all 12, since there are none.
+  - `strays=0` and `outside_live=0` on every line, with `pruned_leaves=163` throughout.
+  - `max_leaf` is 69, 72, 72, 72, 73, 73, 73, 73, 73, 74, 79, 79, at most 79 ≤ 128, as the replica predicts.
+  - `empty_leaves` runs 14,167–14,189 and `ilist_builds` stays 1. Imbalance is 0.0309–0.0310 at np 4.
+  - No `LeafOccupancy` Rebalance occurred.
+- L5 and L6, `sparse/` admissible, np 1 and np 4: 6 × Migrate/None, with `strays=0` and `outside_live=0`. `max_leaf` 73, 77, 80, 88, 93, 93, so the larger strides grow the largest leaf faster, but it stays under 128.
+- L7, `dense/` admissible, np 16: 12 × Migrate/None, `outside_live=0`, imbalance 0.0597–0.0619, with the same `max_leaf` sequence as np 1 and np 4.
+
+**`REPLAY_FIELD`** at level 2013 on `dense/`, admissible against the same-np exact file:
+
+```
+np 1  REPLAY_FIELD level=2013 max_abs_diff=3.060679e+02 field_scale=5.088135e+04 rel=6.015325e-03
+np 4  REPLAY_FIELD level=2013 max_abs_diff=3.060679e+02 field_scale=5.088135e+04 rel=6.015325e-03
+```
+
+`rel` is within θ^(p+1) = 0.3⁴ ≈ 8.1e-3, with `outside_live=0` on every line, so R7 does not show at replay scale with 163 pruned leaves. This covers `## T5b review` follow-up 2.
+
+The two exact files differ bitwise from the first byte (round-off between rank counts), yet both comparisons agree to 7 digits. The largest difference is the tree's truncation error, not the rank count's round-off.
+
+**Per-run table.** Per-evaluation medians in ms over the 12 `dense/` evaluations: the mean across ranks, with the max in parentheses where it differs by more than 5 %. "T1" is `## T1`'s table, for information. L1–L4 are this job. Maintain, solve and evaluation are the driver's fenced `drv_call_wall`. Evaluation is the median of the per-evaluation sums, with the sum of the two medians in brackets.
+
+```
+                              np 1                       np 4
+                        T1    L1 exact  L2 adm     T1        L3 exact      L4 adm
+auto_maintain (whole)  679.8    724.8   545.0     296.4      303.0         152.9
+  comm_plan_build      491.6    531.4     -       192.3      189.1 (198.6)   -
+    dtt_traversal       97.5     99.0     -        30.9       31.0           -
+    finalize_m2l       297.8    327.4     -       135.7      132.1 (140.8)   -
+    finalize_p2p        92.2    100.7     -        22.1       22.2 (23.4)    -
+  maint_sweep_setup    129.0    129.6   536.8      38.1       38.2 (40.4)  125.8 (145.7)
+  repartition           13.3     12.5     -        26.4       26.2           -
+  maint_compare_build   21.1     23.6     -        14.8       17.5           -
+  builder_build         18.9     21.3     -        12.8       15.4           -
+  sort_by_leaf           2.7      2.8     3.1       1.4        1.4           1.5
+  maint_key_snapshot     1.1      1.7     -         1.9        2.1 (2.5)     -
+  maint_key_diff         0.2      0.2     -         0.2        0.2           -
+  maint_rebuild_check    0.1      0.1     0.1       0.1        0.1           0.1
+  maint_admissibility     -        -      5.0        -          -            5.4
+    maint_rebin           -        -      1.8        -          -            2.7 (3.0)
+    redistribute          -        -      3.0        -          -            2.4
+solve (whole)          857.1    856.5  1194.4     401.6      401.4         532.5
+                                                 (581.1)    (582.9)       (765.1)
+  dn_build_ilist       382.4    381.7     0.0     165.4      165.0           0.0
+    ilist_s3_classify  257.3    252.4     -       126.1      122.3 (132.1)   -
+  m2l_kernel            91.6     92.4   704.4      26.4       26.3         178.8 (247.1)
+  p2p_total            370.7    370.7   474.8     181.3      182.1         244.1
+                                                 (361.0)    (361.0)       (476.1)
+evaluation            1536.9   1578.1  1735.0     698.0      706.1         689.3
+                              [1581.2] [1739.4]              [704.4]       [685.4]
+```
+
+`commplan_live_set` is 0.0 in L1 and L3, and does not run on L2's or L4's kept path.
+
+Other runs, all admissible:
+
+```
+                       L5 sparse np1  L6 sparse np4   L7 dense np16
+auto_maintain (whole)      601.4          155.2            69.8
+  maint_sweep_setup        591.0          128.3 (148.2)    37.6 (64.3)
+  maint_admissibility        5.6            5.2             4.3
+    maint_rebin              1.9            2.5             2.7 (3.2)
+    redistribute             3.5            2.5             1.1 (1.4)
+solve (whole)             1188.7          543.2 (768.5)   315.5 (687.2)
+  m2l_kernel               697.8          178.3 (246.8)    54.3 (135.3)
+  p2p_total                476.8          247.4 (478.8)   128.8 (498.1)
+evaluation                1792.6          700.6           385.4
+```
+
+L5 and L6 have 6 evaluations each. `sparse/` has no exact launch in this job; `## T1` puts `sparse/` exact np 4 within 3 % of `dense/` np 4.
+
+**Decision arithmetic** (Do step 4), median whole-evaluation time on `dense/` against the same job's exact launch:
+- np 1: admissible 1735.0 against exact 1578.1 ms, 157 ms (9.9 %) slower. The sum of medians gives 1739.4 against 1581.2.
+  - The kept path skips `comm_plan_build` (531.4), `dn_build_ilist` (381.7), `repartition`, `maint_compare_build` and `builder_build` (57.4): about 970 ms.
+  - It pays, on the complete-octant tree, `maint_sweep_setup` +407.2 (536.8 against 129.6), `m2l_kernel` +612.0 and `p2p_total` +104.1: about 1,123 ms.
+- np 4: admissible 689.3 against exact 706.1 ms, 16.8 ms (2.4 %) faster. The sum of medians gives 685.4 against 704.4. Maintain falls by 150.1 (303.0 to 152.9), and solve rises by 131.1 in the mean (401.4 to 532.5).
+
+Admissible is not lower at np 1, so the condition "lower at np 1 **and** at np 4" fails. The defaults stay `ExactTopology`, `complete_octants = false` and `EmptyLeafPairs::All`. So `src/Canopy_Solver.hpp` and `tests/tstLaplaceSolve.hpp` are unchanged, no gate ran, and R5 does not arise.
+
+The np 4 result matches T5b's launch 5 (690.5 against T1's 698.0). Same-job exact is 706.1, 8 ms slower than T1's 698.0. T1's own np 1 (1536.9) is 41 ms faster than L1. The comparison is between launches of one job on one binary, so this run-to-run spread of 1–3 % does not affect it. At np 1 the margin is 9.9 %, far outside it.
+
+**R4** (`p2p_total` max/mean per evaluation, judged against `## T1`'s 2.0):
+- np 4 exact (L3): 1.94–2.02, flat. np 4 admissible (L4): 1.91 at setup, then 1.94–1.96 over the 12 kept evaluations. There is no drift while the partition is kept, and the ratio stays at T1's 2.0.
+- np 16 admissible (L7): 3.71 at setup, 3.82–3.91 over the kept run, with particle imbalance 0.0597–0.0619. The rise is 5 % over 12 evaluations, not a trend that grows.
+  - The P2P imbalance is already in the partition. The slowest rank's `p2p_total` is about 500 ms at np 16, against 476 at np 4, so P2P does not scale past np 4 on this partition.
+  - `rebalance_imbalance_tolerance` bounds particle counts and cannot see this, as R4 says.
+
+**Found only by running:**
+- On the kept path `maint_sweep_setup` is the largest maintenance cost: 537 ms at np 1 and 126 ms at np 4, against 130 and 38 under exact on the tree without empty leaves. The sweep setups of the complete tree run at every kept evaluation, and with `m2l_kernel` they decide np 1 against admissible. They are not in R3's `m2l_kernel` + `p2p_total` accounting. `## T2` measured 750 ms under exact with complete octants and all pairs.
+- np 16 exits with rc 139 after `REPLAY_DONE` (see Jobs), the known multi-node teardown segfault. README Known Issues now names `maintain_replay` too.
+
+**Affects:**
+- The sweep: the two new job scripts lack an `SPDX-License-Identifier` line, as the earlier cheap-maintain job scripts do (`## T5b review` nit 1, deferred to the sweep).
+- The sweep: the README Known Issues paragraph "Multi-node HIP runs … segfault at exit" was extended (this section).

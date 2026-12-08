@@ -391,12 +391,18 @@ replay driver read the report instead.
 
 ## Current state
 
-- T1–T5 are DONE and reviewed; T5b is DONE. `MaintenanceReport`,
+- T1–T5b are DONE and reviewed; T6 is DONE. `MaintenanceReport`,
   `complete_octants` (`build()` and `balance()`), `TopologyChange`,
   `TreeBuilder::rebin`, `MaintainPolicy::AdmissibleTopology`,
   `EmptyLeafPairs` with the communication plan's live set, and
-  `Reason::OutsideLiveSet` exist. The defaults are `ExactTopology`,
-  `complete_octants = false` and `EmptyLeafPairs::All`.
+  `Reason::OutsideLiveSet` exist. The defaults stay `ExactTopology`,
+  `complete_octants = false` and `EmptyLeafPairs::All`. On the replay,
+  admissible + near-occupied is slower at np 1 (1735 vs 1578 ms per
+  evaluation) and faster only at np 4 (689 vs 706 ms), so T6's rule kept
+  them. README states this (progress log `## T6`).
+- The replay driver writes and compares the gradient at one level
+  (`--gradient-out-level`, `--gradient-out`, `--gradient-ref`,
+  `REPLAY_FIELD`).
 - Under `ExactTopology`, `auto_maintain` rebalances on any key change, which
   is every evaluation on the recorded trajectory (Problem).
 - Under `EmptyLeafPairs::All` the communication plan's traversal visits
@@ -965,7 +971,7 @@ the per-launch table, the fallback breakdown (all range guard), and the
 finding that live cells prune only 163 of 14,180 empty leaves on the replay,
 so R3's residual holds.
 
-### T6 — Measure on the replay and choose the default policy — **NOT STARTED**
+### T6 — Measure on the replay and choose the default policy — **DONE**
 
 **Depends on:** T5b.
 
@@ -1045,6 +1051,24 @@ The defaults in question are `maintain_policy`, `complete_octants` and
   failure direction, showing the comparison is between two different paths.
 - `README.md` states the defaults and the measured reason.
 - If the defaults changed, both `ctest` commands of Do step 4 pass.
+
+**Met.** Flux job `f3po4pck1zF1` (`run_maintain_replay_t6.flux`, HEAD
+`db219c0`, clean `src`/`examples`/`tests`, binary rebuilt from clean
+objects) completed with rc 0, and all six launches end in `REPLAY_DONE`
+with rc 0. On `dense/`, `ExactTopology` gives 12 × Rebalance/`KeysChanged`
+at np 1 and np 4, with `keys_changed` equal to `## T1`'s. Admissible +
+complete octants + `NearOccupied` gives 12 × Migrate/None at np 1 and np 4:
+zero Rebalances, `outside_live=0` and `strays=0` on every line, and
+`max_leaf` 69–79. `sparse/` gives 6 × Migrate/None at np 1 and np 4. At
+level 2013, `REPLAY_FIELD` gives `max_abs_diff=3.060679e+02
+field_scale=5.088135e+04 rel=6.015325e-03` at both np 1 and np 4, within
+8.1e-3. Same-job median evaluation (maintain + solve): admissible 1735.0
+against exact 1578.1 ms at np 1, and 689.3 against 706.1 ms at np 4. It is
+not lower at np 1, so the defaults are unchanged, no gate was run, and
+`src/Canopy_Solver.hpp` and `tests/tstLaplaceSolve.hpp` are untouched.
+README states the defaults and the measurement. Job `f3po4qi1KLiT` (np 16,
+4 nodes, admissible) gives 12 × Migrate/None. It prints `REPLAY_DONE`, then
+exits 139 in teardown: README Known Issues, the multi-node exit segfault.
 
 ## Known risks
 
