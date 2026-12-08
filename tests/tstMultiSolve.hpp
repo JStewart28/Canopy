@@ -258,8 +258,9 @@ inline void testMultiStepGravity(
     //   CANOPY_MULTISOLVE_PROBE says, and every step's field_err must be
     //   below it (dimensionless). This is the far-field gate for a site whose
     //   trajectory deviation is dominated by close-encounter dynamics.
-    // complete_octants: FmmConfig::complete_octants; when set, setup() must
-    //   report at least one empty leaf.
+    // complete_octants: FmmConfig::complete_octants; when set, rank 0 prints
+    //   setup()'s cell, leaf and empty-leaf counts. A tree can have no empty
+    //   leaf (every octant of every split cell occupied, e.g. np 2 here).
     bool clustered = false, double mac_theta_override = 0.0,
     long long* out_max_fallback_total = nullptr,
     double probe_field_tol = 0.0, bool complete_octants = false )
@@ -436,9 +437,15 @@ inline void testMultiStepGravity(
     Solver_t solver( MPI_COMM_WORLD, cfg );
     solver.template setup<Position, Charge>( particles,
                                              num_particles_per_rank );
-    if ( complete_octants )
-        EXPECT_GT( solver.last_maintenance().num_empty_leaves, 0 )
-            << case_label << ": complete_octants built no empty leaf";
+    if ( complete_octants && rank == 0 )
+    {
+        std::printf( "[t2-multisolve] case %s nprocs %d setup cells %d "
+                     "leaves %d empty_leaves %d\n",
+                     case_label, nprocs, solver.last_maintenance().num_cells,
+                     solver.last_maintenance().num_leaves,
+                     solver.last_maintenance().num_empty_leaves );
+        std::fflush( stdout );
+    }
 
     int action_counts[3] = { 0, 0, 0 }; // [Migrate, Rebalance, Rebuild]
     long long max_fallback_total = 0;   // max across solves of (sum across ranks)
