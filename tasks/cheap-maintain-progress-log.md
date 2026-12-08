@@ -774,3 +774,66 @@ T3 changed.
   `invalidate_interaction_list()`.
 - T5/T6: `MultiSolve` cases that assume a stable tree should not assume it at
   np 5 for `StableTree_Migrate`'s configuration.
+
+## T3 review
+
+**Verdict:** Passed
+**Reviewed:** `beaf426^..5bd8c7e`
+**Evidence:** implementing session's jobs, output read.
+
+- `f3pkyTarG96w` (`scripts/tuolumne/run_ctest_cheap_t3_serial.flux`, output
+  `build-tuolumne/canopy-ctest-cheap-t3-serial.f3pkyTarG96w.log`, kept
+  `ctest-cheap-t3-serial.f3pkyTarG96w.LastTest.log`): COMPLETED, rc 0, queue
+  wait 6.3 min, run time 7.5 min. Echoes HEAD `5bd8c7e`; the only later commit
+  (`b160ce8`) touches `tasks/` only. The three test binaries are newer than
+  every source they include (`src/Canopy_DownwardSweep.hpp`,
+  `src/Canopy_Solver.hpp`, `tests/tstDownwardSweep.hpp`, `tests/tstMultiSolve.hpp`),
+  so they were built from the committed code. 18/18
+  `^Canopy_Test_(DownwardSweep|MultiSolve|CartesianTaylorSolve)_MPI_SERIAL_np_[1-6]$`
+  passed. `[t3-twin]` at np 1–4 and 6: 5 stable migrates, `kept_builds 1`,
+  `twin_builds 6`, `bitwise 1`, every max difference 0. At np 5: 4 stable and
+  1 fallback, `kept_builds 2`, bit for bit.
+- `f3pm6AagWTm9` (`run_ctest_cheap_t3_hip.flux`, output
+  `build-tuolumne/canopy-ctest-cheap-t3-hip.f3pm6AagWTm9.log`, kept
+  `ctest-cheap-t3-hip.f3pm6AagWTm9.LastTest.log`): COMPLETED, rc 0, queue
+  wait under 1 s, run time 2.7 min, HEAD `5bd8c7e`; 12/12 HIP np 1–4 passed.
+  `[t3-twin]` at np 1–4: `kept_builds 1`, `twin_builds 6`, worst differences
+  6.0e-17 (position), 1.3e-15 (velocity), 6.3e-15 (gradient), within
+  `pos_tol` 6.8e-9 and `vel_tol` 1.9e-5.
+- `DownwardSweepCaching.setupTopologyNoneKeepsList` is OK at every rank count
+  on both backends.
+
+Both directions: the count stays flat across every stable `migrate()` and the
+kept run matches the twin. The count rises by one after the np 5 fallback and
+after the closing `rebalance()`, which the test asserts at every rank count.
+In the unit case, `setup(Changed)` rebuilds the list and `setup(None)` keeps a
+flag that is already dirty. The Met. paragraph agrees with every output.
+
+Reading: under `None`, `setup()` returns after refreshing the per-depth lists,
+`_particle_cell_idx` and `_locals`, and before the block that drops the CSR
+views and sets the dirty flag. `build_interaction_list_device` reads only the
+communication plan's lists, cell indices, depths and `owner_rank`; it reads no
+particle counts or positions. `_finish_topology_stable` does not call
+`refresh_ownership_for_current_tree`, and it reuses `_comm_plan`, so `None` is
+correct there. `_push_root_half_width` runs before `setup` and still marks the
+list dirty on a half-width change. Every `DownwardSweep::setup` caller passes
+a tag. The two-argument form is gone from `src`, `tests` and `examples`, and
+`examples/` has no caller. No README text names the signature. **Removes** is
+nothing, and the diff deleted no call site.
+
+Mechanical pass (`review_checks.py`): K4 (8) and M3 (3) are host mirrors and
+`MPI_Gather(v)` on `std::vector` host buffers in the new tests' comparison
+code, after `Kokkos::fence()` in `integrate`; dismissed. S2 (2) are prose
+comments that name `setup( ..., TopologyChange::Changed )`; dismissed. The
+added lines have no history-narrating comment, TODO or `#if 0`. The one new
+kernel (`MultiSolve::kept_ilist_integrate`) uses `KOKKOS_LAMBDA` and captures
+locals. The prompt file `tasks/cheap-maintain_T3.md` is gone. The two job
+scripts in `scripts/tuolumne/` are the criterion's run scripts, as in T1 and
+T2. The `tasks/cheap-maintain.md` line corrections in `beaf426` are logged in
+`## T3`.
+
+1. [nit] `src/Canopy_DownwardSweep.hpp:992-996`: the `_interaction_list_dirty`
+   comment breaks mid-sentence ("set it\n// to true; the\n// builder clears
+   it"). Reflow those lines when a later task edits them. Accepted.
+
+**Affects:** none
