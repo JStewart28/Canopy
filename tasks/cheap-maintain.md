@@ -283,7 +283,7 @@ touching it, unless it crosses that whole cell in one evaluation. So a 0→1
 flip in a touching cell finds the cell's pairs already in the plan, and a 1→0
 flip leaves pairs that add zeros. Neither changes the plan. The touching
 search is the lattice walk `balance()` already does
-(`src/Canopy_TreeBuilder.hpp:1237-1278`): from each leaf to the first existing
+(`src/Canopy_TreeBuilder.hpp:1239-1280`): from each leaf to the first existing
 cell up each of its 26 neighbours' ancestry. That finds every touching pair
 from its deeper side.
 
@@ -391,26 +391,23 @@ replay driver read the report instead.
 
 ## Current state
 
-- T1–T5 are DONE and reviewed. `MaintenanceReport`, `complete_octants`
-  (`build()` and `balance()`), `TopologyChange`, `TreeBuilder::rebin` and
-  `MaintainPolicy::AdmissibleTopology` exist. The defaults are
-  `ExactTopology` and `complete_octants = false`.
+- T1–T5 are DONE and reviewed; T5b is DONE. `MaintenanceReport`,
+  `complete_octants` (`build()` and `balance()`), `TopologyChange`,
+  `TreeBuilder::rebin`, `MaintainPolicy::AdmissibleTopology`,
+  `EmptyLeafPairs` with the communication plan's live set, and
+  `Reason::OutsideLiveSet` exist. The defaults are `ExactTopology`,
+  `complete_octants = false` and `EmptyLeafPairs::All`.
 - Under `ExactTopology`, `auto_maintain` rebalances on any key change, which
   is every evaluation on the recorded trajectory (Problem).
-- The communication plan's traversal visits every cell
-  (`build_all_interaction_lists`, `src/Canopy_CommunicationPlan.hpp:609-726`;
-  `build_all_interaction_lists_indexed`, `:1234-1323`). On a complete-octant
-  tree that includes every empty leaf. It prunes only by subtree relevance
-  to this rank (`:1135-1164`). It reads no `global_count`.
-- The per-pair M2L fallback count on the replay is not measured. On the
-  complete-octant tree `ilist_s5_fallback_table` rises from 14.1 to 47.4 ms at
-  np 1 (progress log `## T2`). `DownwardSweep` exposes
-  `total_fallback_pair_count()` and, in profiling builds, the per-reason
-  counts `m2l_n_fallback_pairs_range_guard()` and
-  `m2l_n_fallback_pairs_count_cap()`
-  (`src/Canopy_DownwardSweep.hpp:1215-1222`, `:1342-1352`). The replay driver
-  prints none of them.
-- No `EmptyLeafPairs`, live set or `OutsideLiveSet` exists.
+- Under `EmptyLeafPairs::All` the communication plan's traversal visits
+  every cell, including every empty leaf of a complete-octant tree, and reads
+  no `global_count`. Under `NearOccupied` it skips cells outside the live set.
+  On the replay that prunes only 163 of 14,180 empty leaves, so R3's
+  overhead largely remains (progress log `## T5b`).
+- The replay driver prints the per-pair M2L fallback count and its split by
+  reason (`m2l_fallback=`, `fb_range=`, `fb_cap=`). On `dense/` every fallback
+  is a range-guard refusal: 90,338 pairs without complete octants, 1,128,546
+  with them (progress log `## T5b`).
 - `TreeBuilder::update()` and `reassign_all_particle_keys` exist, host-only,
   and `Solver` uses neither.
 - The recorded trajectory and `tree_replica.py` are at
@@ -799,22 +796,22 @@ with `complete_octants` omitted equals the one with explicit `false` key for
 key, with no empty cell. The existing `MultiSolve` cases pass unchanged, and
 the README Known Issue is gone.
 
-### T5b — Live cells: prune pairs of empty leaves that touch no occupied leaf — **NOT STARTED**
+### T5b — Live cells: prune pairs of empty leaves that touch no occupied leaf — **DONE**
 
 **Depends on:** T5.
 
 **Fill in:**
 
 - `src/Canopy_TreeBuilder.hpp`: the touching-leaf walk in `balance()`
-  (`:1237-1278`) factored into a free function template beside
-  `key_to_lattice` (`:87-109`), taking a leaf and a key lookup (a callable
+  (`:1239-1280`) factored into a free function template beside
+  `key_to_lattice` (`:85-96`) and `lattice_to_key` (`:98-109`), taking a leaf and a key lookup (a callable
   returning a `const CellInfo*` or `nullptr`) and calling `f( const CellInfo&
   neighbour )` for every existing leaf at the same or a shallower depth that
   touches it. `balance()` calls it; its marked set is unchanged.
 - `src/Canopy_CommunicationPlan.hpp`:
   - `enum class EmptyLeafPairs { All, NearOccupied }`;
   - `set_empty_leaf_pairs( EmptyLeafPairs )` and its getter, beside
-    `set_indexed_build` (`:194-201`);
+    `set_indexed_build` (`:198-204`);
   - in `build()` (`:1426-1507`), after the index tables, a
     `TIMER_COMMPLAN_LIVE_SET` scope that fills `std::vector<char> _live`,
     indexed like `cells`, per Approach "Live cells" (all 1 under `All`);
@@ -825,7 +822,10 @@ the README Known Issue is gone.
     cells ) const`: leaves with `global_count > 0` and `_live == 0`. Throws
     `std::logic_error` if `cells.size()` differs from `_live.size()`. The cell
     list is replicated and the counts global, so it needs no collective.
-  - `int num_pruned_leaves() const`.
+  - `int num_pruned_leaves() const`;
+  - `const std::vector<char>& live_cells() const`, indexed like the `cells`
+    passed to `build()`, every entry 1 under `All` (the tests classify leaves
+    and pick a pruned one through it).
 - `src/Canopy_Profiling.hpp`: `TIMER_COMMPLAN_LIVE_SET`
   (`"commplan_live_set"`), beside `TIMER_COMMPLAN_DTT_TRAVERSAL` (`:131`), and
   its row in the comm-plan timer table (`:336-345`).
@@ -845,7 +845,7 @@ the README Known Issue is gone.
 - `examples/06_maintain_replay/maintain_replay.cpp`:
   - `--empty-leaf-pairs all|near-occupied`, printed on `REPLAY_CONFIG`;
   - `OutsideLiveSet` in `reason_name` (`:114-125`);
-  - on `REPLAY_SETUP` and `REPLAY` (`:530-545`): `outside_live=`,
+  - on `REPLAY_SETUP` and `REPLAY` (`print_report`, `:524-549`): `outside_live=`,
     `pruned_leaves=`, and `m2l_fallback=`, `fb_range=`, `fb_cap=`, each summed
     over ranks from the `DownwardSweep` accessors after the solve.
 - `scripts/tuolumne/run_maintain_replay_live.flux`: 1 node, pdebug,
@@ -909,7 +909,10 @@ the README Known Issue is gone.
     `interaction_list_build_count` flat across each Migrate, the probe within
     `AutoAdmissible`'s `1.9e-6`. The first solve's gradient differs from the
     same configuration's under `All` by at most 1e-12 relative, per particle
-    (pruned pairs contribute exact zeros).
+    (pruned pairs contribute exact zeros). That configuration prunes no leaf
+    at setup at any rank count, so by the user's decision (progress log
+    `## T5b`) `OutsideLiveSet_Rebalances` asserts the same 1e-12 first-solve
+    comparison on its two-blob draw, which prunes at every rank count.
   - `OutsideLiveSet_Rebalances`: after `setup` under `AdmissibleTopology` and
     `NearOccupied`, rank 0 moves one particle to the centre of a pruned leaf
     (from `solver.comm_plan()` and `solver.builder().cells()`), and
@@ -932,6 +935,35 @@ the README Known Issue is gone.
   `m2l_kernel`, `p2p_total`, `comm_plan_build`, `dn_build_ilist` and
   `commplan_live_set`, against `## T2`, and launch 5's action and reason
   sequence.
+
+**Met.** At commit `e81b828`, with every gate target rebuilt from clean
+objects, job `f3pnVPqfPwmZ` passed every
+`^Canopy_Test_(CommunicationPlan|MultiSolve|DownwardSweep)_MPI_SERIAL_np_[1-6]$`
+entry (18/18). Job `f3pnXSy1iqGs` passed every `..._MPI_HIP_np_[1-4]$` entry
+(12/12).
+- `liveSetHalo` matched the brute force, with 1–6 pruned leaves at np 1–6.
+- `liveSetKeepsOccupiedPairs` found the occupied-pair sets equal exactly, for
+  M2L and for P2P, and no NearOccupied pair naming a pruned cell. The `All`
+  plan named pruned cells in 99–1,532 pairs.
+- `liveSetIndexedMatchesLegacy` and `occupiedOutsideLive` (0, then 1 after
+  the move; 0 under `All`) passed.
+- `AutoAdmissible_NearOccupied` passed. It kept the tree as `AutoAdmissible`
+  does, with the build count flat across each Migrate and the probe under
+  1.9e-6, and its first-solve difference was at most 1.6e-15. Its fixture
+  prunes no leaf at setup at any rank count.
+- `OutsideLiveSet_Rebalances` passed on its two-blob draw (43–80 pruned
+  leaves). It asserts the 1e-12 first-solve comparison there (measured at
+  most 1.3e-15), and the move gives Rebalance / `OutsideLiveSet` /
+  `occupied_outside_live` 1 under NearOccupied and Migrate under `All`.
+- `RefuseNearOccupiedWithoutCompleteOctants` passed.
+
+Job `f3pnNapk2jU3` (commit `ca3efdd`; later commits change tests only) ran
+`run_maintain_replay_live.flux` with every launch at rc 0. Launches 1 and 2
+reproduced `## T2`'s level-2001 pairs exactly. Launch 5 kept the tree for all
+12 evaluations (Migrate / None, `outside_live` 0). The log's `## T5b` records
+the per-launch table, the fallback breakdown (all range guard), and the
+finding that live cells prune only 163 of 14,180 empty leaves on the replay,
+so R3's residual holds.
 
 ### T6 — Measure on the replay and choose the default policy — **NOT STARTED**
 

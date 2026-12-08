@@ -1382,3 +1382,340 @@ Two facts behind the design, from reading the code, not from a run:
 - T6: depends on T5b instead of T5. Its replay adds `--empty-leaf-pairs
   near-occupied`, it counts `OutsideLiveSet` Rebalances, and the default
   decision covers `empty_leaf_pairs`.
+
+## T5b
+
+**Commits:**
+- `8605f47` (step 1): `EmptyLeafPairs`, stored only; `FmmConfig::empty_leaf_pairs`; the replay's `--empty-leaf-pairs` flag and fallback fields; `for_each_touching_leaf` factored out of `balance()`; `run_maintain_replay_live.flux`.
+- `ca3efdd`: the live set, the traversal masks, the accessors, the `OutsideLiveSet` checks, the report fields, `TIMER_COMMPLAN_LIVE_SET`, the tests, README and the ctest scripts.
+- `719ebc5`: `OutsideLiveSet_Rebalances` draws σ 0.01.
+- `e81b828`: that test asserts the 1e-12 first-solve comparison (decision B below).
+
+This section and the design doc's T5b status are in the commit that follows.
+
+**Jobs:**
+
+- `f3pn76nmNrjq`: `scripts/tuolumne/run_maintain_replay_live.flux -- 1 2`, step 1, at
+  HEAD `8605f47`. The binary was built at 13:02 from `8605f47`'s content (md5
+  `0ab95469…`). The porcelain lines in the provenance are edits I was making
+  to `src/` after submission, and they are not in the binary. Output
+  `build-tuolumne/maintain_replay/canopy-maintain-replay-live.f3pn76nmNrjq.log`
+  and `replay_live_L{1,2}_np01.f3pn76nmNrjq.log`. rc 0, every launch rc 0.
+  This is the step-1 fallback breakdown, measured before the live set existed.
+- `f3pnNapk2jU3`: `run_maintain_replay_live.flux` with all five launches, HEAD
+  `ca3efdd`, clean `src`/`examples`/`tests`. The binary was rebuilt from clean
+  objects (md5 `4d63c606…`). Output
+  `build-tuolumne/maintain_replay/canopy-maintain-replay-live.f3pnNapk2jU3.log`
+  and `replay_live_L{1,2,3}_np01.f3pnNapk2jU3.log`,
+  `replay_live_L{4,5}_np04.f3pnNapk2jU3.log`. rc 0, every launch rc 0,
+  4.0 min. This is the replay half of the criterion. The commits after
+  `ca3efdd` touch only `tests/tstMultiSolve.hpp`, so this binary is current.
+- `f3pnVPqfPwmZ`: `scripts/tuolumne/run_ctest_cheap_t5b_serial.flux`, HEAD
+  `e81b828`, clean `src`/`examples`/`tests`, and every binary built from
+  clean objects. Output
+  `build-tuolumne/canopy-ctest-cheap-t5b-serial.f3pnVPqfPwmZ.log`, kept
+  `build-tuolumne/ctest-cheap-t5b-serial.f3pnVPqfPwmZ.LastTest.log`.
+  COMPLETED, rc 0, 18/18 in 3.9 min. This is the SERIAL half of the test
+  criterion, in both directions: under NearOccupied no pair names a pruned
+  cell and moving a particle into a pruned leaf gives `OutsideLiveSet`;
+  under `All` pruned cells keep their pairs and the same move does not give
+  `OutsideLiveSet`.
+- `f3pnXSy1iqGs`: `run_ctest_cheap_t5b_hip.flux`, HEAD `e81b828`, clean tree,
+  clean-object binaries. Output
+  `build-tuolumne/canopy-ctest-cheap-t5b-hip.f3pnXSy1iqGs.log`, kept
+  `build-tuolumne/ctest-cheap-t5b-hip.f3pnXSy1iqGs.LastTest.log`. COMPLETED,
+  rc 0, 12/12 in 2.5 min. This is the HIP half, in the same directions.
+- Superseded:
+  - `f3pnLWQjC1oV` (SERIAL, HEAD `ca3efdd`, output
+    `build-tuolumne/canopy-ctest-cheap-t5b-serial.f3pnLWQjC1oV.log`): 17/18.
+    At np 1 the σ 0.03 fixture of `OutsideLiveSet_Rebalances` had no pruned
+    leaf; see "Bugs only running revealed".
+  - `f3pnQJ7Fj8AB` (SERIAL, HEAD `719ebc5`, 18/18, output
+    `canopy-ctest-cheap-t5b-serial.f3pnQJ7Fj8AB.log`, kept
+    `ctest-cheap-t5b-serial.f3pnQJ7Fj8AB.LastTest.log`) and `f3pnSFq9brrs`
+    (HIP, HEAD `719ebc5`, 12/12, output
+    `canopy-ctest-cheap-t5b-hip.f3pnSFq9brrs.log`, kept
+    `ctest-cheap-t5b-hip.f3pnSFq9brrs.LastTest.log`). Both passed before
+    decision B. Their `[t5b-*]` lines show `setup_pruned_leaves 0`, which led
+    to the question.
+
+The ctest jobs ran one after another, never two at once. The replay jobs ran
+alone or beside a ctest job, which is allowed, since they share no
+`Testing/` directory.
+
+**Decisions made before this session** (from the T5b prompt):
+
+- `CommunicationPlan::live_cells()` returns `const std::vector<char>&`,
+  indexed like the `cells` passed to `build()`. Every entry is 1 under `All`.
+  It is the only accessor added beyond those **Fill in** names.
+- `run_maintain_replay_live.flux` takes launch numbers as arguments and runs
+  all five when it gets none. Step 1 landed the enum, the field, the setter
+  and getter (stored only), the flag and the fallback fields before any
+  traversal or live-set code. Only launches 1 and 2 ran at step 1.
+- The live set is computed on every rank from the replicated cell list and
+  the global counts, with no collective. Each touching pair marks from both
+  sides, and the marking is idempotent.
+- In the hash-driven traversal, a cell's index into `_live` is
+  `ptr - _cells_base`.
+
+**Decision from the user** (question result, after the first passing gate):
+`AutoAdmissible_NearOccupied`'s fixture is testAutoAdmissibleArm's uniform
+draw. It has `setup_pruned_leaves` 0 at every rank count on both backends, so
+its 1e-12 comparison prunes nothing. The answer was B: keep the case as
+written, and also assert the 1e-12 first-solve comparison on
+`OutsideLiveSet_Rebalances`' two-blob draw, which prunes at every rank count
+(`e81b828`).
+
+**Decisions made in this session:**
+
+- `enum class EmptyLeafPairs { All, NearOccupied }` is at namespace scope in
+  `src/Canopy_CommunicationPlan.hpp`, before the class.
+- `for_each_touching_leaf( leaf, lookup, f )` sits right after `CellInfo` in
+  `src/Canopy_TreeBuilder.hpp`, not at `key_to_lattice`, because it needs the
+  type. It is `balance()`'s walk unchanged and calls `f` only for leaves.
+  `balance()` passes a lambda that marks when `ci.depth - nb.depth >
+  delta`, which is the walk's `ci.depth - d`.
+- `compute_live_set` is a private member. It runs in `build()` right after
+  the cell-map fill, inside `TIMER_COMMPLAN_LIVE_SET` (level 2, with the row
+  "Live set" in the comm-plan table). Its key lookup is `_key_to_idx` or
+  `_cell_map`, whichever the build mode filled. Both map a key to its last
+  occurrence. Internal cells are marked by one deepest-first pass. Under
+  `All` it fills ones and returns.
+- The mask is applied at push time in both traversals: in the self-pair
+  children loop and in both split loops. The initial (root, root) pair is
+  pushed as before. Under `All` the plan is unchanged, which
+  `testIndexedMatchesLegacy` and the other `CommunicationPlan` cases confirm.
+  The replay's launch 1 and 2 pair counts also match `## T2` exactly.
+- `occupied_leaves_outside_live` is inline in the class. It throws
+  `std::logic_error` naming both sizes.
+- Report fields:
+  - `occupied_outside_live` is the check's value whenever the call ran it,
+    including on the Rebalance the check itself causes, so the criterion's
+    `== 1` can be read there. It is −1 when the call ran no check: a
+    `KeysChanged`, `Strays` or `LeafOccupancy` Rebalance, every Rebuild,
+    setup, and `rebalance()`.
+  - `num_pruned_leaves` is the plan's count after the call.
+  - `_fill_report` gains a trailing `occupied_outside_live = -1`.
+- `migrate()` and `auto_maintain`'s ExactTopology path check only when
+  `k_changed == 0`. A failure goes to `_finish_topology_change` and reports
+  Rebalance / `OutsideLiveSet` / `keys_changed` 0. A Migrate reports the
+  check's 0.
+- `_auto_maintain_admissible` checks after the occupancy test and before
+  `redistribute`. Its `[Canopy diag]` line gains `outside_live=` and takes the
+  rank from `_comm` (`## T5 review` nit 1).
+- The plan-reuse grep in Conventions lists the `_sort_and_setup_kept` call
+  inside `_finish_topology_stable`. That function's callers, `migrate()` and
+  the ExactTopology stable path, carry the check, and its comment now says
+  so. The admissible call site comes after the check in the same function.
+  So no call site is missing the check.
+- Replay: `m2l_fallback`, `fb_range` and `fb_cap` are summed over ranks, and
+  each is −1 if any rank reports −1 (one `MPI_Reduce` with `MPI_MIN`).
+  `outside_live` and `pruned_leaves` come from the report.
+- `CommunicationPlan` tests use their own two-blob draw. Centres are (0.25)³
+  and (0.75)³, σ 0.03, clamped, from `mt19937(4242 + 7919·rank)`, with 2000
+  per rank, ncrit 32, max_depth 10, tolerance 0.1 and replication depth 2.
+  The draw prunes 1–6 leaves at np 1–6.
+  - `liveSetHalo` checks touching by brute force: closed cubes on the
+    lattice of the deepest depth.
+  - `liveSetKeepsOccupiedPairs` compares unions over ranks, gathered with
+    `MPI_Allgatherv`.
+  - The plan comparison in `testIndexedMatchesLegacy` was factored into
+    `expectSamePlan`, with the same checks, and `liveSetIndexedMatchesLegacy`
+    reuses it.
+  - `occupiedOutsideLive` also checks `All` after the move, and the
+    `logic_error` on a shorter list.
+- `MultiSolve` tests:
+  - `testMultiStepGravity` gains a trailing `empty_leaf_pairs = All`.
+    `MaintainTrace` gains `setup_pruned_leaves` and `first_grad` (rank 0, by
+    GlobalId).
+  - `AutoAdmissible`'s print lambda and factor-2.0 checks became
+    `printAdmissibleTrace` and `expectKeptArm`, with the same output and
+    checks. The trace-length `ASSERT` now returns from the helper, not from
+    the test.
+  - `AutoAdmissible_NearOccupied` runs the arm under `All` and then under
+    `NearOccupied`. It applies `expectKeptArm` and compares the first-solve
+    gradients by GlobalId.
+  - `RefuseNearOccupiedWithoutCompleteOctants` uses `ExactTopology`, so that
+    only the new refusal can fire.
+- `OutsideLiveSet_Rebalances` fixture:
+  - testAutoAdmissibleArm's uniform draw has no pruned leaf. Every split cell
+    is filled, so each empty child touches an occupied sibling, and the
+    `[t5b-near]` lines measured 0 at every rank count. The test therefore
+    uses its own two-blob draw: σ 0.01, 400 per rank, ncrit 16, max_depth 8,
+    tolerance 0.1, replication depth 2, softening 0. Each blob lies inside
+    one depth-2 cell, whose sibling toward the root centre touches no
+    occupied leaf.
+  - The leaf is the first pruned leaf in cell-list order whose centre is
+    inside `root_box()`. The `All` arm moves the particle to the same point.
+  - It solves once before the move and asserts the per-particle 1e-12
+    comparison (decision B).
+- README: the `empty_leaf_pairs` row, the two report rows, `OutsideLiveSet`
+  in the `reason` row and in both policy bullets, the `complete_octants`
+  row's pointer, and the replay's flag, line fields and script. The README
+  row landed in `ca3efdd`, not in `8605f47`, which added the field stored
+  only. The two commits are one checkpoint apart.
+- Design doc, cosmetic: the line numbers the prompt lists. The `live_cells()`
+  accessor is added to **Fill in**. The Current state bullets are rewritten.
+  The exit criterion records decision B.
+
+**Signatures added:**
+- `enum class Canopy::EmptyLeafPairs { All, NearOccupied }`.
+- `template <class Lookup, class F> void Canopy::for_each_touching_leaf(
+  const CellInfo&, Lookup&&, F&& )`.
+- `CommunicationPlan::set_empty_leaf_pairs( EmptyLeafPairs )` and
+  `empty_leaf_pairs()`, `live_cells()`, `num_pruned_leaves()` and `long long
+  occupied_leaves_outside_live( const std::vector<CellInfo>& ) const`.
+- Private `compute_live_set`, `_live` and `_num_pruned_leaves`.
+- `FmmConfig::empty_leaf_pairs` (`All`).
+- `MaintenanceReport::Reason::OutsideLiveSet`, and
+  `MaintenanceReport::occupied_outside_live` (−1) and `::num_pruned_leaves`.
+- `_fill_report(…, strays = -1, occupied_outside_live = -1)`.
+- `Canopy::Profiling::TIMER_COMMPLAN_LIVE_SET = "commplan_live_set"`.
+- Test helpers: `expectSamePlan`, the `LiveSetTest` namespace,
+  `printAdmissibleTrace` and `expectKeptArm`.
+
+No existing public signature changed.
+
+**Removes:** nothing. The diff made nothing dead. The removed `describe` and
+`compare` lambdas became the helpers above, and both have callers.
+
+**Bugs only running revealed:**
+
+- `OutsideLiveSet_Rebalances` first drew σ 0.03 blobs, and at np 1 its tree
+  had no pruned leaf whose centre was inside `root_box()` (`f3pnLWQjC1oV`).
+  `719ebc5` tightened the draw to σ 0.01, which gives 43–80 pruned leaves at
+  every rank count.
+- My first `maintain_replay` build caught `Canopy_TreeBuilder.hpp` halfway
+  through an edit (the declaration came before `CellInfo`). I rebuilt it,
+  and this did not reach a commit.
+
+**Step 1: the fallback breakdown at level 2001** (`f3pn76nmNrjq`). Launch 1
+(`--complete-octants 0`) has 90,338 fallback pairs, all of them range guard,
+with count cap 0. Launch 2 (`--complete-octants 1 --empty-leaf-pairs all`)
+has 1,128,546, also all range guard, with count cap 0. That is 12.5× the
+fallback pairs for 3.1× the M2L pairs. The range guard carries all of the
+complete-octant growth, and the count cap (262,144) never binds. Across
+levels 2002–2013 the count is 89.4k–90.4k off and 1.128M–1.131M on. Step-1
+medians, launch 1 then launch 2:
+
+| key | launch 1 | launch 2 |
+| --- | ---: | ---: |
+| `m2l_kernel` | 92.1 ms | 846.6 ms |
+| `p2p_total` | 370.8 ms | 477.9 ms |
+| `comm_plan_build` | 517.4 ms | 1686.5 ms |
+| `dn_build_ilist` | 364.0 ms | 844.6 ms |
+| `ilist_s5_fallback_table` | 14.1 ms | 47.9 ms |
+
+**Results: the replay** (`f3pnNapk2jU3`). Values are per-evaluation medians
+in ms over the 12 `dense/` evaluations: the mean across ranks, with the max
+in parentheses where it differs by more than 5 %. Pairs, fallbacks and pruned
+leaves are level 2001 (`REPLAY_SETUP`). "T2 off" and "T2 on" are `## T2`'s
+columns.
+
+```
+np 1                T2 off    T2 on   L1 off   L2 all  L3 near
+M2L pairs          8025660 24867632  8025660 24867632 24247900
+P2P pairs          4401415 21690419  4401415 21690419 20280660
+m2l_fallback             -        -    90338  1128546   930200   (all range guard)
+pruned_leaves            -        -        0        0      163   (of 14180 empty)
+m2l_kernel            94.1    863.0     92.4    847.8    707.3
+p2p_total            370.1    474.7    371.3    477.1    476.9
+comm_plan_build      540.1   1630.4    534.7   1818.3   1770.5
+dn_build_ilist       379.5    842.2    386.8    872.0    845.4
+commplan_live_set        -        -      0.0      0.0     29.4
+
+np 4                T2 off    T2 on   L4 near          L5 near+admissible
+M2L / P2P pairs    as np 1  as np 1  24247900/20280660 24247900/20280660
+m2l_fallback             -        -   930200           930200
+pruned_leaves            -        -      163              163
+m2l_kernel            26.2    218.0 (334.6) 182.3 (259.3)  182.9 (262.0)
+p2p_total     181.6 (362.1) 244.2 (472.7) 242.8 (466.1)  243.0 (470.6)
+comm_plan_build      189.6    520.6 (570.5) 533.1 (559.7)  not run
+dn_build_ilist       169.2    296.6   296.6 (307.7)    0 (list kept)
+commplan_live_set        -        -    29.4             not run
+maintain (drv_call_wall)  -        -   790.8            148.0
+solve (drv_call_wall)     -        -   850.0 (1072.2)   542.5 (772.3)
+```
+
+The level-2001 pair counts of launches 1 and 2 equal `## T2`'s exactly
+(8,025,660 / 4,401,415 and 24,867,632 / 21,690,419). With the live set,
+pruned leaves stay at 154–167 at every level.
+
+Launch 5's action and reason sequence over levels 2002–2013 is 12 ×
+`Migrate`/`None`:
+- `strays` 0 and `outside_live` 0 at every level, so there were 0
+  `OutsideLiveSet` Rebalances;
+- `max_leaf` rises from 69 to 79;
+- `ilist_builds` stays 1 throughout;
+- `maint_admissibility` takes 5.6 ms and `maint_rebin` 2.9 ms (3.1).
+
+Its median evaluation (maintain + solve) is 148.0 + 542.5 = 690.5 ms, against
+T1's 698.0 ms at np 4.
+
+**R3's residual still holds.** The live set prunes only 163 of the 14,180
+empty leaves. Almost every empty leaf of a complete octant touches an occupied
+sibling, because all eight children of a cell meet at its centre and the split
+cells lie on the sheet. So M2L pairs fall only 2.5 % and P2P pairs 6.5 %. The
+halo leaves' `m2l_kernel` + `p2p_total` against launch 1:
+- at np 1: (707.3 − 92.4) + (476.9 − 371.3) = 720 ms, against `## T2`'s
+  875 ms;
+- at np 4 (launch 4 against T2 off): (182.3 − 26.2) + (242.8 − 181.6) =
+  217 ms, against 255 ms.
+
+So T5b removes about 18 % of R3's overhead at np 1, and 15 % at np 4.
+
+**Results: the tests**, with lines identical on SERIAL and HIP except where
+noted:
+- `[t5b-live] halo`: 1, 3, 2, 6, 4 and 3 pruned leaves at np 1–6. Every live
+  empty leaf touches an occupied leaf and every pruned leaf touches none,
+  checked by brute force.
+- `[t5b-live] pairs`: NearOccupied's occupied-pair sets equal the incomplete
+  tree's exactly, for M2L and for P2P, at every rank count (np 1: 3,348
+  M2L and 16,658 P2P). No NearOccupied pair names a pruned cell. The `All`
+  plan on the complete tree names pruned cells in 99–1,532 pairs, which is
+  the off direction.
+- `[t5b-near]`: `setup_pruned_leaves` is 0 at every rank count. The
+  first-solve difference is 0 on SERIAL and at most 1.6e-15 on HIP. The
+  `All` and `NearOccupied` arms have identical sequences (Migrate 4 at np 1
+  and 1 at np 2–6, every Migrate reason None, build count flat), and the
+  probe stays within 1.9e-6.
+- `[t5b-outside]`: the two-blob draw has 69, 80, 63, 52, 43 and 50 pruned
+  leaves at np 1–6. The asserted first-solve NearOccupied-against-`All`
+  difference is 0 on SERIAL and at most 1.3e-15 on HIP (bound 1e-12). After
+  the move, the NearOccupied arm gives Rebalance / `OutsideLiveSet` /
+  `occupied_outside_live` 1. The `All` arm gives Migrate / None /
+  `occupied_outside_live` 0 on the same tree (equal cell counts).
+- `RefuseNearOccupiedWithoutCompleteOctants` is OK at every rank count.
+
+**Build:** `make -k -j 16` of the seven named targets in `build-tuolumne/`,
+without `spack env activate`, which is blocked in the loop, as in T2–T5.
+- After `ca3efdd`, the seven targets' object files were deleted and the
+  targets rebuilt. After `719ebc5` and again after `e81b828`, the two
+  `MultiSolve` targets' object files were deleted and those targets rebuilt.
+- `tstCommunicationPlan_SERIAL.cpp` and `tstMultiSolve_SERIAL.cpp` were
+  compiled once with the build's flags plus `-Wall -Wextra` into `/tmp`.
+  Their warnings all predate T5b:
+  - `Canopy_CommunicationPlan.hpp:1568` (unused `ownership`; formerly
+    `:1429`, moved by T5b's additions);
+  - `Canopy_DownwardSweep.hpp:3411`;
+  - `Canopy_TreeBuilder.hpp:312` (`-Wreorder-ctor`) and `:544` (unused
+    `inf`).
+
+  None is in a line T5b changed.
+- `git diff --stat 3f46da4.. -- tests/CMakeLists.txt` is empty.
+
+**Affects:**
+
+- T6: `NearOccupied` does not remove R3's overhead on the replay. A kept
+  evaluation still pays +720 ms at np 1 and +217 ms at np 4 of `m2l_kernel`
+  + `p2p_total` over the tree without complete octants.
+  - Even so, launch 5 (admissible + near-occupied) at np 4 evaluates in
+    690.5 ms, against T1's 698.0 ms. That is break-even, because the kept
+    path skips `comm_plan_build`, `repartition` and `dn_build_ilist`.
+  - At np 1 the same arithmetic is unlikely to win: `## T2` puts the upper
+    bound on the saving at np 1 near 141 ms before T5b, and T5b gives back
+    only about 155 ms of the 875.
+  - The next mitigation is skipping empty live cells in the kernels (R3,
+    Out of scope).
+- T6: on `dense/`, launch 5 saw no `OutsideLiveSet` and no Rebalance in 12
+  evaluations, so R8's lag did not show over this window.
