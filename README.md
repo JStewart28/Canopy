@@ -164,6 +164,19 @@ gives `Rebuild`. Then:
   box always reaches a leaf, so `ncrit` is a build-time target: a kept leaf
   may hold up to `max_leaf_occupancy_factor × ncrit` particles.
 
+The defaults are `ExactTopology`, `complete_octants = false` and
+`EmptyLeafPairs::All`, chosen by measurement on a recorded deforming-sheet
+trajectory (483,074 particles, 12 evaluations, `examples/06_maintain_replay`).
+There, `AdmissibleTopology` with `complete_octants` and `NearOccupied` keeps
+the tree at all 12 evaluations, where `ExactTopology` rebalances at every
+one, and its gradient is within 6.0e-3 of `ExactTopology`'s (largest
+per-particle difference over largest per-particle magnitude). But the empty
+leaves of the complete tree add M2L and P2P pairs and sweep-setup work to
+every evaluation. The median evaluation (maintain + solve) is 1735 ms
+against 1578 ms on one rank, and 689 ms against 706 ms on four ranks of one
+node. Admissible maintenance therefore pays off only at the higher rank
+count, so it is opt-in.
+
 `solver.last_maintenance()` returns a `MaintenanceReport` describing the last
 `setup()`, `migrate()`, `rebalance()`, `rebuild()` or `auto_maintain()`. It is
 identical on every rank. Building it costs one `MPI_Allreduce` of the local
@@ -405,7 +418,12 @@ per-particle 2-norm of `FILE`'s entries, `max_abs_diff` the largest
 per-particle 2-norm of the difference, and `rel` their ratio. The job script is
 [scripts/tuolumne/run_maintain_replay.flux](scripts/tuolumne/run_maintain_replay.flux);
 [scripts/tuolumne/run_maintain_replay_live.flux](scripts/tuolumne/run_maintain_replay_live.flux)
-runs `dense/` with and without `--empty-leaf-pairs near-occupied`.
+runs `dense/` with and without `--empty-leaf-pairs near-occupied`;
+[scripts/tuolumne/run_maintain_replay_t6.flux](scripts/tuolumne/run_maintain_replay_t6.flux)
+runs the default and the admissible configuration at np 1 and 4 with the
+level-2013 gradient comparison, and
+[scripts/tuolumne/run_maintain_replay_t6_np16.flux](scripts/tuolumne/run_maintain_replay_t6_np16.flux)
+the admissible one at np 16 on 4 nodes.
 
 ## Algorithm and Design Documentation
 
@@ -891,8 +909,10 @@ f3eL7EPRzEbH). The crash is in
 teardown (`Kokkos::finalize` / `MPI_Finalize`), after all output, so the timing
 data is complete; the job's exit status is not. Not triaged: one suspect is
 GPU-aware MPICH still holding IPC/registration state for device buffers that
-`Kokkos::finalize` has already freed. It was found while adding the driver; it
-is not known whether other multi-node HIP binaries do the same.
+`Kokkos::finalize` has already freed. It was found while adding the driver.
+`examples/06_maintain_replay` at np 16 on 4 nodes does the same: it prints
+`REPLAY_DONE` and then exits with rc 139 (flux job f3po4qi1KLiT, 2026-12-08).
+It is not known whether other multi-node HIP binaries do.
 
 ---
 
