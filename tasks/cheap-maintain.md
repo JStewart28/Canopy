@@ -150,6 +150,10 @@ box would lie in a leaf. That costs 14,180 more leaves on the first level
   Only then does it re-bin the particles into the existing leaves on the
   device, migrate them to their leaves' owners, and re-run the sweep setups.
 - Trees built under that policy carry complete octants.
+- A communication plan over complete octants can leave out every pair that
+  names an empty leaf touching no occupied leaf
+  (`EmptyLeafPairs::NearOccupied`, T5b). A plan reused across a maintenance
+  call stays valid while every occupied leaf is live in it.
 - The migrate path keeps the device interaction list whenever the topology is
   unchanged, under either policy.
 - A replay driver measures all of it on the recorded trajectory.
@@ -170,6 +174,11 @@ ceiling minus the extra cost of the empty leaves, which T2 measures.
   interaction-list build").
 - Making the sweep setups (`maint_sweep_setup`) cheaper; they still run after
   every maintenance.
+- Skipping empty live cells inside the M2L and P2P kernels (an occupancy mask
+  over a fixed list). Empty live leaves contribute exact zeros; T5b measures
+  what they cost.
+- A live set that changes between plan builds. Changing it means rebuilding
+  the plan and the interaction list, which the kept path exists to avoid.
 - `TreeBuilder::update()` (`src/Canopy_TreeBuilder.hpp:1492`): splits, merges
   and new leaves all change the topology, so it does not give a stable one. It
   stays unused by `Solver`.
@@ -197,7 +206,9 @@ topology-dependent rebuild while it is kept.**
    through the existing cells, on the device. It returns the global count of
    **strays** (particles that reach a missing child) and the largest leaf
    global count. Strays > 0, or a largest count above
-   `max_leaf_occupancy_factor × ncrit` → Rebalance.
+   `max_leaf_occupancy_factor × ncrit` → Rebalance. Then, under
+   `EmptyLeafPairs::NearOccupied`, an occupied leaf outside the plan's live
+   set → Rebalance (T5b).
 3. **Redistribute** to the leaves' current owners, re-bin the local particles.
    Then the per-rank imbalance, max over ranks of local count ÷ mean − 1, must
    not exceed `rebalance_imbalance_tolerance`, or → Rebalance.
@@ -237,8 +248,52 @@ stays occupied" as a property of the tree. T2 audits each consumer:
 - L2P.
 
 An empty leaf's multipole is zero, so including it in M2L is correct but
-wasted work. T2 measures that work. If it is large, filtering empty sources
-out of the device CSR is a follow-up, not part of this design (R3).
+wasted work. On the replay it costs more than the reuse saves (progress log
+`## T2`, Overhead): 3.1× the M2L pairs and 4.9× the P2P pairs. The live cells
+below remove most of it.
+
+### Live cells
+
+A **live** cell is one the communication plan's traversal visits:
+
+- an occupied leaf (`global_count > 0`);
+- an empty leaf that touches an occupied leaf, by a face, an edge or a
+  corner (closed cubes);
+- an internal cell with a live child.
+
+With `EmptyLeafPairs::NearOccupied` the plan computes the live set from the
+cell list at `build()`, keeps it, and its traversal pushes no pair that names
+a non-live cell. A pruned pair is never classified, never takes an operator
+column, never reaches the per-pair M2L fallback and never enters P2P or the
+ghost exchange. With `EmptyLeafPairs::All` (the default) every cell is live and
+the plan is the plan the traversal builds without the mask.
+
+Why the pairs between occupied cells are unchanged: with balancing off,
+complete octants add only empty leaf children to cells the build already
+splits. Every occupied cell keeps its `is_leaf`, centre and half-width, and the
+traversal's decision for a pair (`mac_satisfied`, the leaf test, the split rule,
+`src/Canopy_CommunicationPlan.hpp:1294-1322`) reads only those. So the pairs
+between two occupied cells are, key for key, those of the tree without empty
+leaves, and the pairs a live set adds are pairs with an empty halo leaf.
+Touching cells always fail the MAC, so a halo leaf's pairs with its occupied
+neighbours are P2P pairs, between cells of similar depth.
+
+Why a one-cell halo: a particle that leaves an occupied leaf enters a cell
+touching it, unless it crosses that whole cell in one evaluation. So a 0→1
+flip in a touching cell finds the cell's pairs already in the plan, and a 1→0
+flip leaves pairs that add zeros. Neither changes the plan. The touching
+search is the lattice walk `balance()` already does
+(`src/Canopy_TreeBuilder.hpp:1237-1278`): from each leaf to the first existing
+cell up each of its 26 neighbours' ancestry. That finds every touching pair
+from its deeper side.
+
+The plan is valid for the current positions while every occupied leaf is live
+in the plan's set. Every path that reuses a plan checks it: the admissible
+branch after the first `rebin`, and `migrate()` and the `ExactTopology` Migrate
+path after their comparison `build()`, which recomputes counts but not the
+plan. A failure is a Rebalance with reason `OutsideLiveSet`. The plan keeps
+its own copy of the live set because `_finish_topology_stable` rebuilds the
+tree's counts before the plan is used again.
 
 ### Keeping the device interaction list
 
@@ -273,12 +328,15 @@ list and its dirty flag. The two topology-changing paths already call
 
 - `action`;
 - `reason`, an enum: `KeysChanged`, `Escaped`, `Strays`, `LeafOccupancy`,
-  `RankImbalance`, or `None` for a Migrate;
+  `RankImbalance`, `OutsideLiveSet`, or `None` for a Migrate;
 - `keys_changed`: the symmetric difference, `ExactTopology` only, else −1;
 - `strays`: −1 when not computed;
 - `max_leaf_count`;
 - `rank_imbalance`;
-- `num_cells`, `num_leaves`, `num_empty_leaves`.
+- `num_cells`, `num_leaves`, `num_empty_leaves`;
+- `occupied_outside_live`: occupied leaves outside the reused plan's live set
+  (T5b), −1 when no plan was reused;
+- `num_pruned_leaves`: leaves outside the current plan's live set (T5b).
 
 Today these numbers exist only in a profiling-build stderr line that reporting
 can switch off (`[Canopy diag] auto_maintain`, `src/Canopy_Solver.hpp:499-590`). Tests and the
@@ -288,9 +346,9 @@ replay driver read the report instead.
 
 | Convention | Why | Check |
 | --- | --- | --- |
-| New `FmmConfig` fields carry a default, a units/range comment, and a README "Constructor" table row in the same commit: `maintain_policy` (default `MaintainPolicy::ExactTopology`), `complete_octants` (default `false`), `max_leaf_occupancy_factor` (default `2.0`, dimensionless, `> 1`), `rebalance_imbalance_tolerance` (default `0.10`, dimensionless, `>= 0`) | CLAUDE.md keep-README-in-sync; a default keeps every existing caller's tree and actions bit for bit | `grep -n 'maintain_policy\|complete_octants\|max_leaf_occupancy_factor\|rebalance_imbalance_tolerance' src/Canopy_Solver.hpp README.md` shows each in both |
-| Policy and topology tags are `enum class` (`MaintainPolicy`, `TopologyChange`, `MaintenanceReport::Reason`), never `bool` parameters | Readable call sites; no swapped-bool bugs | by reading the diff's signatures |
-| Invalid configuration throws `std::invalid_argument` from the `Solver` or `TreeBuilder` constructor, naming the field: `AdmissibleTopology` without `complete_octants`, `max_leaf_occupancy_factor <= 1`, a negative `rebalance_imbalance_tolerance` | Fail loudly; a policy that silently degrades to Rebalance every evaluation looks like it works | a test per refusal (T2, T5) |
+| New `FmmConfig` fields carry a default, a units/range comment, and a README "Constructor" table row in the same commit: `maintain_policy` (default `MaintainPolicy::ExactTopology`), `complete_octants` (default `false`), `max_leaf_occupancy_factor` (default `2.0`, dimensionless, `> 1`), `rebalance_imbalance_tolerance` (default `0.10`, dimensionless, `>= 0`), `empty_leaf_pairs` (default `EmptyLeafPairs::All`) | CLAUDE.md keep-README-in-sync; a default keeps every existing caller's tree and actions bit for bit | `grep -n 'maintain_policy\|complete_octants\|max_leaf_occupancy_factor\|rebalance_imbalance_tolerance\|empty_leaf_pairs' src/Canopy_Solver.hpp README.md` shows each in both |
+| Policy and topology tags are `enum class` (`MaintainPolicy`, `TopologyChange`, `MaintenanceReport::Reason`, `EmptyLeafPairs`), never `bool` parameters | Readable call sites; no swapped-bool bugs | by reading the diff's signatures |
+| Invalid configuration throws `std::invalid_argument` from the `Solver` or `TreeBuilder` constructor, naming the field: `AdmissibleTopology` without `complete_octants`, `max_leaf_occupancy_factor <= 1`, a negative `rebalance_imbalance_tolerance`, `EmptyLeafPairs::NearOccupied` without `complete_octants` | Fail loudly; a policy that silently degrades to Rebalance every evaluation looks like it works, and a pruning mode with nothing to prune looks like it was measured | a test per refusal (T2, T5, T5b) |
 | With every new field at its default, the tree, the actions and the solve are identical to today's | Existing users and the pinned test bounds | T2's and T5's off-direction checks: cell list equal key for key, `MultiSolve` passes unchanged |
 | `rebin` runs on the execution space: device descent over device copies of the cell arrays, no per-particle host loop | `reassign_all_particle_keys` is a host walk (`src/Canopy_TreeBuilder.hpp:585-681`); a host O(N · depth) loop per evaluation would eat the saving | `grep -n 'HostSpace\|create_mirror' ` in the `rebin` body shows only the per-leaf count reduction |
 | Every rank makes every collective in `auto_maintain` and `rebin` in the same order; each admissibility decision is made from all-reduced values, so every rank takes the same branch | A rank-local branch around a collective deadlocks at rank counts the tests may miss | by reading; tests at np 1–6 |
@@ -298,10 +356,11 @@ replay driver read the report instead.
 | Kernels use `KOKKOS_LAMBDA` and capture locals, never `this` | Implicit `this` faults on HIP | `grep -n 'KOKKOS_LAMBDA\|KOKKOS_CLASS_LAMBDA'` in the diff; HIP test run |
 | Device Views made by `rebin` are members allocated at build time and reused across calls, labelled | No allocation per evaluation | by reading |
 | Fence before any host read of a device result and before handing a device buffer to MPI | MI300A unified memory still needs the fence (`src/Canopy_Solver.hpp:476-481`) | by reading |
-| New timers are `Canopy::Profiling::TIMER_*` constants (`maint_rebin`, `maint_admissibility`) in `src/Canopy_Profiling.hpp`, beside `TIMER_MAINT_*` (`:181-185`) | One key registry; the replay driver prints all keys | `grep -n maint_rebin src/Canopy_Profiling.hpp` |
-| Tests: TreeBuilder cases in `tests/tstTreeBuilder.hpp`, DownwardSweep cases in `tests/tstDownwardSweep.hpp`, policy cases in `tests/tstMultiSolve.hpp`; no new stem | The existing stems are already registered at the right labels and rank counts (`tests/CMakeLists.txt:47-71`) | `git diff --stat tests/CMakeLists.txt` is empty |
+| New timers are `Canopy::Profiling::TIMER_*` constants (`maint_rebin`, `maint_admissibility`, `commplan_live_set`) in `src/Canopy_Profiling.hpp`, beside `TIMER_MAINT_*` and `TIMER_COMMPLAN_*` | One key registry; the replay driver prints all keys | `grep -n maint_rebin src/Canopy_Profiling.hpp` |
+| Tests: TreeBuilder cases in `tests/tstTreeBuilder.hpp`, CommunicationPlan cases in `tests/tstCommunicationPlan.hpp`, DownwardSweep cases in `tests/tstDownwardSweep.hpp`, policy cases in `tests/tstMultiSolve.hpp`; no new stem | The existing stems are already registered at the right labels and rank counts (`tests/CMakeLists.txt:47-71`) | `git diff --stat tests/CMakeLists.txt` is empty |
 | Build only named targets in `build-tuolumne/`; run ctest with anchored regexes | CLAUDE.md "Builds" and "Tests" | the log's commands |
 | Comments describe the code as it is; no history | CLAUDE.md | `grep -niE 'previously|used to|no longer|now ' ` on the diff's comment lines |
+| Every path that reuses a communication plan across a maintenance call checks `occupied_leaves_outside_live` before reusing it, and the indexed and hash-driven traversals apply the same live mask | A reused plan missing an occupied leaf's pairs gives a wrong field with nothing raised (R7) | `grep -n '_finish_topology_stable\|_sort_and_setup_kept' src/Canopy_Solver.hpp`: each call site is preceded by the check; `testIndexedMatchesLegacy` under `NearOccupied` |
 | Never run clang-format | CLAUDE.md | the diff shows no reflow of untouched lines |
 | New files carry the BSD-3-Clause header with `SPDX-License-Identifier: BSD-3-Clause` | Project header convention (`examples/CMakeLists.txt:1-10`) | `grep -L SPDX-License-Identifier <new files>` prints nothing |
 
@@ -323,28 +382,37 @@ replay driver read the report instead.
   during tree adaptation" (`README.md:54`) is rewritten to say so (T5). The
   occupancy limit of a kept tree is `max_leaf_occupancy_factor`, a separate
   knob with a separate meaning.
+- **The communication plan reads `global_count` under
+  `EmptyLeafPairs::NearOccupied`.** With `All` it reads keys, geometry and
+  owners only. Under `NearOccupied` the plan depends on which leaves were
+  occupied at its build, and its reuse is checked against the current counts.
 - **The replay driver is an example, not a test.** It reads data from a lustre
   path that CI does not have.
 
 ## Current state
 
-- `auto_maintain` rebalances on any key change. On the recorded trajectory that
-  is every evaluation (Problem).
-- `build()` drops empty octants (`src/Canopy_TreeBuilder.hpp:956`). Nothing in
-  the tree is empty.
-- `TreeBuilder::update()` and `reassign_all_particle_keys` exist. They are host
-  code, and `update()` creates new leaves for particles in pruned octants
-  (`:647-667`). `Solver` uses neither.
-- `DownwardSweep::setup` always discards the device interaction list
-  (`src/Canopy_DownwardSweep.hpp:1612-1639`). `interaction_list_build_count()`
-  (`:559-562`, incremented at `:3012`) counts rebuilds and is read by
-  `tests/tstDownwardSweep.hpp:1259-1317` and
-  `tests/tstCartesianTaylorSolve.hpp:782-791`.
-- `MultiSolve.StableTree_Migrate` (`tests/tstMultiSolve.hpp:1054`) drives
-  `migrate()` over a tree whose topology never changes; `AutoRebalance`
-  (`:1143`) asserts that `auto_maintain` takes Rebalance at least once.
-- No `MaintainPolicy`, `complete_octants`, `rebin`, `TopologyChange` or
-  `MaintenanceReport` exists.
+- T1–T5 are DONE and reviewed. `MaintenanceReport`, `complete_octants`
+  (`build()` and `balance()`), `TopologyChange`, `TreeBuilder::rebin` and
+  `MaintainPolicy::AdmissibleTopology` exist. The defaults are
+  `ExactTopology` and `complete_octants = false`.
+- Under `ExactTopology`, `auto_maintain` rebalances on any key change, which
+  is every evaluation on the recorded trajectory (Problem).
+- The communication plan's traversal visits every cell
+  (`build_all_interaction_lists`, `src/Canopy_CommunicationPlan.hpp:609-726`;
+  `build_all_interaction_lists_indexed`, `:1234-1323`). On a complete-octant
+  tree that includes every empty leaf. It prunes only by subtree relevance
+  to this rank (`:1135-1164`). It reads no `global_count`.
+- The per-pair M2L fallback count on the replay is not measured. On the
+  complete-octant tree `ilist_s5_fallback_table` rises from 14.1 to 47.4 ms at
+  np 1 (progress log `## T2`). `DownwardSweep` exposes
+  `total_fallback_pair_count()` and, in profiling builds, the per-reason
+  counts `m2l_n_fallback_pairs_range_guard()` and
+  `m2l_n_fallback_pairs_count_cap()`
+  (`src/Canopy_DownwardSweep.hpp:1215-1222`, `:1342-1352`). The replay driver
+  prints none of them.
+- No `EmptyLeafPairs`, live set or `OutsideLiveSet` exists.
+- `TreeBuilder::update()` and `reassign_all_particle_keys` exist, host-only,
+  and `Solver` uses neither.
 - The recorded trajectory and `tree_replica.py` are at
   `/p/lustre5/stewartj/canopy/replay/deforming_sheet_483k/`.
 
@@ -731,20 +799,157 @@ with `complete_octants` omitted equals the one with explicit `false` key for
 key, with no empty cell. The existing `MultiSolve` cases pass unchanged, and
 the README Known Issue is gone.
 
-### T6 — Measure on the replay and choose the default policy — **NOT STARTED**
+### T5b — Live cells: prune pairs of empty leaves that touch no occupied leaf — **NOT STARTED**
 
 **Depends on:** T5.
 
-**Fill in:** `src/Canopy_Solver.hpp` (the defaults, only if they change);
-`README.md` (the rows and the measured reason).
+**Fill in:**
+
+- `src/Canopy_TreeBuilder.hpp`: the touching-leaf walk in `balance()`
+  (`:1237-1278`) factored into a free function template beside
+  `key_to_lattice` (`:87-109`), taking a leaf and a key lookup (a callable
+  returning a `const CellInfo*` or `nullptr`) and calling `f( const CellInfo&
+  neighbour )` for every existing leaf at the same or a shallower depth that
+  touches it. `balance()` calls it; its marked set is unchanged.
+- `src/Canopy_CommunicationPlan.hpp`:
+  - `enum class EmptyLeafPairs { All, NearOccupied }`;
+  - `set_empty_leaf_pairs( EmptyLeafPairs )` and its getter, beside
+    `set_indexed_build` (`:194-201`);
+  - in `build()` (`:1426-1507`), after the index tables, a
+    `TIMER_COMMPLAN_LIVE_SET` scope that fills `std::vector<char> _live`,
+    indexed like `cells`, per Approach "Live cells" (all 1 under `All`);
+  - both traversals skip any pushed pair whose either cell has `_live == 0`,
+    in the self-pair children loop and in both split loops (`:655-680`,
+    `:699-718` hash-driven; `:1272-1292`, `:1306-1322` indexed);
+  - `long long occupied_leaves_outside_live( const std::vector<CellInfo>&
+    cells ) const`: leaves with `global_count > 0` and `_live == 0`. Throws
+    `std::logic_error` if `cells.size()` differs from `_live.size()`. The cell
+    list is replicated and the counts global, so it needs no collective.
+  - `int num_pruned_leaves() const`.
+- `src/Canopy_Profiling.hpp`: `TIMER_COMMPLAN_LIVE_SET`
+  (`"commplan_live_set"`), beside `TIMER_COMMPLAN_DTT_TRAVERSAL` (`:131`), and
+  its row in the comm-plan timer table (`:336-345`).
+- `src/Canopy_Solver.hpp`:
+  - `FmmConfig::empty_leaf_pairs` (default `EmptyLeafPairs::All`), passed to
+    `_comm_plan.set_empty_leaf_pairs` beside `set_indexed_build` (`:367`), and
+    the refusal of `NearOccupied` without `complete_octants`;
+  - `Reason::OutsideLiveSet`, and the report fields `occupied_outside_live`
+    and `num_pruned_leaves` (Approach, "The report"), filled by
+    `_fill_report`;
+  - the check before each plan reuse:
+    - `_auto_maintain_admissible` (`:815-860`): after the occupancy test,
+      before `redistribute`;
+    - `migrate()` (`:469-511`) and the `ExactTopology` stable path (`:688-700`):
+      after `_count_key_changes` returns 0. A failure takes the
+      `_finish_topology_change` branch with `keys_changed` 0.
+- `examples/06_maintain_replay/maintain_replay.cpp`:
+  - `--empty-leaf-pairs all|near-occupied`, printed on `REPLAY_CONFIG`;
+  - `OutsideLiveSet` in `reason_name` (`:114-125`);
+  - on `REPLAY_SETUP` and `REPLAY` (`:530-545`): `outside_live=`,
+    `pruned_leaves=`, and `m2l_fallback=`, `fb_range=`, `fb_cap=`, each summed
+    over ranks from the `DownwardSweep` accessors after the solve.
+- `scripts/tuolumne/run_maintain_replay_live.flux`: 1 node, pdebug,
+  `# flux: --time-limit=15m`, the HIP `maintain_replay` on `dense/`, one log
+  per launch:
+  1. np 1, `--complete-octants 0`;
+  2. np 1, `--complete-octants 1 --empty-leaf-pairs all`;
+  3. np 1, `--complete-octants 1 --empty-leaf-pairs near-occupied`;
+  4. np 4, `--complete-octants 1 --empty-leaf-pairs near-occupied`;
+  5. np 4, `--complete-octants 1 --empty-leaf-pairs near-occupied
+     --maintain-policy admissible`.
+- `tests/tstCommunicationPlan.hpp`, `tests/tstMultiSolve.hpp`: the cases in
+  the exit criterion.
+- `README.md`: the `empty_leaf_pairs` row; `OutsideLiveSet`,
+  `occupied_outside_live` and `num_pruned_leaves` in the report table; the
+  flag in the replay example's arguments; the `complete_octants` row's
+  sentence on added pairs points to `empty_leaf_pairs`.
+
+**Removes:** nothing.
+
+**Reference:**
+
+- Approach, "Live cells";
+- `src/Canopy_CommunicationPlan.hpp:1135-1164`
+  (`compute_subtree_relevance_indexed`, the existing per-cell traversal mask
+  this one sits beside);
+- `tests/tstCommunicationPlan.hpp:597` (`testIndexedMatchesLegacy`);
+- `tests/tstMultiSolve.hpp:1578-1670` (`testAutoAdmissibleArm`,
+  `AutoAdmissible`), `:1684-1730` (`expectSolverRefuses`, `admissibleConfig`,
+  the refusal cases).
 
 **Do:**
 
-1. Run T1's job with `--maintain-policy admissible --complete-octants` at
+1. Add the fallback fields to the replay first, and run launches 1 and 2 of
+   the script with them before the live set exists. Log the fallback
+   breakdown at level 2001 for both: which reason, range guard or count cap,
+   carries the complete-octant growth.
+2. Implement, then run the gate and the whole script.
+
+**Exit criterion:**
+
+- New `CommunicationPlan` cases, on a complete-octant tree with balancing off,
+  at np 1–6 SERIAL and np 1–4 HIP:
+  - `liveSetHalo`: every live empty leaf touches an occupied leaf, every
+    pruned leaf touches none (brute force over all leaf pairs on the integer
+    lattice), and `num_pruned_leaves() > 0`;
+  - `liveSetKeepsOccupiedPairs`: the M2L and P2P (target key, source key)
+    pairs of the `NearOccupied` plan whose cells are both occupied equal, as
+    sets, the pairs of an `All` plan on the tree built from the same particles
+    without complete octants. No `NearOccupied` pair names a pruned cell. The
+    `All` plan on the complete tree has pairs naming a pruned cell (the off
+    direction: the two plans differ);
+  - `liveSetIndexedMatchesLegacy`: under `NearOccupied`, the indexed and the
+    hash-driven builds give equal plans;
+  - `occupiedOutsideLive`: 0 on the unmoved particles; 1 after rank 0 moves
+    one particle to the centre of a pruned leaf and `rebin` runs (the failure
+    direction); 0 for the same move under `All`.
+- New `MultiSolve` cases at np 1–6 SERIAL and np 1–4 HIP:
+  - `AutoAdmissible_NearOccupied`: `testAutoAdmissibleArm`'s factor-2.0
+    configuration with `NearOccupied`. Migrate > 0 with `reason == None`,
+    `interaction_list_build_count` flat across each Migrate, the probe within
+    `AutoAdmissible`'s `1.9e-6`. The first solve's gradient differs from the
+    same configuration's under `All` by at most 1e-12 relative, per particle
+    (pruned pairs contribute exact zeros).
+  - `OutsideLiveSet_Rebalances`: after `setup` under `AdmissibleTopology` and
+    `NearOccupied`, rank 0 moves one particle to the centre of a pruned leaf
+    (from `solver.comm_plan()` and `solver.builder().cells()`), and
+    `auto_maintain` returns Rebalance with `reason == OutsideLiveSet` and
+    `occupied_outside_live == 1`. The same move under `All` does not give
+    `OutsideLiveSet`.
+  - `RefuseNearOccupiedWithoutCompleteOctants`.
+- The existing `CommunicationPlan`, `MultiSolve` and `DownwardSweep` cases
+  pass unchanged:
+
+  ```bash
+  ctest --output-on-failure -R '^Canopy_Test_(CommunicationPlan|MultiSolve|DownwardSweep)_MPI_SERIAL_np_[1-6]$'
+  ctest --output-on-failure -R '^Canopy_Test_(CommunicationPlan|MultiSolve|DownwardSweep)_MPI_HIP_np_[1-4]$'
+  ```
+
+- `run_maintain_replay_live.flux` exits 0 with every launch at rc 0.
+  Launches 1 and 2 reproduce `## T2`'s pair counts (8,025,660 / 4,401,415 and
+  24,867,632 / 21,690,419). The log's `## T5b` records, for every launch, the
+  level-2001 pairs, fallback breakdown, `pruned_leaves`, and the medians of
+  `m2l_kernel`, `p2p_total`, `comm_plan_build`, `dn_build_ilist` and
+  `commplan_live_set`, against `## T2`, and launch 5's action and reason
+  sequence.
+
+### T6 — Measure on the replay and choose the default policy — **NOT STARTED**
+
+**Depends on:** T5b.
+
+**Fill in:** `src/Canopy_Solver.hpp` (the defaults, only if they change);
+`README.md` (the rows and the measured reason). The defaults in question are
+`maintain_policy`, `complete_octants` and `empty_leaf_pairs`.
+
+**Do:**
+
+1. Run T1's job with `--maintain-policy admissible --complete-octants 1
+   --empty-leaf-pairs near-occupied` at
    np 1 and np 4 on `dense/` and `sparse/`. Add np 16 (4 nodes, pdebug,
    `-t 15m`) on `dense/`.
 2. Log per run:
-   - the action and reason sequence;
+   - the action and reason sequence, and how many Rebalances are
+     `OutsideLiveSet`;
    - the evaluations between Rebalances;
    - the per-evaluation medians of T1's keys, plus `maint_rebin` and
      `maint_admissibility`, against T1's baseline.
@@ -752,7 +957,8 @@ the README Known Issue is gone.
    Max relative difference of the gradient over all particles, which must be
    within the basis's expected truncation (θ^(p+1) = 0.3⁴ ≈ 8.1e-3 relative to
    field scale) and is logged.
-4. Make `AdmissibleTopology` with `complete_octants` the default **iff** the
+4. Make `AdmissibleTopology` with `complete_octants` and `NearOccupied` the
+   default **iff** the
    median whole-evaluation time (maintain + solve) at np 1 and np 4 is lower
    than T1's. Otherwise leave the defaults and log the arithmetic. Either is a
    successful outcome. If the default changes, re-run T5's gate and record the
@@ -764,7 +970,8 @@ the README Known Issue is gone.
   arithmetic.
 - On `dense/` under `AdmissibleTopology`, at most one Rebalance occurs in the
   12 evaluations after setup. The frozen-tree replica predicts zero: largest
-  leaf 79 ≤ 128, no stray with complete octants.
+  leaf 79 ≤ 128, no stray with complete octants. More than one
+  `OutsideLiveSet` Rebalance is logged with the leaves that left the live set.
 - `ExactTopology` on the same data still gives 12 Rebalances. That is the
   failure direction, showing the comparison is between two different paths.
 - `README.md` states the defaults and the measured reason.
@@ -789,19 +996,14 @@ bit-for-bit twin comparison catches it on SERIAL. If it appears only on HIP,
 compare the cell-index order of the two cell lists before suspecting the
 kernels.
 
-**R3 — Empty leaves cost more than the reuse saves.** M2L and P2P lists grow
-with 1.75× the leaves. It presents as T2's overhead numbers approaching T1's
-`comm_plan_build + dn_build_ilist + repartition`. If so:
-
-- filter empty-source pairs out of the device CSR at build time, which needs
-  a list rebuild whenever a leaf changes between empty and occupied;
-- or complete only the octants adjacent to an occupied leaf.
-
-Either is a new task, not a change folded into T5. R3 holds on the replay
-(progress log `## T2`, Overhead). T5 implements the policy without a
-mitigation, since neither mitigation changes the policy logic. Whether to add
-a mitigation task is decided after T5 and before T6, from the kept path's
-measured cost.
+**R3 — Empty leaves cost more than the reuse saves.** With every empty leaf
+in the plan they do on the replay (progress log `## T2`, Overhead): the
+empty-leaf `m2l_kernel` + `p2p_total` alone add 875 ms at np 1 and 255 ms at
+np 4 to every kept evaluation. T5b removes the pairs of empty leaves outside
+the halo. What remains presents as T5b's `NearOccupied` `m2l_kernel` and
+`p2p_total` medians staying well above the `--complete-octants 0` launch's.
+Then the halo leaves' pairs are the cost, and the next step is skipping empty
+live cells in the kernels (Out of scope; a new task).
 
 **R4 — Load imbalance drifts while the partition is kept.** It presents as
 growing `p2p_total` max/mean and solve time across a long kept run, without a
@@ -820,3 +1022,21 @@ presents as T1's `keys_changed` sequence not matching the replica's. The
 replica's assumptions are in its docstring: balance off, quantized root, all
 six tolerances 0.1, `ncrit` 64, `max_depth` 10. Match those before reading any
 timing.
+
+**R7 — A plan is reused while an occupied leaf is outside its live set.** It
+presents as a wrong field under `NearOccupied` only, after a Migrate, with
+nothing raised: the occupied leaf has no M2L or P2P pairs. It is a missed
+`occupied_leaves_outside_live` check on a reuse path, or a traversal that
+applies the mask differently from the one that built the live set. T5b's
+`OutsideLiveSet_Rebalances` and `liveSetIndexedMatchesLegacy` catch each.
+If a field error appears with `outside_live=0` on every line, compare the
+`NearOccupied` plan's occupied pairs with the `All` plan's (as
+`liveSetKeepsOccupiedPairs` does) before suspecting the kernels.
+
+**R8 — The live set lags the particles.** The halo is fixed at the plan's
+build. As the sheet drifts, leaves ahead of it leave the halo and trigger
+`OutsideLiveSet`, and empty leaves behind it stay in the plan. It presents in
+T6 as `OutsideLiveSet` Rebalances at a steady interval. If they are frequent,
+widen what is live at a rebuild that happens anyway, for example the halo plus
+empty leaves occupied within the last K evaluations. That needs per-key
+occupancy history carried across rebuilds, and is a new task.

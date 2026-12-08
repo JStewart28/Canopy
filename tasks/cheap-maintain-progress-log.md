@@ -1330,3 +1330,55 @@ header and the `Reason` comment; both dismissed. M1 (1) is finding 1.
    np ≥ 2 would cover the latter, if wanted.
 
 **Affects:** none
+
+## R3 decision
+
+**Commits:** the design-doc commit that adds T5b.
+
+R3 is mitigated before T6, by a new task, T5b: a live set inside the
+complete-octant tree (design, Approach "Live cells"). The communication plan's
+traversal skips every pair that names an empty leaf touching no occupied
+leaf. The tree stays complete, so `rebin` still never strays.
+
+Alternatives considered and rejected:
+
+- **Filter empty sources out of the device CSR at build time.** The pairs are
+  still traversed and classified first, so any that fall back still cost the
+  fallback table. Worse, a leaf flipping between empty and occupied changes
+  the filtered list, so `dn_build_ilist` (about 380 ms at np 1, `## T1`) would
+  run again at nearly every evaluation: the replica counts 6–15 first
+  particles and 6–19 last particles per level pair (`## Measurements`).
+- **Complete only the octants adjacent to an occupied leaf.** A particle that
+  moves past the completed ring reaches a missing child, strays, and forces a
+  Rebalance. The flip comes back as Rebalances. The live set keeps the
+  missing octants in the tree as pruned leaves, so the same motion is a
+  cheaper `OutsideLiveSet` check rather than a stray.
+- **Prune a leaf once it has been empty for K consecutive evaluations.**
+  Pruning takes effect only when the plan and the interaction list are
+  rebuilt, and those rebuilds are what the kept path avoids, so the counter
+  would schedule extra rebuilds as the sheet leaves cells empty behind it. It
+  also says nothing about whether a pruned cell can be re-entered: that
+  depends on distance from the particles, not on time empty. The flicker on
+  the replay is a particle crossing into a touching cell, which the one-cell
+  halo already keeps live. Occupancy history stays useful for choosing what
+  is live at a rebuild that happens anyway (design R8).
+
+Two facts behind the design, from reading the code, not from a run:
+
+- With balancing off, complete octants add only empty leaf children to cells
+  the build already splits. The traversal's decisions read each cell's
+  `is_leaf`, centre and half-width, which are unchanged for occupied cells. So
+  the plan's pairs between occupied cells should equal the tree without
+  empty leaves' pairs, key for key. T5b's `liveSetKeepsOccupiedPairs` tests
+  this.
+- `## T2` attributes `m2l_kernel`'s 9.2× growth to the per-pair fallback
+  from `ilist_s5_fallback_table` (14.1 → 47.4 ms) alone; the count was not
+  printed. T5b's first step prints the breakdown, by range guard and by
+  count cap.
+
+**Affects:**
+
+- T5b: new, depends on T5.
+- T6: depends on T5b instead of T5. Its replay adds `--empty-leaf-pairs
+  near-occupied`, it counts `OutsideLiveSet` Rebalances, and the default
+  decision covers `empty_leaf_pairs`.
