@@ -62,7 +62,8 @@ Canopy::Solver<...> solver( MPI_Comm comm, const Canopy::FmmConfig& cfg );
 | `device_op_table_assembly` | Assemble each tree's M2L operator table on the device: the operator cache keeps a device copy, only newly built columns are uploaded, and the table is gathered by column index. Off copies every column into a host mirror and uploads the whole table at every interaction-list build. The table is bit-identical either way, so this selects cost only. On a host backend "on" gathers straight from the host cache. | `true` |
 | `indexed_comm_plan` | Build the communication plan through per-cell index arrays (children, owner, subtree relevance) instead of a hash lookup at every step of its dual-tree traversal, and group and de-duplicate the traversal's emissions once afterwards instead of inserting each send, receive and ghost into a `std::set`. The plan is identical either way, so this selects cost only. The plan is rebuilt at every rebalance, which `auto_maintain` chooses whenever any cell key changed. | `true` |
 | `dense_key_classify` | De-duplicate the interaction list's canonical M2L keys (stage 3 of `build_interaction_list_device`) through one dense table with a slot per key the range guards admit, claimed by each pair in first-occurrence order, instead of a `std::unordered_map` per host thread merged afterwards. Both admit keys in the same order, so the operator columns, every pair's `op_idx` and the fallback pairs are identical either way; this selects cost only. The table has $(L \cdot D) \cdot 65^3$ four-byte slots, where $L$ is `max_depth + 1` if the basis keeps the level (`key_needs_level`) and 1 otherwise, and $D$ is $2 \cdot$ `m2l_key_dd_max` $+ 1$ if it keeps `dd` and 1 otherwise: 3.0 M slots for `CartesianTaylorBasis` at `max_depth` 10, 3.6 M for `LaplaceKernel`. | `true` |
-| `tree_balance_max_level_delta` | Balance the tree at the end of every tree build: refine any leaf more than this many levels shallower than a leaf it touches (by a face, an edge or a corner), to a fixed point. In levels, `>= 1`; `1` is the 2:1 balance, and a value below `1` throws. Refinement creates only occupied children, so every cell stays occupied. Moves the cell set for every basis, at a cost in cells that depends on the distribution (1.10-1.28x on the two-scale test fixture at `1`). Off by default because it does not pay there: at `1` it also raises the M2L pairs refused to the per-pair fallback 1.6-3.5x (362-556 more per run), each about 12x a table pair's cost on SERIAL and 52-109x on HIP. `TreeBuilder::update()` does not balance. | `TREE_BALANCE_OFF` (off) |
+| `tree_balance_max_level_delta` | Balance the tree at the end of every tree build: refine any leaf more than this many levels shallower than a leaf it touches (by a face, an edge or a corner), to a fixed point. In levels, `>= 1`; `1` is the 2:1 balance, and a value below `1` throws. Refinement creates only occupied children, so every cell stays occupied unless `complete_octants` is set; with it, balancing still refines occupied leaves into their occupied children only (see Known Issues). Moves the cell set for every basis, at a cost in cells that depends on the distribution (1.10-1.28x on the two-scale test fixture at `1`). Off by default because it does not pay there: at `1` it also raises the M2L pairs refused to the per-pair fallback 1.6-3.5x (362-556 more per run), each about 12x a table pair's cost on SERIAL and 52-109x on HIP. `TreeBuilder::update()` does not balance. | `TREE_BALANCE_OFF` (off) |
+| `complete_octants` | Emit all eight children of every split cell at every tree build. An empty child is a leaf with zero particles, and is never split further. A particle that moves anywhere inside the root box then still lands in an existing leaf. Empty leaves have zero multipoles, so they change no field value; they only add M2L and P2P pairs (1.75x the leaves on the recorded deforming-sheet trajectory). | `false` |
 
 The multipole far-field is built from the **unsoftened** `1/r` Laplace kernel, so
 it is only accurate where the Plummer `softening` is negligible (separation
@@ -335,15 +336,18 @@ positions from its file by global row and runs one `auto_maintain()` + `solve()`
 The basis is `CartesianTaylorBasis`, order 3 (a compile-time constant), three
 charge components fixed by row from `mt19937(1234)`, U[−1, 1]. Per evaluation
 rank 0 prints a `REPLAY level=… action=… reason=… keys_changed=… strays=…
-max_leaf=… imbalance=… cells=… leaves=… empty_leaves=… ilist_builds=…` line
-from `last_maintenance()`, and `CANOPY_TIMER` lines as `scaling_breakdown` does;
+max_leaf=… imbalance=… cells=… leaves=… empty_leaves=… ilist_builds=…
+m2l_pairs=… p2p_pairs=…` line from `last_maintenance()` (the pair counts are the
+communication plan's directed M2L interaction-list and P2P neighbour-list
+entries, self pairs included, summed over ranks), and `CANOPY_TIMER` lines as `scaling_breakdown` does;
 at the end, `REPLAY_MEDIAN` lines give each key's median over the evaluations.
 The defaults are the configuration the recorded deforming-sheet trajectory
 was measured with:
 
 ```
 maintain_replay [--ncrit 64] [--max-depth 10] [--mac-theta 0.3] [--bbox-tol 0.1]
-                [--quantize-root 0|1 (1)] [--replication-depth 3]
+                [--quantize-root 0|1 (1)] [--complete-octants 0|1 (0)]
+                [--replication-depth 3]
                 [--imbalance-tolerance 0.10] [--softening 0.04]
                 [--near-softening-factor 0] [--m2l-op-count-cap 262144]
                 [--label run] <dir>
@@ -736,6 +740,19 @@ records (`tests/tstLaplaceSolve.hpp:1214-1222`); `crossRankAgreement` and
 
 Reproduce with `scripts/tuolumne/run_ctest_h2.flux prepro hip` and compare the
 two passes' `[multisolve-dev]` lines.
+
+### Tree balancing does not keep complete octants
+
+With both `tree_balance_max_level_delta` and `complete_octants` set, the
+balancing pass at the end of `TreeBuilder::build()` refines through
+`refine_leaves_occupied`, which emits only occupied children. A refined
+occupied leaf then has fewer than eight children, and an empty leaf that the
+pass marks (a shallow empty leaf touching a much deeper leaf) becomes an
+internal cell with no children at all. The tree is then neither complete nor
+safe for the consumers that assume every internal cell has a child. No test or
+configuration combines the two knobs. Found by reading
+(`src/Canopy_TreeBuilder.hpp`, `balance` and `refine_leaves_occupied`) while
+adding `complete_octants` (`tasks/cheap-maintain.md` T2), not by a run.
 
 ### `DownwardSweep.testIdempotentExecution` compares `locals()` with itself on SERIAL
 

@@ -227,14 +227,20 @@ class TreeBuilder
     int _balance_depth_limit;
     TreeBalanceStats _balance_stats;
 
+    //! Emit all eight children of every split cell in build(), an empty one
+    //! as a leaf with global_count 0. FmmConfig::complete_octants.
+    bool _complete_octants;
+
   public:
     // Constructor. tree_balance_max_level_delta: see
     // FmmConfig::tree_balance_max_level_delta; below 1 throws.
+    // complete_octants: see FmmConfig::complete_octants.
     TreeBuilder( MPI_Comm comm, const int ncrit, const int max_depth,
                  const std::array<double, 6> bb_tolerance_factor,
                  const double ncrit_tolerance_factor = 0.1,
                  const bool quantize_root_half_width = false,
-                 const int tree_balance_max_level_delta = TREE_BALANCE_OFF )
+                 const int tree_balance_max_level_delta = TREE_BALANCE_OFF,
+                 const bool complete_octants = false )
         : _ncrit( ncrit )
         , _max_depth( max_depth )
         , _comm( comm )
@@ -244,6 +250,7 @@ class TreeBuilder
         , _balance_max_level_delta( tree_balance_max_level_delta )
         , _balance_max_passes( 8 * ( max_depth + 1 ) )
         , _balance_depth_limit( max_depth )
+        , _complete_octants( complete_octants )
     {
         MPI_Comm_rank( _comm, &_rank );
         MPI_Comm_size( _comm, &_comm_size );
@@ -276,6 +283,7 @@ class TreeBuilder
     double root_half_width() const { return _root_half_width; }
     bool tree_valid() const { return _tree_valid; }
     int balance_max_level_delta() const { return _balance_max_level_delta; }
+    bool complete_octants() const { return _complete_octants; }
     // What the balancing pass of the most recent build() did.
     const TreeBalanceStats& balance_stats() const { return _balance_stats; }
 
@@ -388,6 +396,10 @@ class TreeBuilder
     //   - root_half_width() returns the root cell's half-width
     //   - balance_stats()   reports the balancing pass, which runs last
     //                       unless tree_balance_max_level_delta is off
+    //
+    // With complete_octants, every internal cell has all eight children; an
+    // empty child is a leaf with global_count 0 and is never split. The
+    // balancing pass still refines into occupied children only.
     template <class PositionType>
     void build( PositionType positions, int num_local_particles );
 
@@ -903,9 +915,26 @@ void TreeBuilder<MemorySpace, ExecutionSpace>::build( PositionType positions,
         // 'ncrit' particles in a candidate cell, refine the cell.
         for ( int c = 0; c < num_candidates; ++c )
         {
-            // No particles exist in this cell; do not add it
+            // An empty cell is dropped, or with complete octants kept as an
+            // empty leaf. Only the root can be an empty candidate that is
+            // not the child of a split cell; it is always dropped.
             if ( global_counts[c] == 0 )
+            {
+                if ( _complete_octants && depth > 0 )
+                {
+                    CellInfo empty;
+                    empty.key = cells_to_refine[c].key;
+                    empty.depth = depth;
+                    empty.center[0] = cells_to_refine[c].center[0];
+                    empty.center[1] = cells_to_refine[c].center[1];
+                    empty.center[2] = cells_to_refine[c].center[2];
+                    empty.half_width = cells_to_refine[c].half_width;
+                    empty.global_count = 0;
+                    empty.is_leaf = true;
+                    _cells.push_back( empty );
+                }
                 continue;
+            }
 
             // Get info for this cell
             CellInfo ci;

@@ -27,6 +27,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace Test
@@ -612,6 +613,271 @@ void testMortonDepthLimit()
 }
 
 //---------------------------------------------------------------------------//
+// T2 of tasks/cheap-maintain.md: complete octants.
+//---------------------------------------------------------------------------//
+namespace CompleteOctantsTest
+{
+using builder_type = TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE>;
+using TreeBuilderTest::AoSoA_t;
+
+// The two draws both tests build on: the clustered uniform draw at 2000 per
+// rank, ncrit 32, and T1's two-scale draw (1200 in total), ncrit 8. Each
+// returns the local particle count.
+int draw( int which, AoSoA_t& particles, int rank, int nprocs )
+{
+    using namespace TreeBuilderTest;
+    if ( which == 0 )
+    {
+        generate_test_particles( particles, 2000, rank );
+        return 2000;
+    }
+    return generate_two_scale_positions( particles, rank, nprocs );
+}
+int draw_ncrit( int which ) { return which == 0 ? 32 : 8; }
+const std::array<double, 6> draw_tol{ 0.1, 0.1, 0.1, 0.1, 0.1, 0.1 };
+} // namespace CompleteOctantsTest
+
+// With complete_octants: every internal cell has exactly its 8 children,
+// every non-root cell's parent is internal, the leaves' cubes tile the root
+// cube (volumes sum to it, and a root descent reaches a containing leaf for
+// 1e4 random points in the root cube), leaf counts sum to the global
+// particle count, every particle sits in a leaf, and empty leaves exist.
+void testCompleteOctantsTile()
+{
+    using namespace TreeBuilderTest;
+    using namespace CompleteOctantsTest;
+
+    int rank, nprocs;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+
+    for ( int which = 0; which < 2; ++which )
+    {
+        AoSoA_t particles( "particles", 0 );
+        const int n = draw( which, particles, rank, nprocs );
+        auto positions = Cabana::slice<Position>( particles );
+
+        builder_type builder( MPI_COMM_WORLD, draw_ncrit( which ), 10,
+                              draw_tol, 0.1, false, TREE_BALANCE_OFF, true );
+        EXPECT_TRUE( builder.complete_octants() );
+        builder.build( positions, n );
+        const auto& cells = builder.cells();
+
+        std::unordered_map<MortonKey, int> lookup;
+        for ( int i = 0; i < static_cast<int>( cells.size() ); ++i )
+            lookup[cells[i].key] = i;
+        ASSERT_EQ( lookup.size(), cells.size() ) << "draw " << which;
+        ASSERT_EQ( lookup.count( ROOT_KEY ), 1u ) << "draw " << which;
+
+        int max_d = 0;
+        for ( const auto& c : cells )
+            max_d = std::max( max_d, c.depth );
+
+        long long n_global = 0;
+        int n_empty = 0, n_internal = 0, bad_children = 0, bad_parent = 0;
+        uint64_t vol_units = 0; // leaf volumes in units of a depth-max_d cube
+        double vol = 0.0;
+        for ( const auto& c : cells )
+        {
+            if ( c.key != ROOT_KEY )
+            {
+                auto p = lookup.find( parent_key( c.key ) );
+                if ( p == lookup.end() || cells[p->second].is_leaf )
+                    ++bad_parent;
+            }
+            if ( c.is_leaf )
+            {
+                n_global += c.global_count;
+                n_empty += ( c.global_count == 0 );
+                vol_units += uint64_t( 1 ) << ( 3 * ( max_d - c.depth ) );
+                vol += 8.0 * c.half_width * c.half_width * c.half_width;
+            }
+            else
+            {
+                ++n_internal;
+                int nchild = 0;
+                for ( int oct = 0; oct < 8; ++oct )
+                    nchild += static_cast<int>(
+                        lookup.count( child_key( c.key, oct ) ) );
+                bad_children += ( nchild != 8 );
+            }
+        }
+        const double root_hw = builder.root_half_width();
+        const double root_vol = 8.0 * root_hw * root_hw * root_hw;
+
+        long long n_local = n, n_expect = 0;
+        MPI_Allreduce( &n_local, &n_expect, 1, MPI_LONG_LONG, MPI_SUM,
+                       MPI_COMM_WORLD );
+
+        EXPECT_GT( n_internal, 0 ) << "draw " << which;
+        EXPECT_EQ( bad_children, 0 ) << "draw " << which;
+        EXPECT_EQ( bad_parent, 0 ) << "draw " << which;
+        EXPECT_EQ( vol_units, uint64_t( 1 ) << ( 3 * max_d ) )
+            << "draw " << which;
+        EXPECT_NEAR( vol / root_vol, 1.0, 1e-12 ) << "draw " << which;
+        EXPECT_EQ( n_global, n_expect ) << "draw " << which;
+        EXPECT_GT( n_empty, 0 ) << "draw " << which;
+
+        auto h_keys = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace(), builder.particle_keys() );
+        EXPECT_EQ( count_particles_in_leaves( cells, h_keys, n ), 0 )
+            << "draw " << which;
+
+        // Descent from the root, by build()'s octant rule, for points drawn
+        // the same on every rank.
+        const auto& root = cells[lookup.at( ROOT_KEY )];
+        std::mt19937 gen( 2024 + which );
+        std::uniform_real_distribution<double> u( -1.0, 1.0 );
+        int missing = 0, outside = 0;
+        for ( int s = 0; s < 10000; ++s )
+        {
+            double p[3];
+            for ( int d = 0; d < 3; ++d )
+                p[d] = root.center[d] + u( gen ) * root_hw;
+            int idx = lookup.at( ROOT_KEY );
+            while ( !cells[idx].is_leaf )
+            {
+                const auto& c = cells[idx];
+                const int oct = builder_type::which_octant(
+                    p[0], p[1], p[2], c.center[0], c.center[1], c.center[2] );
+                auto it = lookup.find( child_key( c.key, oct ) );
+                if ( it == lookup.end() )
+                {
+                    idx = -1;
+                    break;
+                }
+                idx = it->second;
+            }
+            if ( idx < 0 )
+            {
+                ++missing;
+                continue;
+            }
+            const auto& leaf = cells[idx];
+            for ( int d = 0; d < 3; ++d )
+                if ( std::abs( p[d] - leaf.center[d] ) > leaf.half_width )
+                {
+                    ++outside;
+                    break;
+                }
+        }
+        EXPECT_EQ( missing, 0 ) << "draw " << which;
+        EXPECT_EQ( outside, 0 ) << "draw " << which;
+
+        if ( rank == 0 )
+            std::printf( "[t2-tile] draw %d np %d: cells %zu internal %d "
+                         "leaves %d empty %d max_depth %d\n",
+                         which, nprocs, cells.size(), n_internal,
+                         static_cast<int>( cells.size() ) - n_internal,
+                         n_empty, max_d );
+    }
+    std::fflush( stdout );
+}
+
+// The off direction. Without complete_octants the cell list is today's: a
+// builder with the parameter omitted gives a list identical (key, order,
+// every field) to one with explicit false, and the same particle keys. The
+// complete tree's occupied cells are the incomplete tree's cells key for
+// key with identical fields; each of its other cells is an empty leaf whose
+// parent is internal in the incomplete tree. Particles sit in the same
+// leaves in both.
+void testCompleteOctantsOffDirection()
+{
+    using namespace TreeBuilderTest;
+    using namespace CompleteOctantsTest;
+
+    int rank, nprocs;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+
+    const auto same_cell = []( const CellInfo& a, const CellInfo& b )
+    {
+        return a.key == b.key && a.depth == b.depth &&
+               a.is_leaf == b.is_leaf && a.global_count == b.global_count &&
+               a.half_width == b.half_width && a.center[0] == b.center[0] &&
+               a.center[1] == b.center[1] && a.center[2] == b.center[2];
+    };
+
+    for ( int which = 0; which < 2; ++which )
+    {
+        AoSoA_t particles( "particles", 0 );
+        const int n = draw( which, particles, rank, nprocs );
+        auto positions = Cabana::slice<Position>( particles );
+        const int ncrit = draw_ncrit( which );
+
+        builder_type omitted( MPI_COMM_WORLD, ncrit, 10, draw_tol, 0.1 );
+        builder_type off( MPI_COMM_WORLD, ncrit, 10, draw_tol, 0.1, false,
+                          TREE_BALANCE_OFF, false );
+        builder_type on( MPI_COMM_WORLD, ncrit, 10, draw_tol, 0.1, false,
+                         TREE_BALANCE_OFF, true );
+        EXPECT_FALSE( omitted.complete_octants() );
+        omitted.build( positions, n );
+        off.build( positions, n );
+        on.build( positions, n );
+
+        const auto& co = omitted.cells();
+        const auto& cf = off.cells();
+        const auto& cn = on.cells();
+
+        ASSERT_EQ( co.size(), cf.size() ) << "draw " << which;
+        int differ = 0;
+        for ( std::size_t i = 0; i < co.size(); ++i )
+            differ += !same_cell( co[i], cf[i] );
+        EXPECT_EQ( differ, 0 ) << "draw " << which;
+
+        std::unordered_map<MortonKey, int> off_lookup;
+        for ( int i = 0; i < static_cast<int>( cf.size() ); ++i )
+        {
+            off_lookup[cf[i].key] = i;
+            EXPECT_GT( cf[i].global_count, 0 )
+                << "draw " << which << ": empty cell without complete_octants";
+        }
+
+        int occupied = 0, occupied_differ = 0, bad_empty = 0;
+        for ( const auto& c : cn )
+        {
+            if ( c.global_count > 0 )
+            {
+                ++occupied;
+                auto it = off_lookup.find( c.key );
+                if ( it == off_lookup.end() || !same_cell( c, cf[it->second] ) )
+                    ++occupied_differ;
+                continue;
+            }
+            auto p = off_lookup.find( parent_key( c.key ) );
+            if ( !c.is_leaf || c.key == ROOT_KEY || p == off_lookup.end() ||
+                 cf[p->second].is_leaf || off_lookup.count( c.key ) )
+                ++bad_empty;
+        }
+        EXPECT_EQ( occupied, static_cast<int>( cf.size() ) ) << "draw " << which;
+        EXPECT_EQ( occupied_differ, 0 ) << "draw " << which;
+        EXPECT_EQ( bad_empty, 0 ) << "draw " << which;
+        EXPECT_GT( cn.size(), cf.size() ) << "draw " << which;
+
+        auto k_omitted = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace(), omitted.particle_keys() );
+        auto k_off = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace(), off.particle_keys() );
+        auto k_on = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace(), on.particle_keys() );
+        int key_differ_off = 0, key_differ_on = 0;
+        for ( int i = 0; i < n; ++i )
+        {
+            key_differ_off += ( k_omitted( i ) != k_off( i ) );
+            key_differ_on += ( k_off( i ) != k_on( i ) );
+        }
+        EXPECT_EQ( key_differ_off, 0 ) << "draw " << which;
+        EXPECT_EQ( key_differ_on, 0 ) << "draw " << which;
+
+        if ( rank == 0 )
+            std::printf( "[t2-off] draw %d np %d: cells off %zu on %zu "
+                         "(occupied %d)\n",
+                         which, nprocs, cf.size(), cn.size(), occupied );
+    }
+    std::fflush( stdout );
+}
+
+//---------------------------------------------------------------------------//
 // RUN TESTS
 //---------------------------------------------------------------------------//
 
@@ -631,6 +897,10 @@ TEST( TreeBuilder, balancePassBoundAndDepthReport ) { testBalancePassBoundAndDep
 TEST( TreeBuilder, depthHeadroom ) { testDepthHeadroom(); }
 
 TEST( TreeBuilder, mortonDepthLimit ) { testMortonDepthLimit(); }
+
+TEST( TreeBuilder, completeOctantsTile ) { testCompleteOctantsTile(); }
+
+TEST( TreeBuilder, completeOctantsOffDirection ) { testCompleteOctantsOffDirection(); }
 
 //---------------------------------------------------------------------------//
 

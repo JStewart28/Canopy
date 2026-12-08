@@ -258,9 +258,11 @@ inline void testMultiStepGravity(
     //   CANOPY_MULTISOLVE_PROBE says, and every step's field_err must be
     //   below it (dimensionless). This is the far-field gate for a site whose
     //   trajectory deviation is dominated by close-encounter dynamics.
+    // complete_octants: FmmConfig::complete_octants; when set, setup() must
+    //   report at least one empty leaf.
     bool clustered = false, double mac_theta_override = 0.0,
     long long* out_max_fallback_total = nullptr,
-    double probe_field_tol = 0.0 )
+    double probe_field_tol = 0.0, bool complete_octants = false )
 {
     using namespace MultiSolveTest;
 
@@ -430,9 +432,13 @@ inline void testMultiStepGravity(
     cfg.imbalance_tolerance = 0.05;
     cfg.mac_theta = mac_theta_used;
     cfg.softening = 0.0;
+    cfg.complete_octants = complete_octants;
     Solver_t solver( MPI_COMM_WORLD, cfg );
     solver.template setup<Position, Charge>( particles,
                                              num_particles_per_rank );
+    if ( complete_octants )
+        EXPECT_GT( solver.last_maintenance().num_empty_leaves, 0 )
+            << case_label << ": complete_octants built no empty leaf";
 
     int action_counts[3] = { 0, 0, 0 }; // [Migrate, Rebalance, Rebuild]
     long long max_fallback_total = 0;   // max across solves of (sum across ranks)
@@ -1109,6 +1115,38 @@ TEST( MultiSolve, AutoMaintain )
                           // (np 5) / 6.182e-4 (np 5) -- the same trajectory
                           // as IntermediateMotion_Rebalance at every np.
                           /*pos_tol=*/4.5e-4, /*vel_tol=*/1.3e-3, counts );
+
+    int rank;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    if ( rank == 0 )
+    {
+        const int total = counts[0] + counts[1] + counts[2];
+        EXPECT_GT( total, 0 ) << "auto_maintain was never called";
+    }
+}
+
+//---------------------------------------------------------------------------//
+// Test 4a: AutoMaintain's run and bounds with FmmConfig::complete_octants:
+// every tree carries zero-particle leaves, which every stage downstream of
+// TreeBuilder::build() must handle. Empty leaves have zero multipoles, so the
+// field and the trajectory differ from AutoMaintain's only through the
+// changed M2L/P2P pair set.
+//---------------------------------------------------------------------------//
+TEST( MultiSolve, AutoMaintain_CompleteOctants )
+{
+    int counts[3] = { 0, 0, 0 };
+    testMultiStepGravity( MultiSolveTest::Mode::Auto,
+                          /*case=*/"AutoMaintain_CompleteOctants",
+                          /*npp=*/200, /*nsteps=*/5,
+                          /*dt=*/1.0e-3, /*drift_multiplier=*/5.0,
+                          /*ncrit=*/16, /*max_depth=*/6,
+                          /*tree_tol=*/0.1, /*repl_depth=*/2,
+                          // AutoMaintain's bounds.
+                          /*pos_tol=*/4.5e-4, /*vel_tol=*/1.3e-3, counts,
+                          /*clustered=*/false, /*mac_theta_override=*/0.0,
+                          /*out_max_fallback_total=*/nullptr,
+                          /*probe_field_tol=*/0.0,
+                          /*complete_octants=*/true );
 
     int rank;
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );

@@ -152,10 +152,18 @@ struct FmmConfig
     // than this many levels shallower than a leaf it touches (by a face, an
     // edge or a corner), to a fixed point. In levels, >= 1; 1 is the 2:1
     // balance. Refinement creates only occupied children, so every cell
-    // stays occupied. A value below 1 is rejected by TreeBuilder's
-    // constructor. The default, TREE_BALANCE_OFF, never refines and keeps
+    // stays occupied unless complete_octants is set. A value below 1 is
+    // rejected by TreeBuilder's constructor. The default, TREE_BALANCE_OFF, never refines and keeps
     // today's tree bit for bit. Not applied by TreeBuilder::update().
     int tree_balance_max_level_delta = TREE_BALANCE_OFF;
+
+    // Emit all eight children of every split cell at every tree build: an
+    // empty child is a leaf with zero particles (zero multipole), never split
+    // further. A particle that moves anywhere inside the root box then still
+    // lands in an existing leaf. Empty leaves add M2L and P2P pairs (work,
+    // not accuracy). Off by default, which keeps today's tree bit for bit.
+    // The balancing pass above refines into occupied children only.
+    bool complete_octants = false;
 };
 
 // ============================================================================
@@ -273,7 +281,7 @@ class Solver
                                            cfg.ymin_tol, cfg.ymax_tol,
                                            cfg.zmin_tol, cfg.zmax_tol },
                     cfg.ncrit_tol, cfg.quantize_root_half_width,
-                    cfg.tree_balance_max_level_delta )
+                    cfg.tree_balance_max_level_delta, cfg.complete_octants )
         , _partitioner( comm, cfg.replication_depth, cfg.imbalance_tolerance )
         , _comm_plan( comm, cfg.mac_theta )
         , _upward( comm )

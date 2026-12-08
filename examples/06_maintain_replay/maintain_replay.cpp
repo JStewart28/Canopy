@@ -32,7 +32,11 @@
 //   REPLAY_SETUP level=<l> ...                     (the setup() report)
 //   REPLAY level=<l> action=<a> reason=<r> keys_changed=<k> strays=<s>
 //          max_leaf=<m> imbalance=<i> cells=<c> leaves=<n> empty_leaves=<e>
-//          ilist_builds=<b>                         (one per auto_maintain)
+//          ilist_builds=<b> m2l_pairs=<p> p2p_pairs=<q>
+//                                                   (one per auto_maintain)
+// m2l_pairs and p2p_pairs are the directed (target, source) pairs of the
+// communication plan, summed over ranks: the M2L interaction lists and the
+// P2P neighbour lists (self pairs included).
 //   CANOPY_TIMER <ctx> key=<k> min_s=<> max_s=<> mean_s=<>
 //   REPLAY_MEDIAN <ctx> key=<k> n=<> median_mean_s=<> median_max_s=<>
 // The timer lines carry, per call, every key the profiling build
@@ -287,6 +291,7 @@ static void print_usage( const char* prog )
         "  --bbox-tol X               all six bounding-box tolerances "
         "(default 0.1)\n"
         "  --quantize-root 0|1        quantize_root_half_width (default 1)\n"
+        "  --complete-octants 0|1     complete_octants (default 0)\n"
         "  --replication-depth R      (default 3)\n"
         "  --imbalance-tolerance X    ParMETIS imbalance (default 0.10)\n"
         "  --softening E              Plummer softening length "
@@ -328,6 +333,7 @@ int main( int argc, char* argv[] )
             OPT_MAC_THETA,
             OPT_BBOX_TOL,
             OPT_QUANTIZE,
+            OPT_COMPLETE,
             OPT_REPL_DEPTH,
             OPT_IMBALANCE,
             OPT_SOFTENING,
@@ -342,6 +348,7 @@ int main( int argc, char* argv[] )
             { "mac-theta", required_argument, nullptr, OPT_MAC_THETA },
             { "bbox-tol", required_argument, nullptr, OPT_BBOX_TOL },
             { "quantize-root", required_argument, nullptr, OPT_QUANTIZE },
+            { "complete-octants", required_argument, nullptr, OPT_COMPLETE },
             { "replication-depth", required_argument, nullptr, OPT_REPL_DEPTH },
             { "imbalance-tolerance", required_argument, nullptr,
               OPT_IMBALANCE },
@@ -365,6 +372,9 @@ int main( int argc, char* argv[] )
             case OPT_BBOX_TOL: bbox_tol = std::atof( optarg ); break;
             case OPT_QUANTIZE:
                 cfg.quantize_root_half_width = std::atoi( optarg ) != 0;
+                break;
+            case OPT_COMPLETE:
+                cfg.complete_octants = std::atoi( optarg ) != 0;
                 break;
             case OPT_REPL_DEPTH:
                 cfg.replication_depth = std::atoi( optarg );
@@ -411,7 +421,8 @@ int main( int argc, char* argv[] )
                 "REPLAY_CONFIG run=%s np=%d N=%lld levels=%zu first=%d "
                 "last=%d dir=%s basis=cartesian_taylor P=%d ncomps=%d "
                 "ncrit=%d max_depth=%d theta=%g bbox_tol=%g "
-                "quantize_root=%d tree_balance=off replication_depth=%d "
+                "quantize_root=%d complete_octants=%d tree_balance=off "
+                "replication_depth=%d "
                 "imbalance_tolerance=%g softening=%g "
                 "near_softening_factor=%g m2l_op_count_cap=%d "
                 "exec_space=%s\n",
@@ -419,7 +430,7 @@ int main( int argc, char* argv[] )
                 levels.front().first, levels.back().first, dir.c_str(),
                 P_ORDER, N_COMPS, cfg.ncrit, cfg.max_depth, cfg.mac_theta,
                 bbox_tol, int( cfg.quantize_root_half_width ),
-                cfg.replication_depth, cfg.imbalance_tolerance, cfg.softening,
+                int( cfg.complete_octants ), cfg.replication_depth, cfg.imbalance_tolerance, cfg.softening,
                 cfg.near_softening_factor, cfg.m2l_op_count_cap,
                 ExecutionSpace::name() );
             std::fflush( stdout );
@@ -473,18 +484,29 @@ int main( int argc, char* argv[] )
         auto solve = [&]() {
             solver.template solve<Position, Charge>( particles, true );
         };
+        // Collective: every rank calls it.
         auto print_report = [&]( const char* tag, int level ) {
             const Report& r = solver.last_maintenance();
             const int ilb = solver.downward().interaction_list_build_count();
+            long long pairs[2] = { 0, 0 }; // M2L, P2P
+            for ( const auto& kv :
+                  solver.comm_plan().m2l_plan().interaction_lists )
+                pairs[0] += static_cast<long long>( kv.second.size() );
+            for ( const auto& kv : solver.comm_plan().p2p_plan().neighbor_lists )
+                pairs[1] += static_cast<long long>( kv.second.size() );
+            long long g_pairs[2] = { 0, 0 };
+            MPI_Reduce( pairs, g_pairs, 2, MPI_LONG_LONG, MPI_SUM, 0, comm );
             if ( rank == 0 )
             {
                 std::printf( "%s level=%d action=%s reason=%s keys_changed=%lld "
                              "strays=%lld max_leaf=%d imbalance=%.4f cells=%d "
-                             "leaves=%d empty_leaves=%d ilist_builds=%d\n",
+                             "leaves=%d empty_leaves=%d ilist_builds=%d "
+                             "m2l_pairs=%lld p2p_pairs=%lld\n",
                              tag, level, action_name( r.action ),
                              reason_name( r.reason ), r.keys_changed, r.strays,
                              r.max_leaf_count, r.rank_imbalance, r.num_cells,
-                             r.num_leaves, r.num_empty_leaves, ilb );
+                             r.num_leaves, r.num_empty_leaves, ilb, g_pairs[0],
+                             g_pairs[1] );
                 std::fflush( stdout );
             }
         };
