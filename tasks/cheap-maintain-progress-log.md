@@ -1719,3 +1719,100 @@ without `spack env activate`, which is blocked in the loop, as in T2–T5.
     Out of scope).
 - T6: on `dense/`, launch 5 saw no `OutsideLiveSet` and no Rebalance in 12
   evaluations, so R8's lag did not show over this window.
+
+## T5b review
+
+**Verdict:** Passed
+**Reviewed:** `8605f47^..e81b828`
+**Evidence:** implementing session's jobs, output read.
+
+- `f3pnVPqfPwmZ` (`scripts/tuolumne/run_ctest_cheap_t5b_serial.flux`, output
+  `build-tuolumne/canopy-ctest-cheap-t5b-serial.f3pnVPqfPwmZ.log`, kept
+  `ctest-cheap-t5b-serial.f3pnVPqfPwmZ.LastTest.log`): COMPLETED, rc 0, queue
+  wait under 1 s, run time 3.9 min. Echoes HEAD `e81b828`; the three binaries
+  are newer than every source file they compile. 18/18
+  `^Canopy_Test_(CommunicationPlan|MultiSolve|DownwardSweep)_MPI_SERIAL_np_[1-6]$`
+  passed. Each of `liveSetHalo`, `liveSetKeepsOccupiedPairs`,
+  `liveSetIndexedMatchesLegacy`, `occupiedOutsideLive`,
+  `AutoAdmissible_NearOccupied`, `OutsideLiveSet_Rebalances` and
+  `RefuseNearOccupiedWithoutCompleteOctants` is OK on all 21 rank instances,
+  with no FAILED line in the log.
+- `f3pnXSy1iqGs` (`run_ctest_cheap_t5b_hip.flux`, output
+  `build-tuolumne/canopy-ctest-cheap-t5b-hip.f3pnXSy1iqGs.log`, kept
+  `ctest-cheap-t5b-hip.f3pnXSy1iqGs.LastTest.log`): COMPLETED, rc 0, queue
+  wait under 1 s, run time 2.5 min, HEAD `e81b828`; 12/12 HIP np 1–4 passed,
+  each new case OK on all 10 rank instances.
+- `f3pnNapk2jU3` (`run_maintain_replay_live.flux`, all five launches, output
+  `build-tuolumne/maintain_replay/canopy-maintain-replay-live.f3pnNapk2jU3.log`
+  and the five per-launch logs): COMPLETED, rc 0, queue wait 1 s, run time
+  4.0 min, HEAD `ca3efdd`. The two later code commits touch only
+  `tests/tstMultiSolve.hpp`, so the binary is current. Every launch is rc 0.
+  Launches 1 and 2 give level-2001 pairs 8,025,660 / 4,401,415 and
+  24,867,632 / 21,690,419, equal to `## T2`. Launch 3 gives 24,247,900 /
+  20,280,660 with `pruned_leaves=163`. Launch 5 is 12 × Migrate / None, with
+  `strays` 0, `outside_live` 0 and `ilist_builds` 1 throughout.
+
+Both directions, from the `[t5b-*]` lines, which are identical on the two
+backends except for HIP's round-off in the gradient comparisons. On the
+pruning side, `liveSetHalo` matches the brute force with 1, 3, 2, 6, 4 and 3
+pruned leaves. NearOccupied's occupied-pair sets equal the incomplete tree's
+(M2L and P2P, every rank count), and no NearOccupied pair names a pruned cell.
+After the move, `OutsideLiveSet_Rebalances` gives action 1 / reason 6
+(Rebalance / `OutsideLiveSet`) with `occupied_outside_live` 1. On the off side,
+the `All` plan names pruned cells in 99–1,532 pairs, and the same move under
+`All` gives Migrate / None / 0 on a tree of equal cell count. The first-solve
+NearOccupied-against-`All` difference is 0 on SERIAL and at most 1.6e-15 on
+HIP (bound 1e-12). The two-blob draw prunes 43–80 leaves. The Met. paragraph
+agrees with every output.
+
+Reading:
+- `compute_live_set` runs inside `build()` after the cell-map fill, from the
+  replicated cell list and global counts, with no collective. It marks each
+  touching (occupied, empty) pair from whichever side `for_each_touching_leaf`
+  starts, which covers every touching pair from its deeper side, then marks
+  parents deepest first.
+- Both traversals apply the mask at the same three push sites (the self-pair
+  children loop and both split loops). Removing a non-live cell removes only
+  pairs naming it or an all-empty subtree below it, so occupied-pair decisions
+  are untouched. `liveSetKeepsOccupiedPairs` confirms this.
+- `for_each_touching_leaf` is `balance()`'s walk unchanged. `nb.depth` equals
+  the walk's `d`, so `balance()`'s marked set is the same.
+- All three plan-reuse paths check before reusing: `migrate()`
+  (`src/Canopy_Solver.hpp:513-517`), the `ExactTopology` stable path
+  (`:694-697`) and `_auto_maintain_admissible` (`:875-877`, before
+  `redistribute` at `:881`). Each check reads only replicated cells and global
+  counts, so every rank takes the same branch, and `_fill_report`'s collective
+  is reached on every path.
+- Every touched file is in **Fill in** or is a criterion run script, as in
+  T1–T5. `tests/CMakeLists.txt` is untouched. The README rows and the replay
+  flag agree with the code. No history-narrating comment was added.
+- **Removes** is nothing. The diff made nothing dead: `balance()`'s inline walk
+  became `for_each_touching_leaf`, which both callers use. `AutoAdmissible`'s
+  and `testIndexedMatchesLegacy`'s lambdas became `printAdmissibleTrace`,
+  `expectKeptArm` and `expectSamePlan`, each with callers. The prompt file
+  `tasks/cheap-maintain_T5b.md` is gone.
+
+Mechanical pass (`review_checks.py`):
+- K4 (10) and M3 (6) are host mirrors and MPI collectives on `std::vector`
+  host buffers in the new test code. Dismissed.
+- S2 (2) are prose lines of `auto_maintain`'s header comment. Dismissed.
+- `-Wall -Wextra` syntax-only compiles of `tstCommunicationPlan_SERIAL.cpp`
+  and `tstMultiSolve_SERIAL.cpp` (host pass) give four warnings, at
+  `Canopy_CommunicationPlan.hpp:1568`, `Canopy_DownwardSweep.hpp:3411` and
+  `Canopy_TreeBuilder.hpp:312` and `:544`. None is on a line T5b changed.
+
+1. [nit] `scripts/tuolumne/run_maintain_replay_live.flux`,
+   `run_ctest_cheap_t5b_serial.flux`, `run_ctest_cheap_t5b_hip.flux`: no
+   `SPDX-License-Identifier` line. The Conventions row on new-file headers
+   applies, but every earlier cheap-maintain job script lacks one too, and the
+   T1–T5 reviews accepted them. Accepted. The sweep can settle whether job
+   scripts fall under that row.
+2. [follow-up] No test checks the field after a kept Migrate while leaves are
+   pruned. `AutoAdmissible_NearOccupied`'s fixture prunes nothing (decision B
+   accepted that), and `OutsideLiveSet_Rebalances` compares only the first
+   solve. R7's wrong-field-after-Migrate case is therefore not tested with
+   pruning present. T6 step 3 compares a solve under the kept
+   AdmissibleTopology / NearOccupied path (163 pruned leaves on `dense/`)
+   against `ExactTopology`, which covers it at replay scale.
+
+**Affects:** none
