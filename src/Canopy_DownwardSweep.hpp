@@ -110,6 +110,14 @@ decode_morton( MortonKey k, int& d, int& ix, int& iy, int& iz )
 //   KernelType - e.g. LaplaceKernel<double, P, NComps>
 // ============================================================================
 
+// Whether the tree's cell list, ownership or communication plan changed
+// since the previous DownwardSweep::setup(). See setup().
+enum class TopologyChange
+{
+    None,
+    Changed
+};
+
 template <class MemorySpace, class ExecutionSpace, class KernelType>
 class DownwardSweep
 {
@@ -230,10 +238,17 @@ class DownwardSweep
     // We take the UpwardSweep by reference so we can reuse its cell
     // view, key lookup, particle-cell index, and A-table. This avoids
     // duplicating host metadata.
+    //
+    // topology: Changed drops the device interaction list and marks it
+    // dirty, so the next execute() rebuilds it. None keeps the list and its
+    // dirty flag as they are; pass it only when the cell list (keys and
+    // order), every cell's owner and the communication plan are those the
+    // list was built against. Both refresh the per-depth cell lists, the
+    // particle-cell index and the local-coefficient storage.
     // -----------------------------------------------------------------------
     void setup( const UpwardSweep<MemorySpace, ExecutionSpace, KernelType>&
                     upward_sweep,
-                int num_local_particles );
+                int num_local_particles, TopologyChange topology );
 
     // -----------------------------------------------------------------------
     // allocate_potential / allocate_gradient — helper to size outputs.
@@ -288,8 +303,8 @@ class DownwardSweep
     // the tree topology or communication plan changes — e.g. after
     // TreeBuilder::build() that adds/removes cells, after
     // TreePartitioner::repartition(), or after CommunicationPlan::build().
-    // setup() does this implicitly, so callers that already re-run setup()
-    // do not need to call this directly.
+    // setup( ..., TopologyChange::Changed ) does this too;
+    // setup( ..., TopologyChange::None ) leaves the flag as it is.
     // -----------------------------------------------------------------------
     void invalidate_interaction_list() { _interaction_list_dirty = true; }
 
@@ -975,7 +990,9 @@ class DownwardSweep
                          KernelType>::coeff_view_type _m2l_multipoles_view;
 
     // Caching: build_interaction_list_device early-returns when this is
-    // false. setup() and invalidate_interaction_list() set it to true; the
+    // false. setup( ..., TopologyChange::Changed ),
+    // invalidate_interaction_list() and the setters of operator inputs set it
+    // to true; the
     // builder clears it at the end of a successful rebuild.
     bool _interaction_list_dirty = true;
 
@@ -1509,7 +1526,7 @@ class DownwardSweep
 template <class MemorySpace, class ExecutionSpace, class KernelType>
 void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::setup(
     const UpwardSweep<MemorySpace, ExecutionSpace, KernelType>& upward_sweep,
-    int num_local_particles )
+    int num_local_particles, TopologyChange topology )
 {
     _num_local_particles = num_local_particles;
 
@@ -1609,10 +1626,14 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::setup(
     // See UpwardSweep modification below.
     _particle_cell_idx = upward_sweep.particle_cell_idx();
 
-    // Invalidate the cached M2L interaction list so the next execute()
-    // rebuilds it against the current tree. Without this, a re-setup
-    // after a tree-topology change would silently reuse stale cell
-    // indices from the previous tree.
+    // TopologyChange::None keeps the device interaction list: it is built
+    // from cell indices, depths, owners and the communication plan, none of
+    // which changed, and reads no particle data.
+    if ( topology == TopologyChange::None )
+        return;
+
+    // TopologyChange::Changed drops the device interaction list and marks it
+    // dirty, so the next execute() rebuilds it against the current tree.
     //
     // _m2l_op_cache IS DELIBERATELY NOT CLEARED HERE. Everything dropped
     // below is indexed by cell index or by this tree's op_idx and is

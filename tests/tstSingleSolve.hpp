@@ -157,7 +157,8 @@ void testFullSolve( bool compute_gradient, int num_particles_per_rank,
     // Step 7: setup sweeps and P2P
     upward.setup( builder.cells(), partitioner.cell_owner_map(),
                   builder.particle_keys(), num_local );
-    downward.setup( upward, num_local );
+    downward.setup( upward, num_local,
+        TopologyChange::Changed );
     p2p.setup( builder, partitioner, comm_plan );
 
     // -----------------------------------------------------------------------

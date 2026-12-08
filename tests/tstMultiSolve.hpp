@@ -28,6 +28,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace Test
@@ -1062,6 +1063,284 @@ TEST( MultiSolve, StableTree_Migrate )
                           // derived 9.64e-6 / 1.97e-1; measured 3.367e-9
                           // (np 6) / 9.364e-6 (np 5).
                           /*pos_tol=*/6.8e-9, /*vel_tol=*/1.9e-5 );
+}
+
+//---------------------------------------------------------------------------//
+// StableTree_Migrate_KeepsInteractionList: StableTree_Migrate's configuration
+// run by two solvers in lockstep on the same particles. "kept" runs as is:
+// every migrate() takes the stable path and keeps the device interaction list,
+// so interaction_list_build_count() stays at its first-solve value. "twin" has
+// its list forced dirty after every migrate(), so it rebuilds at every solve.
+// The final positions, velocities and the gradient of one more solve must
+// match bit for bit on Kokkos::Serial, and within StableTree_Migrate's
+// pos_tol / vel_tol (relative, as testMultiStepGravity's max_pos_rel /
+// max_vel_rel) elsewhere. A rebalance() of "kept" then raises its count by
+// exactly one.
+//---------------------------------------------------------------------------//
+inline void testKeptInteractionListTwin()
+{
+    using namespace MultiSolveTest;
+
+    using DataTypes = Cabana::MemberTypes<double[3], double[1], double[3], int>;
+    using AoSoA_t = Cabana::AoSoA<DataTypes, TEST_MEMSPACE>;
+    using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
+    using Solver_t =
+        Solver<TEST_MEMSPACE, TEST_EXECSPACE, double, P_ORDER, /*NComps=*/1>;
+
+    // StableTree_Migrate's arguments and bounds.
+    const int npp = 200;
+    const int num_steps = 5;
+    const double dt = 1.0e-4;
+    const double drift = 1.0;
+    const double pos_tol = 6.8e-9;
+    const double vel_tol = 1.9e-5;
+
+    int rank, nprocs;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+
+    bool bitwise = false;
+#ifdef KOKKOS_ENABLE_SERIAL
+    bitwise = std::is_same<TEST_EXECSPACE, Kokkos::Serial>::value;
+#endif
+
+    // Same draw as testMultiStepGravity's unclustered particles.
+    AoSoA_ht particles_h( "particles_h", npp );
+    {
+        auto hp = Cabana::slice<Position>( particles_h );
+        auto hq = Cabana::slice<Charge>( particles_h );
+        auto hv = Cabana::slice<Velocity>( particles_h );
+        auto hid = Cabana::slice<GlobalId>( particles_h );
+        std::mt19937 gen( 42 + rank * 7919 );
+        std::uniform_real_distribution<double> pos_dist( 0.1, 0.9 );
+        std::uniform_real_distribution<double> q_dist( 0.5, 1.5 );
+        std::uniform_real_distribution<double> v_dist( -0.05, 0.05 );
+        for ( int i = 0; i < npp; i++ )
+        {
+            hp( i, 0 ) = pos_dist( gen );
+            hp( i, 1 ) = pos_dist( gen );
+            hp( i, 2 ) = pos_dist( gen );
+            hq( i, 0 ) = q_dist( gen );
+            hv( i, 0 ) = v_dist( gen );
+            hv( i, 1 ) = v_dist( gen );
+            hv( i, 2 ) = v_dist( gen );
+            hid( i ) = rank * npp + i;
+        }
+    }
+    AoSoA_t pk( "particles_kept", npp );
+    AoSoA_t pt( "particles_twin", npp );
+    Cabana::deep_copy( pk, particles_h );
+    Cabana::deep_copy( pt, particles_h );
+
+    Canopy::FmmConfig cfg;
+    cfg.ncrit = 16;
+    cfg.max_depth = 6;
+    cfg.xmin_tol = cfg.xmax_tol = 0.1;
+    cfg.ymin_tol = cfg.ymax_tol = 0.1;
+    cfg.zmin_tol = cfg.zmax_tol = 0.1;
+    cfg.ncrit_tol = 0.1;
+    cfg.replication_depth = 2;
+    cfg.imbalance_tolerance = 0.05;
+    cfg.mac_theta = get_test_mac_theta();
+    cfg.softening = 0.0;
+    Solver_t kept( MPI_COMM_WORLD, cfg );
+    Solver_t twin( MPI_COMM_WORLD, cfg );
+    kept.template setup<Position, Charge>( pk, npp );
+    twin.template setup<Position, Charge>( pt, npp );
+
+    // Symplectic Euler, as testMultiStepGravity.
+    auto integrate = [&]( Solver_t& solver, AoSoA_t& particles )
+    {
+        auto positions = Cabana::slice<Position>( particles );
+        auto velocities = Cabana::slice<Velocity>( particles );
+        auto grad = solver.gradient();
+        const double dt_local = dt;
+        const double drift_local = drift;
+        Kokkos::parallel_for(
+            "MultiSolve::kept_ilist_integrate",
+            Kokkos::RangePolicy<TEST_EXECSPACE>( 0,
+                                                 solver.num_local_particles() ),
+            KOKKOS_LAMBDA( int i ) {
+                for ( int d = 0; d < 3; d++ )
+                {
+                    velocities( i, d ) += dt_local * grad( i, 0, d );
+                    positions( i, d ) +=
+                        dt_local * drift_local * velocities( i, d );
+                }
+            } );
+        Kokkos::fence();
+    };
+
+    auto expect_stable_migrate = [&]( const Solver_t& solver,
+                                      const char* which, int step )
+    {
+        const auto& r = solver.last_maintenance();
+        EXPECT_TRUE( r.action == Solver_t::MaintenanceAction::Migrate &&
+                     r.keys_changed == 0 )
+            << which << " step " << step
+            << ": migrate() did not take the stable path (keys_changed "
+            << r.keys_changed << "), so its build count proves nothing";
+    };
+
+    int kept_count0 = -1;
+    int twin_count0 = -1;
+    for ( int step = 0; step <= num_steps; step++ )
+    {
+        kept.template solve<Position, Charge>( pk, true );
+        twin.template solve<Position, Charge>( pt, true );
+
+        const int kc = kept.downward().interaction_list_build_count();
+        const int tc = twin.downward().interaction_list_build_count();
+        if ( step == 0 )
+        {
+            kept_count0 = kc;
+            twin_count0 = tc;
+        }
+        EXPECT_EQ( kc, kept_count0 )
+            << "step " << step
+            << ": the build count rose across a stable migrate()";
+        EXPECT_EQ( tc, twin_count0 + step )
+            << "step " << step << ": the twin did not rebuild its list";
+
+        if ( step == num_steps )
+            break;
+
+        integrate( kept, pk );
+        integrate( twin, pt );
+
+        kept.template migrate<Position>( pk );
+        twin.template migrate<Position>( pt );
+        expect_stable_migrate( kept, "kept", step );
+        expect_stable_migrate( twin, "twin", step );
+        // downward() is const only; the Solver's _downward is non-const.
+        const_cast<typename Solver_t::downward_type&>( twin.downward() )
+            .invalidate_interaction_list();
+    }
+
+    // Gather each solver's final position, velocity and gradient to rank 0,
+    // indexed by GlobalId: 9 doubles per particle.
+    auto gather_state = [&]( const Solver_t& solver, const AoSoA_t& particles )
+    {
+        const int n = solver.num_local_particles();
+        auto h_pos = Canopy::create_mirror_view_and_copy(
+            Kokkos::HostSpace(), Cabana::slice<Position>( particles ),
+            "twin_pos" );
+        auto h_vel = Canopy::create_mirror_view_and_copy(
+            Kokkos::HostSpace(), Cabana::slice<Velocity>( particles ),
+            "twin_vel" );
+        auto h_gid = Canopy::create_mirror_view_and_copy(
+            Kokkos::HostSpace(), Cabana::slice<GlobalId>( particles ),
+            "twin_gid" );
+        auto h_grad = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                           solver.gradient() );
+        std::vector<double> loc( 9 * n );
+        std::vector<int> loc_gid( n );
+        for ( int i = 0; i < n; i++ )
+        {
+            for ( int d = 0; d < 3; d++ )
+            {
+                loc[9 * i + d] = h_pos( i, d );
+                loc[9 * i + 3 + d] = h_vel( i, d );
+                loc[9 * i + 6 + d] = h_grad( i, 0, d );
+            }
+            loc_gid[i] = h_gid( i );
+        }
+        std::vector<int> cnt( nprocs, 0 ), dsp( nprocs, 0 ), cnt9( nprocs, 0 ),
+            dsp9( nprocs, 0 );
+        MPI_Gather( &n, 1, MPI_INT, cnt.data(), 1, MPI_INT, 0,
+                    MPI_COMM_WORLD );
+        int total = 0;
+        for ( int r = 0; r < nprocs; r++ )
+        {
+            cnt9[r] = 9 * cnt[r];
+            if ( r > 0 )
+            {
+                dsp[r] = dsp[r - 1] + cnt[r - 1];
+                dsp9[r] = dsp9[r - 1] + cnt9[r - 1];
+            }
+            total += cnt[r];
+        }
+        std::vector<double> all( rank == 0 ? 9 * total : 0 );
+        std::vector<int> all_gid( rank == 0 ? total : 0 );
+        MPI_Gatherv( loc.data(), 9 * n, MPI_DOUBLE, all.data(), cnt9.data(),
+                     dsp9.data(), MPI_DOUBLE, 0, MPI_COMM_WORLD );
+        MPI_Gatherv( loc_gid.data(), n, MPI_INT, all_gid.data(), cnt.data(),
+                     dsp.data(), MPI_INT, 0, MPI_COMM_WORLD );
+        std::vector<double> by_gid( rank == 0 ? 9 * total : 0 );
+        for ( int i = 0; rank == 0 && i < total; i++ )
+            for ( int k = 0; k < 9; k++ )
+                by_gid[9 * all_gid[i] + k] = all[9 * i + k];
+        return by_gid;
+    };
+    const std::vector<double> sk = gather_state( kept, pk );
+    const std::vector<double> st = gather_state( twin, pt );
+
+    const int total = npp * nprocs;
+    if ( rank == 0 )
+    {
+        EXPECT_EQ( sk.size(), static_cast<std::size_t>( 9 * total ) );
+        EXPECT_EQ( st.size(), sk.size() );
+    }
+    // No ASSERT on rank 0 alone: the rebalance() below is collective.
+    if ( rank == 0 && sk.size() == static_cast<std::size_t>( 9 * total ) &&
+         st.size() == sk.size() )
+    {
+        auto norm3 = []( const double* v )
+        { return std::sqrt( v[0] * v[0] + v[1] * v[1] + v[2] * v[2] ); };
+        // max over particles of |kept - twin| / |twin| per quantity
+        // (position, velocity, gradient), dimensionless.
+        double max_rel[3] = { 0.0, 0.0, 0.0 };
+        int n_bit_diff = 0;
+        for ( int g = 0; g < total; g++ )
+        {
+            for ( int q = 0; q < 3; q++ )
+            {
+                const double* a = &sk[9 * g + 3 * q];
+                const double* b = &st[9 * g + 3 * q];
+                const double diff[3] = { a[0] - b[0], a[1] - b[1],
+                                         a[2] - b[2] };
+                const double mag = norm3( b );
+                const double rel =
+                    ( mag > 1.0e-10 ) ? norm3( diff ) / mag : norm3( diff );
+                max_rel[q] = std::max( max_rel[q], rel );
+                for ( int d = 0; d < 3; d++ )
+                {
+                    if ( a[d] == b[d] )
+                        continue;
+                    if ( bitwise && ++n_bit_diff <= 10 )
+                        EXPECT_EQ( a[d], b[d] )
+                            << "GlobalId " << g << " quantity " << q
+                            << " component " << d;
+                }
+            }
+        }
+        std::printf( "[t3-twin] nprocs %d bitwise %d kept_builds %d "
+                     "twin_builds %d max_pos_rel %.17g max_vel_rel %.17g "
+                     "max_grad_rel %.17g\n",
+                     nprocs, bitwise ? 1 : 0, kept_count0,
+                     twin.downward().interaction_list_build_count(),
+                     max_rel[0], max_rel[1], max_rel[2] );
+        std::fflush( stdout );
+        if ( bitwise )
+            EXPECT_EQ( n_bit_diff, 0 );
+        else
+        {
+            EXPECT_LT( max_rel[0], pos_tol );
+            EXPECT_LT( max_rel[1], vel_tol );
+        }
+    }
+
+    // The failure direction: a rebalance() rebuilds the list exactly once.
+    const int before = kept.downward().interaction_list_build_count();
+    kept.template rebalance<Position>( pk );
+    kept.template solve<Position, Charge>( pk, true );
+    EXPECT_EQ( kept.downward().interaction_list_build_count(), before + 1 )
+        << "rebalance() did not rebuild the interaction list exactly once";
+}
+
+TEST( MultiSolve, StableTree_Migrate_KeepsInteractionList )
+{
+    testKeptInteractionListTwin();
 }
 
 //---------------------------------------------------------------------------//

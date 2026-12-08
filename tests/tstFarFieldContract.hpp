@@ -346,7 +346,8 @@ struct ContractFixture
         upward.execute( Cabana::slice<Charge>( particles ),
                         Cabana::slice<Position>( particles ), comm_plan );
 
-        downward.setup( upward, num_local );
+        downward.setup( upward, num_local,
+            TopologyChange::Changed );
 
         potential = downward.allocate_potential( num_local );
         gradient = downward.allocate_gradient( num_local );
@@ -1025,7 +1026,8 @@ void testLevelReachesTheKey( int num_particles_per_rank, int ncrit,
 
     DownwardSweep<TEST_MS, TEST_ES, LevelBlindBasis> downward_blind(
         MPI_COMM_WORLD );
-    downward_blind.setup( upward_blind, fix.num_local );
+    downward_blind.setup( upward_blind, fix.num_local,
+        TopologyChange::Changed );
 
     auto potential_blind = downward_blind.allocate_potential( fix.num_local );
     auto gradient_blind = downward_blind.allocate_gradient( fix.num_local );

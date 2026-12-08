@@ -81,7 +81,7 @@ the device CSR the M2L kernel reads (`build_interaction_list_device`,
 reads `comm_plan.m2l_plan().interaction_lists` (`:1649-1650`). It runs after
 every maintenance, because `DownwardSweep::setup()` discards the device lists
 and sets `_interaction_list_dirty` (`:1612-1639`), and **every** maintenance
-path calls `setup()`, Migrate included (`src/Canopy_Solver.hpp:770-777`).
+path calls `setup()`, Migrate included (`src/Canopy_Solver.hpp:875`).
 
 ### Why the key set changes
 
@@ -261,8 +261,8 @@ So the migrate path keeps the list. `DownwardSweep::setup` gains a
 `TopologyChange` tag. With `TopologyChange::None` it refreshes the per-depth
 cell lists and the particle→cell map as now, but keeps the device interaction
 list and its dirty flag. The two topology-changing paths already call
-`invalidate_interaction_list()` explicitly (`src/Canopy_Solver.hpp:691`,
-`:737`).
+`invalidate_interaction_list()` explicitly (`src/Canopy_Solver.hpp:789`,
+`:835`).
 
 ### The report
 
@@ -337,7 +337,7 @@ replay driver read the report instead.
   (`:559-562`, incremented at `:3012`) counts rebuilds and is read by
   `tests/tstDownwardSweep.hpp:1259-1317` and
   `tests/tstCartesianTaylorSolve.hpp:782-791`.
-- `MultiSolve.StableTree_Migrate` (`tests/tstMultiSolve.hpp:1041`) drives
+- `MultiSolve.StableTree_Migrate` (`tests/tstMultiSolve.hpp:1054`) drives
   `migrate()` over a tree whose topology never changes; `AutoRebalance`
   (`:1143`) asserts that `auto_maintain` takes Rebalance at least once.
 - No `MaintainPolicy`, `complete_octants`, `rebin`, `TopologyChange` or
@@ -525,13 +525,14 @@ overhead table is in the log's `## T2`. It exceeds T1's
   sets except the device interaction-list views and the dirty flag, which it
   leaves as they are.
 - Callers of `DownwardSweep::setup`, each passing its tag:
-  - `src/Canopy_Solver.hpp:697` (`_full_setup`: `Changed`);
-  - `:745` (`_finish_topology_change`: `Changed`);
-  - `:776` (`_finish_topology_stable`: `None`);
-  - the 14 test calls that `grep -rnE 'downward[a-z_]*\.setup\(' tests/`
-    lists: `tstDownwardSweep.hpp` 8, `tstCartesianTaylorSolve.hpp` 2,
-    `tstFarFieldContract.hpp` 2, `tstLaplaceSolve.hpp` 1,
-    `tstSingleSolve.hpp` 1.
+  - `src/Canopy_Solver.hpp:795` (`_full_setup`: `Changed`);
+  - `:843` (`_finish_topology_change`: `Changed`);
+  - `:875` (`_finish_topology_stable`: `None`);
+  - the 13 test calls: `tstDownwardSweep.hpp` 10 (`:174, 265, 365, 505,
+    673, 1024, 1241, 1963`, and `host_path`/`hash_path` at `:1435, 1596`),
+    `tstFarFieldContract.hpp` 2 (`:349, 1028`) and `tstSingleSolve.hpp` 1
+    (`:160`). The matches of `grep -rnE 'downward[a-z_]*\.setup\(' tests/`
+    in `tstCartesianTaylorSolve.hpp` and `tstLaplaceSolve.hpp` are comments.
   The tag has no default, so the compiler finds any missed caller.
 - `tests/tstDownwardSweep.hpp`, `tests/tstMultiSolve.hpp`: the cases below.
 

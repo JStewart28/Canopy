@@ -792,7 +792,7 @@ class Solver
             _upward.setup( _builder.cells(), _partitioner.cell_owner_map(),
                            _builder.particle_keys(), _num_local );
             _push_root_half_width();
-            _downward.setup( _upward, _num_local );
+            _downward.setup( _upward, _num_local, TopologyChange::Changed );
             _p2p.setup( _builder, _partitioner, _comm_plan );
 
         } // TIMER_SETUP_TOTAL destructs here
@@ -840,7 +840,7 @@ class Solver
             _upward.setup( _builder.cells(), _partitioner.cell_owner_map(),
                            _builder.particle_keys(), _num_local );
             _push_root_half_width();
-            _downward.setup( _upward, _num_local );
+            _downward.setup( _upward, _num_local, TopologyChange::Changed );
             _p2p.setup( _builder, _partitioner, _comm_plan );
         }
         CANOPY_PRINT_COMMPLAN_TIMERS( _comm );
@@ -848,8 +848,9 @@ class Solver
 
     // -----------------------------------------------------------------------
     // _finish_topology_stable: complete a migrate flow. Tree topology is
-    // assumed unchanged so comm_plan is reused. _num_local must already
-    // reflect the post-migration particle count.
+    // assumed unchanged so comm_plan and the device interaction list are
+    // reused. _num_local must already reflect the post-migration particle
+    // count.
     // -----------------------------------------------------------------------
     template <int PositionIdx, class AoSoA>
     void _finish_topology_stable( AoSoA& particles )
@@ -871,7 +872,7 @@ class Solver
             _upward.setup( _builder.cells(), _partitioner.cell_owner_map(),
                            _builder.particle_keys(), _num_local );
             _push_root_half_width();
-            _downward.setup( _upward, _num_local );
+            _downward.setup( _upward, _num_local, TopologyChange::None );
             _p2p.setup( _builder, _partitioner, _comm_plan );
         }
         CANOPY_PRINT_COMMPLAN_TIMERS( _comm );
