@@ -1567,8 +1567,13 @@ TEST( MultiSolve, AutoRebalance )
 // only Migrate > 0 is asserted, not every step. Arm "factor1.0001" is the
 // failure direction: a leaf one particle over ncrit rejects the tree, so
 // Rebalance with reason LeafOccupancy must occur.
-// Both arms gate the far field with the per-step probe at AutoRebalance's
-// 1.9e-6; the trajectory bounds are AutoRebalance's.
+// Both arms gate the far field with the per-step probe at the measured worst
+// 9.509e-7 (np 3, step 0, both backends) x 2 = 1.9e-6, AutoRebalance's
+// bound; the trajectory bounds are AutoRebalance's. The configuration runs
+// unsoftened, so from step 1 or 2 at np >= 2 a close encounter flings a
+// particle out of the box (Rebuild, Escaped), as in AutoRebalance; the trees
+// after that hold leaves at max_depth far above ncrit, which every later
+// evaluation rejects for occupancy.
 //---------------------------------------------------------------------------//
 inline void testAutoAdmissibleArm( const char* label, double factor,
                                    MaintainTrace& trace, int counts[3] )
