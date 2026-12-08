@@ -513,7 +513,7 @@ passed at `AutoMaintain`'s bounds; on HIP its `max_pos_rel` equals
 overhead table is in the log's `## T2`. It exceeds T1's
 `comm_plan_build + dn_build_ilist + repartition` at np 1 and at np 4 (R3).
 
-### T3 — Keep the device interaction list when the topology is unchanged — **NOT STARTED**
+### T3 — Keep the device interaction list when the topology is unchanged — **DONE**
 
 **Depends on:** T1.
 
@@ -561,6 +561,21 @@ the new one.
   ctest --output-on-failure -R '^Canopy_Test_(DownwardSweep|MultiSolve|CartesianTaylorSolve)_MPI_SERIAL_np_[1-6]$'
   ctest --output-on-failure -R '^Canopy_Test_(DownwardSweep|MultiSolve|CartesianTaylorSolve)_MPI_HIP_np_[1-4]$'
   ```
+
+**Met.** At commit `5bd8c7e`, job `f3pkyTarG96w` passed every
+`^Canopy_Test_(DownwardSweep|MultiSolve|CartesianTaylorSolve)_MPI_SERIAL_np_[1-6]$`
+entry (18/18), and job `f3pm6AagWTm9` passed every
+`..._MPI_HIP_np_[1-4]$` entry (12/12), including the unchanged caching tests.
+`MultiSolve.StableTree_Migrate_KeepsInteractionList` ran at every rank count.
+The build count did not rise across any stable `migrate()`: one build in total
+at np 1–4 and 6. At np 5 one `migrate()` falls back to the topology-change path
+(`keys_changed` 5), and that one raised the count by one. The twin, with its
+list forced dirty after every migrate, built 6 times. The final positions, velocities
+and last-solve gradients were bit for bit equal on SERIAL at np 1–6. On HIP
+the largest relative differences were 6.0e-17 (position), 1.3e-15 (velocity)
+and 6.3e-15 (gradient), against bounds of 6.8e-9 and 1.9e-5. The `rebalance()`
+that follows raised the count by exactly one at every rank count.
+`DownwardSweepCaching.setupTopologyNoneKeepsList` passed on both backends.
 
 ### T4 — `TreeBuilder::rebin`: bin particles into the existing tree on the device — **NOT STARTED**
 

@@ -632,3 +632,145 @@ known-issue rule.
 - T5: refuse `AdmissibleTopology` together with `tree_balance_max_level_delta`
   (finding 3); whether R3 mitigation precedes T5 is open for the user
   (finding 2).
+
+## T3
+
+**Commits:** `beaf426` (DownwardSweep and Solver, test callers, new cases, job
+scripts, design-doc line corrections); `5bd8c7e` (the `MultiSolve` case
+expects a rebuild after a `migrate()` fallback); this section and the design
+doc's T3 status in the commit that follows.
+
+**Jobs:**
+
+- `f3pkyTarG96w`: `scripts/tuolumne/run_ctest_cheap_t3_serial.flux`, HEAD
+  `5bd8c7e`, clean `src`/`examples`/`tests`. Output
+  `build-tuolumne/canopy-ctest-cheap-t3-serial.f3pkyTarG96w.log`, kept
+  `build-tuolumne/ctest-cheap-t3-serial.f3pkyTarG96w.LastTest.log`. rc 0,
+  18/18 passed in 7.1 min. This is the SERIAL half of the test criterion: the
+  build count stays flat across stable migrates, the twin matches bit for
+  bit, and the count rises by one after a fallback and after `rebalance()`
+  (the failure direction).
+- `f3pm6AagWTm9`: `scripts/tuolumne/run_ctest_cheap_t3_hip.flux`, HEAD
+  `5bd8c7e`, clean tree. Output
+  `build-tuolumne/canopy-ctest-cheap-t3-hip.f3pm6AagWTm9.log`, kept
+  `build-tuolumne/ctest-cheap-t3-hip.f3pm6AagWTm9.LastTest.log`. rc 0, 12/12
+  passed in 2.7 min. This is the HIP half, with the same directions, within
+  `StableTree_Migrate`'s bounds.
+- Superseded: `f3pksECSx2xX` (SERIAL, HEAD `beaf426`; output
+  `build-tuolumne/canopy-ctest-cheap-t3-serial.f3pksECSx2xX.log`, kept
+  `ctest-cheap-t3-serial.f3pksECSx2xX.LastTest.log`). 17/18 passed:
+  `MultiSolve` np 5 failed on an assertion of mine. See "Bugs only running
+  revealed".
+
+The two ctest jobs ran one after the other, never at the same time (see
+`## T2`).
+
+**Decisions made before this session** (from the T3 prompt):
+
+- Every edited caller in `tests/tstFarFieldContract.hpp` and
+  `tests/tstSingleSolve.hpp` passes `TopologyChange::Changed`. Their four
+  targets were built to show that they compile, and were not run. The
+  `tstDownwardSweep.hpp` callers also pass `Changed`; `DownwardSweep` is in
+  the gate.
+- The twin forces its list dirty after each `migrate()` with a `const_cast`
+  on `solver.downward()`, followed by `invalidate_interaction_list()`.
+  `Solver`'s public interface is unchanged.
+
+**Decisions made in this session:**
+
+- `enum class TopologyChange { None, Changed }` is at namespace scope in
+  `src/Canopy_DownwardSweep.hpp`, before the class, so that `Solver` and the
+  tests name it `TopologyChange::None`. `setup()` refreshes the per-depth cell
+  lists, `_particle_cell_idx` and `_locals` under both tags. Under `None` it
+  returns before the block that drops the views and sets the dirty flag.
+- The new `DownwardSweep` case,
+  `DownwardSweepCaching.setupTopologyNoneKeepsList`, runs on the caching
+  fixture. It does a first solve (1 build), then `setup(None)` + solve (still
+  1 build), then `setup(Changed)` + solve (2 builds), then
+  `invalidate_interaction_list()` + `setup(None)` + solve (3 builds; `None`
+  keeps a dirty flag that is already set). The potentials are compared bit for
+  bit on `Kokkos::Serial` and to 1e-12 relative elsewhere, which is the
+  caching tests' tolerance.
+- The `MultiSolve` case `StableTree_Migrate_KeepsInteractionList` runs its two
+  solvers in lockstep in one process. It uses `StableTree_Migrate`'s
+  arguments and draw, with no brute-force shadow. After 5 steps it does one
+  more solve, then compares positions, velocities and gradients by
+  GlobalId on rank 0. The rank-0-only comparison uses no `ASSERT`, because the
+  `rebalance()` that follows is collective.
+- The count check is per path, not "every migrate is stable":
+  - after a stable `migrate()` (`Migrate`, `keys_changed == 0`), the count is
+    unchanged;
+  - after a fallback (`Rebalance`, `keys_changed > 0`), it is +1;
+  - at least one stable `migrate()` is required;
+  - kept and twin must take the same path at every step.
+
+  This keeps the prompt's requirement that every counted migrate actually took
+  the stable path. It also checks the constraint that `migrate()`'s fallback
+  still rebuilds the list.
+- Cosmetic design-doc corrections: Solver line numbers (now `:795`, `:843`,
+  `:875`; the stable call moved one line because of a comment edit), the
+  explicit invalidates (`:789`, `:835`), and `StableTree_Migrate` at `:1054`.
+  The test-caller count is 13, not 11: the prompt's list missed
+  `host_path.setup` and `hash_path.setup` (`tstDownwardSweep.hpp:1435,
+  1596`, before the edit), which `grep 'downward[a-z_]*\.setup\('` does not
+  match.
+
+**Signature changed:** `DownwardSweep::setup( upward_sweep,
+num_local_particles )` → `setup( upward_sweep, num_local_particles,
+TopologyChange topology )`, with no default. The two-argument form is gone:
+`grep -rnE '\.setup\( *_?upward[a-z_]*, *[a-z_.]*num_local *\)' src tests examples`
+prints nothing. The comments on `setup`, `invalidate_interaction_list` and
+`_interaction_list_dirty` now state what each tag does.
+
+**Bugs only running revealed:**
+
+- `StableTree_Migrate`'s configuration is not topology-stable at np 5. At step
+  1 a `migrate()` sees `keys_changed` 5 and falls back to
+  `_finish_topology_change`. The existing `StableTree_Migrate` passes
+  regardless, because it only checks the trajectory. My first case asserted
+  that every migrate is stable, and it failed at np 5 in `f3pksECSx2xX`. The
+  twin comparison was bit for bit there too, and the count rose by exactly one
+  after the fallback. `5bd8c7e` made the check per path, as described above.
+  This predates T3 and is not a defect.
+
+**Results** (`[t3-twin]` lines):
+
+```
+           stable fallback kept_builds twin_builds  max_pos_rel  max_vel_rel  max_grad_rel
+SERIAL np1-4,6  5      0         1           6          0            0            0
+SERIAL np5      4      1         2           6          0            0            0
+HIP np1         5      0         1           6       6.0e-17      1.3e-15      6.3e-15
+HIP np2         5      0         1           6       3.1e-17      2.9e-16      6.0e-16
+HIP np3         5      0         1           6          0         4.4e-16      9.0e-16
+HIP np4         5      0         1           6          0         8.5e-16      8.7e-16
+```
+
+On HIP the kept and twin runs differ at round-off only, about 10⁸ below
+`pos_tol` 6.8e-9 and 10¹⁰ below `vel_tol` 1.9e-5. With identical cell lists
+and CSR, the remaining nondeterminism is the device summation order. R2's
+cell-order check was not needed. `rebalance()` raised the count by exactly
+one at every rank count on both backends.
+
+**Build:** `make -k -j 16` of the ten named targets in `build-tuolumne/`
+(the gate's six plus `Canopy_Test_{FarFieldContract,SingleSolve}_MPI_{SERIAL,HIP}`
+to show they compile), then the two `MultiSolve` targets again after
+`5bd8c7e`. `spack env activate` is blocked in the loop, so `make` ran
+without it, with the build's cached compiler paths, as in T2. I compiled
+`tstMultiSolve_SERIAL.cpp` (at `beaf426`) once with the build's flags plus
+`-Wall -Wextra` into `/tmp`. Its four warnings all predate T3:
+`Canopy_CommunicationPlan.hpp:1429`, `Canopy_DownwardSweep.hpp:3411`
+(formerly `:3390`; T3's added lines shifted it) and
+`Canopy_TreeBuilder.hpp:245,464`. None of them is in the tests or in the lines
+T3 changed.
+
+**Affects:**
+
+- T5: the admissible branch calls `_finish_topology_stable` or its
+  equivalent, which passes `TopologyChange::None`, so the list is kept with
+  no further change. `None` is correct only while the cell list (keys and
+  order), the owners and the communication plan are those the list was built
+  against. Under `rebin` that holds by construction. A branch that changes
+  ownership or rebuilds the communication plan must pass `Changed`, or call
+  `invalidate_interaction_list()`.
+- T5/T6: `MultiSolve` cases that assume a stable tree should not assume it at
+  np 5 for `StableTree_Migrate`'s configuration.
