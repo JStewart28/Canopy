@@ -437,7 +437,7 @@ solve) through 13, one per evaluation. On `sparse/` all 6 lines are Rebalance.
 The medians at np 1 and np 4 are in the log's `## T1`. Test stems were neither
 built nor run (none is named).
 
-### T2 — Complete octants in `TreeBuilder::build()` — **NOT STARTED**
+### T2 — Complete octants in `TreeBuilder::build()` — **DONE**
 
 **Depends on:** T1.
 
@@ -449,8 +449,13 @@ built nor run (none is named).
 - `src/Canopy_Solver.hpp`: `FmmConfig::complete_octants`, passed through.
 - Whatever the audit below shows must change for zero-particle leaves.
 - `tests/tstTreeBuilder.hpp`: the cases in the exit criterion.
+- `tests/tstMultiSolve.hpp`: `TEST( MultiSolve, AutoMaintain_CompleteOctants )`,
+  through a trailing defaulted `complete_octants` parameter of
+  `testMultiStepGravity`.
 - `examples/06_maintain_replay/maintain_replay.cpp`: the `--complete-octants`
-  flag.
+  flag, and `m2l_pairs=` / `p2p_pairs=` on the `REPLAY_SETUP` and `REPLAY`
+  lines: the communication plan's directed M2L interaction-list and P2P
+  neighbour-list entries, summed over ranks (Do step 3).
 - `README.md`: the knob row; the flag in the replay example's arguments.
   Correct the `tree_balance_max_level_delta` row's "every cell stays occupied"
   to say that holds unless `complete_octants` is set.
@@ -492,6 +497,21 @@ consumer list in Approach, "Complete octants".
 - The replay line reports `empty_leaves` > 0, about 14,200 on level 2001
   (the replica's count).
 - The log records the step-3 overhead numbers.
+
+**Met.** At commit `fadb48c`, job `f3pkakwe7ueF` passed every
+`^Canopy_Test_(TreeBuilder|MultiSolve)_MPI_SERIAL_np_[1-6]$` entry (12/12), and job
+`f3pkamPE9WjR` passed every `^Canopy_Test_(TreeBuilder|MultiSolve)_MPI_HIP_np_[1-4]$`
+entry (8/8). The runs include `TreeBuilder.completeOctantsTile` (8 children
+per internal cell, an exact leaf-volume sum, 10⁴ root descents on two draws)
+and `TreeBuilder.completeOctantsOffDirection`. `MultiSolve.AutoMaintain_CompleteOctants`
+passed at `AutoMaintain`'s bounds; on HIP its `max_pos_rel` equals
+`AutoMaintain`'s to about 1e-14 relative. Replay job `f3pkXxBS33ps`
+(`--complete-octants 1`, commit `694c1d2`) ran with every launch at rc 0:
+`REPLAY_SETUP` on level 2001 reports 37,793 cells, 33,069 leaves and
+`empty_leaves=14180`, the replica's counts. Same-binary job `f3pkbrYyng2b`
+(`--complete-octants 0`) reproduces T1's sequence, cell counts and medians. The
+overhead table is in the log's `## T2`. It exceeds T1's
+`comm_plan_build + dn_build_ilist + repartition` at np 1 and at np 4 (R3).
 
 ### T3 — Keep the device interaction list when the topology is unchanged — **NOT STARTED**
 

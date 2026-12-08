@@ -322,3 +322,242 @@ key-diff loops in `migrate()` and `auto_maintain`) is replaced by
 `_count_key_changes`, which both call.
 
 **Affects:** none
+
+## T2
+
+**Commits:** `694c1d2` (TreeBuilder, Solver, tests, replay driver, README,
+job scripts); `fadb48c` (`AutoMaintain_CompleteOctants` prints, rather than
+requires, empty leaves); this section and the design doc's T2 status in the
+commit that follows.
+
+**Jobs:**
+
+- `f3pkakwe7ueF`: `scripts/tuolumne/run_ctest_cheap_t2_serial.flux`, HEAD
+  `fadb48c`, clean `src`/`examples`/`tests`. Output
+  `build-tuolumne/canopy-ctest-cheap-t2-serial.f3pkakwe7ueF.log`. rc 0,
+  12/12 passed: the SERIAL half of the test criterion.
+- `f3pkamPE9WjR`: `scripts/tuolumne/run_ctest_cheap_t2_hip.flux`, HEAD
+  `fadb48c`. Output `build-tuolumne/canopy-ctest-cheap-t2-hip.f3pkamPE9WjR.log`.
+  rc 0, 8/8 passed: the HIP half. The full ctest log, with the passing tests'
+  stdout (`[t2-tile]`, `[t2-off]`, `[t2-multisolve]`, `[multisolve-dev]`), is
+  kept as `build-tuolumne/ctest-cheap-t2-hip.f3pkamPE9WjR.LastTest.log`.
+- `f3pkXxBS33ps`: `scripts/tuolumne/run_maintain_replay.flux -- --complete-octants 1`,
+  HEAD `694c1d2`. Output
+  `build-tuolumne/maintain_replay/canopy-maintain-replay.f3pkXxBS33ps.log`
+  and `replay_{dense_np01,dense_np04,sparse_np04}.f3pkXxBS33ps.log`. rc 0,
+  every launch rc 0, about 3.5 min: the `empty_leaves` criterion and the "on"
+  column of the overhead table.
+- `f3pkbrYyng2b`: the same script and binary with `-- --complete-octants 0`.
+  Same output layout, with `f3pkbrYyng2b` in place of the job ID. rc 0:
+  the "off" column. T1's driver printed no pair counts, so this run supplies
+  the baseline pair counts, and it re-checks the off direction on the replay.
+- Superseded: `f3pkWfi65UjZ` (SERIAL) and `f3pkWfydTx5D` (HIP), at `694c1d2`.
+  Each failed one entry, `MultiSolve` np 2, on an assertion of mine. See "Bugs
+  only running revealed".
+
+**Decisions made before this session** (from the T2 prompt):
+
+- `complete_octants` is the last `TreeBuilder` constructor parameter, after
+  `tree_balance_max_level_delta`, of type `bool` with default `false`. The
+  three callers that pass `tree_balance_max_level_delta` positionally
+  (`src/Canopy_Solver.hpp`, `tests/tstDownwardSweep.hpp:1901-1903`,
+  `tests/tstTreeBuilder.hpp` balance-knob test) are unchanged, and the
+  `bad = 0/-1` refusal still throws (`balanceKnobRejectsBelowOne` passed).
+- Off direction: two builds of the same particles, one with
+  `complete_octants = false` and one with `true`. The complete tree's occupied
+  cells equal the incomplete tree's cells key for key, with identical fields.
+  Every other cell is an empty leaf whose parent is internal in the incomplete
+  tree. A builder with the parameter omitted gives a list identical (key,
+  order, every field) to one with explicit `false`.
+- Replay flag `--complete-octants 0|1` (default 0), run through the
+  unchanged `run_maintain_replay.flux`.
+- Pair counts appended to `REPLAY_SETUP`/`REPLAY` as `m2l_pairs=` and
+  `p2p_pairs=`.
+- `TEST( MultiSolve, AutoMaintain_CompleteOctants )` uses `AutoMaintain`'s
+  arguments and bounds (`pos_tol 4.5e-4`, `vel_tol 1.3e-3`), through a
+  trailing defaulted `complete_octants` parameter of `testMultiStepGravity`.
+
+**Decisions made in this session:**
+
+- The root is never emitted as an empty leaf: the empty-cell branch in
+  `build()` requires `depth > 0`. With no particles at all, the cell list
+  stays empty, as it is today.
+- `TreeBuilder::complete_octants()` getter, used by the tests.
+- Pair counts are directed (target, source) entries: the sum over ranks of
+  `m2l_plan().interaction_lists[t].size()` and of
+  `p2p_plan().neighbor_lists[t].size()`, self pairs included. Each directed
+  pair is counted once, on the rank that computes it. `print_report` is a
+  collective now (one `MPI_Reduce`), and every rank calls it.
+- Tests use two draws: the clustered uniform draw (2000 per rank, ncrit 32)
+  and T1's two-scale draw (1200 in total, ncrit 8). Both run at max_depth 10
+  with tolerance 0.1. The leaf-volume sum is checked exactly in units of the
+  deepest cube, and in doubles to 1e-12 relative. The 10⁴ descent points come
+  from `mt19937(2024 + draw)`, are the same on every rank, and are drawn
+  uniformly in the root cube (which contains `root_box()`). Each descent uses
+  `which_octant` and must reach a leaf that contains the point. The tests also
+  check that particle keys are identical between the off and on builds.
+- The extra same-binary replay with the flag off (`f3pkbrYyng2b`), at T1's job
+  size, so that pair counts and timings compare one binary with itself.
+
+**Per-consumer audit** (Approach, "Complete octants"):
+
+- `UpwardSweep` P2M: safe as is. `run_p2m_at_depth` is a per-particle kernel
+  (`src/Canopy_UpwardSweep.hpp:449-457`), so an empty leaf gets no
+  contribution and keeps its zero-initialised multipole row (`:300`). M2M
+  translates every existing child (`:518-540`); an empty child adds zero.
+- `sort_particles_by_leaf`: safe as is. The counting sort spans all cells
+  (`src/Canopy_TreePartitioner.hpp:1319-1349`), so an empty leaf has
+  `off(c) == off(c+1)`, as every leaf owned by another rank already has.
+  `sort_fill_cell_idx` runs an empty loop for it (`:1415-1420`).
+- ParMETIS vertex weights: safe as is. `vwgt[l*ncon] = c.is_leaf ?
+  c.global_count : 0` (`:554`) already gives 0 to every internal vertex. An
+  empty leaf keeps its band weight (`:555-557`) and its edges, and the
+  particle constraint's total stays the particle count. Empty leaves are
+  vertices (`:395`) and get a ParMETIS owner. MultiSolve at np 2-6 and the
+  replay at np 4 ran ParMETIS on trees with empty leaves, with no error.
+- Majority vote: safe as is. Internal cells are exactly the split cells, each
+  with `global_count > ncrit`, so each has a descendant with a positive vote.
+  An empty leaf adds a 0 vote (`:745-751`), which never beats a positive one
+  (`cnt > best_count`, `:767`). Non-shared internal cells are themselves
+  ParMETIS vertices, so `derive_internal_ownership` takes their partitioned
+  owner first (`:808-811`).
+- `refresh_ownership_for_current_tree`: safe as is. `partition_cells`
+  assigns every leaf, empty ones included, so after `repartition` all are in
+  `_cached_cell_owners` (`:1141`). The post-migration `build()` gives the same
+  tree, since its counts are global. An uncached empty leaf would get all-zero
+  counts and go to rank 0 on every rank (`:1178-1190`).
+- Communication plan DTT and its send, receive and ghost sets: safe as is.
+  The traversal and `emit_m2l_pair`/`emit_p2p_pair`
+  (`src/Canopy_CommunicationPlan.hpp:517-581`, `:611-719`) decide from keys,
+  geometry and owners, never from counts. An empty leaf is an ordinary M2L
+  source and target and P2P neighbour. `build_vertical_plans` iterates the
+  existing children (`:771-776`).
+- P2P neighbour lists and ghost exchange: safe as is. An empty ghost leaf is
+  sent as a count of 0 (`src/Canopy_P2P.hpp:520`). A peer whose total is 0
+  posts no data `MPI_Irecv` (`:683-702`) and no `MPI_Isend` (`:740-742`). Both
+  sides derive the total from the same per-leaf counts, so the decision is
+  symmetric. The kernels are per particle (`:840-848`, `:947-1018`), so an
+  empty source range is an empty loop, and `_particle_to_league` maps no
+  particle to an empty target leaf (`:306-313`).
+- M2L classify pass: safe as is. Stage 3 works from keys alone
+  (`src/Canopy_DownwardSweep.hpp:1792-1801`). Empty leaves add pairs and can
+  add distinct operator keys. The cap and the range-guard fallback apply as
+  before. On the replay `ilist_s5_fallback_table` rises from 14.1 to 47.4 ms
+  (np 1), which points to more fallback pairs (the count is not printed).
+- L2P: safe as is. It is a per-particle kernel
+  (`src/Canopy_DownwardSweep.hpp:3571-3578`).
+- Also read: `Solver::_fill_report` already counts empty leaves
+  (`src/Canopy_Solver.hpp:686`). `reassign_all_particle_keys`'s path that
+  creates a missing child (`src/Canopy_TreeBuilder.hpp`, the "Child was
+  pruned" branch) cannot fire on a complete tree.
+- `balance()` with `complete_octants`: not safe, and not fixed here (the
+  prompt's constraint). `refine_leaves_occupied` emits only occupied
+  children. A balanced occupied leaf then has fewer than 8 children, and a
+  marked empty leaf becomes an internal cell with no children. This is
+  recorded in README Known Issues ("Tree balancing does not keep complete
+  octants"). It was found by reading; no test combines the two knobs.
+
+**Signatures changed:** `TreeBuilder(...)` gains a trailing `const bool
+complete_octants = false`. New `TreeBuilder::complete_octants() const`, new
+`FmmConfig::complete_octants` (default `false`, passed to the builder by the
+`Solver` constructor). `testMultiStepGravity` gains a trailing `bool
+complete_octants = false`. No existing call site changed.
+
+**Bugs only running revealed:**
+
+- My first `AutoMaintain_CompleteOctants` asserted that `setup()` reports at
+  least one empty leaf. At np 2 the 400-particle tree has every octant of
+  every split cell occupied (73 cells, 64 leaves, 0 empty), which is a valid
+  complete tree. The trajectory bounds passed. `fadb48c` replaced the
+  assertion with a `[t2-multisolve]` line. On HIP setup has 3, 0, 2 and 9
+  empty leaves at np 1-4.
+- Two ctest jobs that run at once in `build-tuolumne/` share
+  `Testing/Temporary/LastTest.log`. The SERIAL job's passing stdout was
+  overwritten by the HIP job's, so only the HIP copy is kept. The SERIAL
+  pass/fail is in its flux output.
+
+**Results.** On HIP, `AutoMaintain_CompleteOctants` gives the same
+`max_pos_rel`/`max_vel_rel` as `AutoMaintain` to about 1e-14 relative at np
+1-4 (4.5e-4 bound; worst 1.80e-4 at np 4). Empty leaves carry zero multipoles,
+so only round-off differs. The `[t2-tile]` lines on HIP give, on the two-scale
+draw, 189-242 empty leaves out of 701-778. The replay's `keys_changed` with the
+flag on is 120, 120, 160, 80, 128, 80, 96, 112, 120, 96, 88, 88 on `dense/`:
+always a multiple of 8, since a split or merge adds or removes all 8 children.
+Every evaluation is still `Rebalance`. At np 1 and np 4 the lines are identical
+apart from `imbalance`.
+
+**Overhead** (Do step 3). Medians, ms per evaluation, over the 12 `dense/`
+evaluations, as the mean across ranks (max in parentheses where it differs by
+more than 5 %). "T1" is T1's table; "off" and "on" are this binary with
+`--complete-octants 0` and `1`. Cells, leaves and pairs are level 2001
+(`REPLAY_SETUP`). The pairs barely move across levels: on `dense/`, M2L
+24.83-24.91 M with the flag on and 8.01-8.03 M off; P2P 21.67-21.73 M on and
+4.39-4.40 M off.
+
+```
+                         np 1                         np 4
+                   T1      off      on         T1      off      on
+cells            23613    23613    37793      23613    23613    37793
+leaves           18889    18889    33069      18889    18889    33069
+empty leaves         0        0    14180          0        0    14180
+M2L pairs            -  8025660 24867632          -  8025660 24867632  (3.10x)
+P2P pairs            -  4401415 21690419          -  4401415 21690419  (4.93x)
+m2l_kernel        91.6     94.1    863.0       26.4     26.2    218.0 (334.6)
+p2p_total        370.7    370.1    474.7      181.3    181.6    244.2
+                                            (361.0)  (362.1)  (472.7)
+comm_plan_build  491.6    540.1   1630.4      192.3    189.6    520.6 (570.5)
+dn_build_ilist   382.4    379.5    842.2      165.4    169.2    296.6
+maint_sweep_setup 129.0   132.3    750.4       38.1     37.7    143.1 (170.7)
+repartition       13.3     14.1     19.9       26.4     27.0     37.7
+auto_maintain    679.8    733.9   2454.0      296.4    296.6    812.3
+solve            857.1    857.1   2206.5      401.6    401.9    930.1
+                                            (581.1)  (580.5)  (1157.0)
+evaluation      1536.9   1591.0   4660.5      698.0    698.5   1742.4
+```
+
+The four step-3 keys grow, against T1, by +771 (`m2l_kernel`), +104
+(`p2p_total`), +1139 (`comm_plan_build`) and +460 (`dn_build_ilist`). That is
+2,474 ms at np 1, against T1's `comm_plan_build + dn_build_ilist + repartition`
+of 887 ms (2.8x). At np 4 the growth is +192, +63, +328 and +131, or 714 ms,
+against 384 ms (1.9x). R3 holds. Only `m2l_kernel` and `p2p_total` stay once
+T3/T5 keep the topology. Those two alone add 875 ms at np 1 (255 ms at np 4) to
+every kept evaluation. `m2l_kernel` grows 9.2x for 3.1x the pairs, which fits
+more pairs going to the per-pair fallback. P2P particle work is unchanged
+(empty leaves hold no particles), so `p2p_total`'s +28 % is per-neighbour loop
+overhead over 4.9x the leaf pairs.
+
+**Build:** `make -k -j 16` of the five named targets in `build-tuolumne/`
+(`Canopy_Test_{TreeBuilder,MultiSolve}_MPI_{SERIAL,HIP}`, `maintain_replay`),
+then the two `MultiSolve` targets again after `fadb48c`. I compiled
+`tstTreeBuilder_SERIAL.cpp` once with the build's flags plus `-Wall -Wextra`
+into `/tmp`. Its five warnings all predate T2: T1's
+`Canopy_CommunicationPlan.hpp:1429`, `Canopy_DownwardSweep.hpp:3390` and
+`Canopy_TreeBuilder.hpp` `-Wreorder-ctor`/unused `inf` (now `:245`, `:464`),
+plus `tests/tstTreeBuilder.hpp:479` (an unused lambda capture from `c553b97`).
+The first build failed on my unqualified `AoSoA_t` in the new test namespace,
+and I fixed it before the commit.
+
+**Affects:**
+
+- T4: with `complete_octants` every internal cell has all 8 children, keys
+  `8k .. 8k+7`. `build()` emits cells in ascending key order (breadth-first,
+  octant order), and empty leaves sit among occupied cells in that order.
+  `UpwardSweep::_d_cell_children(i, slot)` packs the children that exist in
+  octant order, so on a complete tree slot == octant. That holds only on a
+  complete tree with balance off. `rebin`'s descent can index a child by
+  octant only under that condition.
+- T5: the Solver must refuse `AdmissibleTopology` together with
+  `tree_balance_max_level_delta`, or Known Issues must be fixed first, because
+  balancing breaks completeness.
+- T5/T6: R3 holds. The empty-leaf overhead (2,474 ms at np 1, 714 ms at np 4)
+  exceeds T1's `comm_plan_build + dn_build_ilist + repartition` (887 and
+  384 ms). Even with every topology-dependent rebuild skipped (those three plus
+  T1's `maint_sweep_setup`), a kept evaluation still pays +875/+255 ms of
+  `m2l_kernel` + `p2p_total`. The upper bound on the saving per evaluation
+  against T1 is therefore about 887 + 129 − 875 = 141 ms of 1,537 at np 1 (9 %)
+  and 384 + 38 − 255 = 167 ms of 698 at np 4 (24 %). That is before `rebin`,
+  `redistribute` and the sort, and before the kept-list sweep setup grows with
+  the leaves. The design's case for the policy rests on R3's mitigations
+  (filter empty sources from the device CSR, or complete only octants adjacent
+  to an occupied leaf). Those are new tasks, and the decision to add them
+  belongs before T5/T6.
