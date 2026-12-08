@@ -289,3 +289,36 @@ binds one GPU per rank.
 - T6: the baseline is the table above (evaluation 1,537 ms at np 1, 698 ms at
   np 4), not the application's table; `p2p_total` max/mean is already 2.0 at
   np 4, so judge R4 drift against that ratio, not against 1.
+
+## T1 review
+
+**Verdict:** Passed
+**Reviewed:** `88a6b00^..88a6b00`
+**Evidence:** implementing session's job `f3pkMh4P8Dm1`, output read —
+`scripts/tuolumne/run_maintain_replay.flux`, flux output
+`build-tuolumne/maintain_replay/canopy-maintain-replay.f3pkMh4P8Dm1.log` and
+the three per-launch logs beside it. Flux reports COMPLETED, rc 0, queue wait
+under 1 s, run time 1.5 min. The provenance block echoes git HEAD `88a6b00`
+with a clean `src`/`examples` tree; the only later commit (`b1634ef`) touches
+`tasks/` only. Each launch ends with `REPLAY_DONE` and rc 0. On `dense/` at
+np 1 and np 4, all 12 `REPLAY` lines are `action=Rebalance
+reason=KeysChanged` with `keys_changed` 92, 93, 121, 73, 98, 67, 75, 93, 98,
+84, 66, 75 (the replica's sequence), setup 23,613 cells / 18,889 leaves, and
+`ilist_builds` 1 at setup then 2..13, one per evaluation. On `sparse/` np 4
+all 6 lines are Rebalance. The criterion is a baseline measurement and has no
+failure direction to show; the replica match is the check that the
+configuration is right (R6). The medians are recorded in `## T1`.
+
+Mechanical pass (`review_checks.py`): the K4 and M3 candidates are all in
+`maintain_replay.cpp` — host-mirror position updates between levels, outside
+the measured calls, and MPI collectives on `std::vector` host buffers — and
+were dismissed. Every touched file is in **Fill in**; no history-narrating
+comments, TODOs or `#if 0` in the added lines; no `KOKKOS_LAMBDA` added; the
+new files carry the SPDX header; `tasks/cheap-maintain_T1.md` is gone.
+`_fill_report`'s `MPI_Allreduce` is reached by every rank on every path, since
+each branch it sits in is decided from replicated or all-reduced values.
+**Removes** is nothing, and the only code the diff stopped using (the inline
+key-diff loops in `migrate()` and `auto_maintain`) is replaced by
+`_count_key_changes`, which both call.
+
+**Affects:** none
