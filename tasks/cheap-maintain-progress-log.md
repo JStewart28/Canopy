@@ -1974,3 +1974,86 @@ The np 4 result matches T5b's launch 5 (690.5 against T1's 698.0). Same-job exac
 **Affects:**
 - The sweep: the two new job scripts lack an `SPDX-License-Identifier` line, as the earlier cheap-maintain job scripts do (`## T5b review` nit 1, deferred to the sweep).
 - The sweep: the README Known Issues paragraph "Multi-node HIP runs … segfault at exit" was extended (this section).
+
+## T6 review
+
+**Verdict:** Passed
+**Reviewed:** `db219c0^..d0adbb0`
+**Evidence:** implementing session's jobs, output read.
+
+- `f3po4pck1zF1` (`scripts/tuolumne/run_maintain_replay_t6.flux`, flux output
+  `build-tuolumne/maintain_replay/canopy-maintain-replay-t6.f3po4pck1zF1.log`
+  and the six `replay_t6_L<n>_*.f3po4pck1zF1.log`): COMPLETED, rc 0, queue
+  wait 1 s, run time 2.7 min. Echoes HEAD `db219c0` with an empty
+  `git status --porcelain -- src examples tests`. The one later code-side
+  commit, `d0adbb0`, touches only `README.md`, so the binary is current. All
+  six launches print `REPLAY_DONE` and rc 0, with no error line in any
+  per-launch log.
+- `f3po4qi1KLiT` (`run_maintain_replay_t6_np16.flux`, output
+  `canopy-maintain-replay-t6-np16.f3po4qi1KLiT.log`, launch log
+  `replay_t6_L7_dense_np16.f3po4qi1KLiT.log`): FAILED rc 139, queue wait
+  69 s, run time 48 s. All 12 `REPLAY` lines and `REPLAY_DONE` precede flux's
+  `Segmentation fault`, the README Known Issue. np 16 is information only and
+  enters no criterion.
+
+Both directions, from the `REPLAY` lines. The failure direction: L1 and L3
+(`dense/`, `ExactTopology`, np 1 and np 4) give 12 × Rebalance/`KeysChanged`
+with `keys_changed` 92 93 121 73 98 67 75 93 98 84 66 75 and `ilist_builds`
+2..13. The new path: L2 and L4 (admissible + complete octants +
+`NearOccupied`) give 12 × Migrate/None, `strays=0` and `outside_live=0` on
+every line, `pruned_leaves=163`, `ilist_builds` 1 throughout, and `max_leaf`
+69–79. L5 and L6 (`sparse/`) give 6 × Migrate/None, `max_leaf` up to 93. At
+level 2013, `REPLAY_FIELD` gives `rel=6.015325e-03` at np 1 and at np 4,
+within 8.1e-3. The two gradient files are 483,074 × 9 × 8 bytes. The
+decision medians were recomputed from the `REPLAY_MEDIAN` and per-level
+`drv_call_wall` lines: the median per-evaluation sum is 1578.05 (L1) against
+1735.0 (L2) ms, and the `m2l_kernel` and `maint_sweep_setup` medians match
+the log's table. The defaults therefore stay, as the Met. paragraph says.
+
+Reading:
+- `gather_gradient` and `gradient_io` are entered by every rank after every
+  solve. The level test reads only replicated values, so the `MPI_Gather` /
+  `MPI_Gatherv` calls are reached on every rank. Each rank-local check before
+  them calls `fail`, which is `MPI_Abort`. The buffers handed to MPI are host
+  `std::vector`s filled from mirrors taken after `Kokkos::fence()`. The dump
+  and the comparison run outside `measure()`, so they add nothing to the
+  timed calls.
+- The row mapping is right: rank 0 rejects a gathered row that is out of
+  range or repeated, and np 1 and np 4 agree on `max_abs_diff` to 7 digits.
+  A wrong mapping would give an O(1) difference.
+- Every touched file is in **Fill in**. `src/Canopy_Solver.hpp` and
+  `tests/tstLaplaceSolve.hpp` are untouched, as the unchanged defaults
+  require. The README rows give the defaults, and the "Between timesteps"
+  paragraph gives the measured reason. The Known Issues addition follows
+  CLAUDE.md "Record known issues".
+- **Removes** is nothing. The diff made nothing dead. No history-narrating
+  comment, TODO or `#if 0` was added. No `tasks/cheap-maintain_*.md` prompt
+  file remains.
+
+Mechanical pass (`review_checks.py`):
+- K4 (2) are the one-shot host mirrors in `gather_gradient`, which runs at
+  one level only. Dismissed.
+- M3 (3) are host `std::vector` buffers, after the fence above. Dismissed.
+- A `-Wall -Wextra` syntax-only host compile of `maintain_replay.cpp` with the
+  build's flags gives the four warnings `## T6` lists
+  (`Canopy_CommunicationPlan.hpp:1568`, `Canopy_DownwardSweep.hpp:3411`, and
+  `Canopy_TreeBuilder.hpp:312` and `:544`). None is in the example.
+
+1. [nit] `README.md:406`: the usage block
+   `[--gradient-out-level L [--gradient-out FILE] [--gradient-ref FILE]]`
+   reads as if the level may be given alone. The driver makes that a usage
+   error (`examples/06_maintain_replay/maintain_replay.cpp:560`), and the
+   log's `## T6` decisions say so. The rule is CLAUDE.md's "Keep README.md in
+   sync". The prose below the block says what each flag does, so the gap is
+   small. Accepted; fold into any later edit of that block.
+2. [nit] The two new job scripts have no `SPDX-License-Identifier` line. This
+   is the same as `## T5b review` nit 1, which defers the question to the
+   sweep.
+3. [follow-up] On the kept path, `maint_sweep_setup` over the complete tree
+   (537 ms at np 1 against 130 ms on the tree without empty leaves) is, with
+   `m2l_kernel`, what makes admissible slower at np 1. Making the sweep setups
+   cheaper is listed under Out of scope. So is skipping empty live cells in
+   the kernels (R3). Either would be a new task if the user wants
+   `AdmissibleTopology` to pay off at np 1.
+
+**Affects:** none
