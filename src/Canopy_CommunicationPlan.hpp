@@ -25,6 +25,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <set>
+#include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -248,6 +250,32 @@ class CommunicationPlan
     const P2PPlan& p2p_plan() const { return _p2p_plan; }
     bool valid() const { return _valid; }
 
+    // Live set of the last build(), indexed like its `cells`: 1 for a cell
+    // the traversal visits (EmptyLeafPairs). Every entry is 1 under All.
+    const std::vector<char>& live_cells() const { return _live; }
+
+    // Leaves outside the live set of the last build().
+    int num_pruned_leaves() const { return _num_pruned_leaves; }
+
+    // Leaves of `cells` with global_count > 0 that are outside the live set
+    // of the last build(). The plan is valid for those counts only when this
+    // is 0. `cells` must be the cell list of that build (same keys and order)
+    // with current counts; a list of another size throws std::logic_error.
+    // Reads replicated data only, so needs no collective.
+    long long occupied_leaves_outside_live( const std::vector<CellInfo>& cells ) const
+    {
+        if ( cells.size() != _live.size() )
+            throw std::logic_error(
+                "Canopy::CommunicationPlan::occupied_leaves_outside_live: "
+                "cell list has " +
+                std::to_string( cells.size() ) + " cells, the live set " +
+                std::to_string( _live.size() ) );
+        long long n = 0;
+        for ( std::size_t i = 0; i < cells.size(); i++ )
+            n += cells[i].is_leaf && cells[i].global_count > 0 && !_live[i];
+        return n;
+    }
+
     // Invalidate — call when tree changes
     void invalidate() { _valid = false; }
 
@@ -302,6 +330,10 @@ class CommunicationPlan
     // occurrence, as _cell_map does.
     bool _indexed_build = true;
     EmptyLeafPairs _empty_leaf_pairs = EmptyLeafPairs::All;
+    // Live set per cell of the last build() (live_cells()), and its count of
+    // pruned leaves. The traversals push no pair naming a cell with 0.
+    std::vector<char> _live;
+    int _num_pruned_leaves = 0;
     std::unordered_map<MortonKey, int> _key_to_idx;
     std::vector<int> _child_idx;   // 8 per cell, -1 where absent
     std::vector<int> _parent_idx;  // -1 for the root and unreachable cells
@@ -432,6 +464,10 @@ class CommunicationPlan
     // Compute _subtree_relevant bottom-up.
     void compute_subtree_relevance( const std::vector<CellInfo>& cells );
 
+    // Fill _live and _num_pruned_leaves (EmptyLeafPairs). Needs the key
+    // lookup of the current build mode (_cell_map or _key_to_idx).
+    void compute_live_set( const std::vector<CellInfo>& cells );
+
     // Single dual-tree traversal that fills _m2l_plan.interaction_lists,
     // _p2p_plan.neighbor_lists, and the scratch send/receive/ghost sets.
     void build_all_interaction_lists( const std::vector<CellInfo>& cells );
@@ -516,6 +552,82 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::compute_subtree_relevance(
         if ( it != _subtree_relevant.end() )
             it->second = true;
     }
+}
+
+// --------------------------------------------------------------------------
+// compute_live_set
+//
+// Under NearOccupied a cell is live if it is an occupied leaf, an empty leaf
+// touching an occupied leaf (for_each_touching_leaf, marked from both sides
+// so each touching pair counts whichever side the walk starts from), or an
+// internal cell with a live child. Computed from the replicated cell list
+// and global counts, so every rank gets the same set.
+// --------------------------------------------------------------------------
+template <class MemorySpace, class ExecutionSpace>
+void CommunicationPlan<MemorySpace, ExecutionSpace>::compute_live_set(
+    const std::vector<CellInfo>& cells )
+{
+    const int n = static_cast<int>( cells.size() );
+    _num_pruned_leaves = 0;
+    if ( _empty_leaf_pairs == EmptyLeafPairs::All )
+    {
+        _live.assign( n, 1 );
+        return;
+    }
+
+    auto lookup = [&]( MortonKey k ) -> const CellInfo*
+    {
+        if ( _indexed_build )
+        {
+            auto it = _key_to_idx.find( k );
+            return it == _key_to_idx.end() ? nullptr : &cells[it->second];
+        }
+        auto it = _cell_map.find( k );
+        return it == _cell_map.end() ? nullptr : it->second;
+    };
+
+    _live.assign( n, 0 );
+    int max_d = 0;
+    for ( int i = 0; i < n; i++ )
+    {
+        const CellInfo& c = cells[i];
+        max_d = std::max( max_d, c.depth );
+        if ( c.is_leaf && c.global_count > 0 )
+            _live[i] = 1;
+    }
+    for ( int i = 0; i < n; i++ )
+    {
+        const CellInfo& x = cells[i];
+        if ( !x.is_leaf )
+            continue;
+        const bool x_occupied = x.global_count > 0;
+        for_each_touching_leaf( x, lookup,
+                                [&]( const CellInfo& nb )
+                                {
+                                    const bool nb_occupied = nb.global_count > 0;
+                                    if ( x_occupied && !nb_occupied )
+                                        _live[&nb - cells.data()] = 1;
+                                    else if ( nb_occupied && !x_occupied )
+                                        _live[i] = 1;
+                                } );
+    }
+
+    // Deepest first, so a cell is final before it marks its parent.
+    std::vector<std::vector<int>> by_depth( max_d + 1 );
+    for ( int i = 0; i < n; i++ )
+        if ( cells[i].key != ROOT_KEY )
+            by_depth[cells[i].depth].push_back( i );
+    for ( int d = max_d; d >= 1; d-- )
+        for ( int i : by_depth[d] )
+        {
+            if ( !_live[i] )
+                continue;
+            if ( const CellInfo* p = lookup( parent_key( cells[i].key ) ) )
+                _live[p - cells.data()] = 1;
+        }
+
+    for ( int i = 0; i < n; i++ )
+        _num_pruned_leaves += cells[i].is_leaf && !_live[i];
 }
 
 // --------------------------------------------------------------------------
@@ -625,7 +737,9 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::emit_p2p_pair(
 //
 // Subtree-relevance pruning skips any (T, S) where neither side touches
 // this rank's processed cells, so the global pair set is enumerated only
-// where it intersects this rank's compute or comm responsibilities.
+// where it intersects this rank's compute or comm responsibilities. A child
+// outside the live set (compute_live_set) is never pushed, so no pair names
+// one; under EmptyLeafPairs::All every cell is live.
 // --------------------------------------------------------------------------
 template <class MemorySpace, class ExecutionSpace>
 void CommunicationPlan<MemorySpace, ExecutionSpace>::
@@ -648,6 +762,8 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::
     // no further hashing. Saves 2 hash lookups per visited pair vs. the
     // MortonKey-on-stack variant.
     using CellPair = std::pair<const CellInfo*, const CellInfo*>;
+    // No pair naming a cell outside the live set is pushed.
+    auto live = [&]( const CellInfo* c ) { return _live[c - _cells_base] != 0; };
     std::vector<CellPair> stack;
     stack.reserve( 1024 );
     stack.push_back( { root_it->second, root_it->second } );
@@ -684,7 +800,7 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::
             for ( int i = 0; i < 8; i++ )
             {
                 auto ci_it = _cell_map.find( child_key( T->key, i ) );
-                if ( ci_it != _cell_map.end() )
+                if ( ci_it != _cell_map.end() && live( ci_it->second ) )
                     children[i] = ci_it->second;
             }
             for ( int i = 0; i < 8; i++ )
@@ -724,7 +840,7 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::
             for ( int oct = 0; oct < 8; oct++ )
             {
                 auto ck_it = _cell_map.find( child_key( T->key, oct ) );
-                if ( ck_it != _cell_map.end() )
+                if ( ck_it != _cell_map.end() && live( ck_it->second ) )
                     stack.push_back( { ck_it->second, S } );
             }
         }
@@ -733,7 +849,7 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::
             for ( int oct = 0; oct < 8; oct++ )
             {
                 auto ck_it = _cell_map.find( child_key( S->key, oct ) );
-                if ( ck_it != _cell_map.end() )
+                if ( ck_it != _cell_map.end() && live( ck_it->second ) )
                     stack.push_back( { T, ck_it->second } );
             }
         }
@@ -1279,6 +1395,8 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::
     stack.push_back( { root_it->second, root_it->second } );
 
     const int* child = _child_idx.data();
+    // No pair naming a cell outside the live set is pushed.
+    const char* live = _live.data();
     while ( !stack.empty() )
     {
         const auto [t, s] = stack.back();
@@ -1300,11 +1418,11 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::
             const int* ch = child + static_cast<std::size_t>( t ) * 8;
             for ( int i = 0; i < 8; i++ )
             {
-                if ( ch[i] < 0 )
+                if ( ch[i] < 0 || !live[ch[i]] )
                     continue;
                 for ( int j = i; j < 8; j++ )
                 {
-                    if ( ch[j] < 0 )
+                    if ( ch[j] < 0 || !live[ch[j]] )
                         continue;
                     stack.push_back( { ch[i], ch[j] } );
                 }
@@ -1330,14 +1448,14 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::
         {
             const int* ch = child + static_cast<std::size_t>( t ) * 8;
             for ( int oct = 0; oct < 8; oct++ )
-                if ( ch[oct] >= 0 )
+                if ( ch[oct] >= 0 && live[ch[oct]] )
                     stack.push_back( { ch[oct], s } );
         }
         else
         {
             const int* ch = child + static_cast<std::size_t>( s ) * 8;
             for ( int oct = 0; oct < 8; oct++ )
-                if ( ch[oct] >= 0 )
+                if ( ch[oct] >= 0 && live[ch[oct]] )
                     stack.push_back( { t, ch[oct] } );
         }
     }
@@ -1469,6 +1587,12 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::build(
             for ( const auto& c : cells )
                 _cell_map[c.key] = &c;
         }
+    }
+
+    {
+        CANOPY_SCOPED_TIMER_DETAILED(
+            Canopy::Profiling::TIMER_COMMPLAN_LIVE_SET );
+        compute_live_set( cells );
     }
 
     // Vertical plans (M2M / L2L) follow the parent-child topology and are

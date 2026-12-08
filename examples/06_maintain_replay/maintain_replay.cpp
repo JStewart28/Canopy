@@ -33,14 +33,15 @@
 //   REPLAY level=<l> action=<a> reason=<r> keys_changed=<k> strays=<s>
 //          max_leaf=<m> imbalance=<i> cells=<c> leaves=<n> empty_leaves=<e>
 //          ilist_builds=<b> m2l_pairs=<p> p2p_pairs=<q> m2l_fallback=<f>
-//          fb_range=<g> fb_cap=<c>
+//          fb_range=<g> fb_cap=<c> outside_live=<o> pruned_leaves=<u>
 //                                                   (one per auto_maintain)
 // m2l_pairs and p2p_pairs are the directed (target, source) pairs of the
 // communication plan, summed over ranks: the M2L interaction lists and the
 // P2P neighbour lists (self pairs included). m2l_fallback is the M2L pairs
 // taking the per-pair fallback in the last interaction-list build, and
 // fb_range / fb_cap split it by reason (range guard, count cap), each summed
-// over ranks; -1 where a rank cannot report it.
+// over ranks; -1 where a rank cannot report it. outside_live and
+// pruned_leaves are the report's occupied_outside_live and num_pruned_leaves.
 //   CANOPY_TIMER <ctx> key=<k> min_s=<> max_s=<> mean_s=<>
 //   REPLAY_MEDIAN <ctx> key=<k> n=<> median_mean_s=<> median_max_s=<>
 // The timer lines carry, per call, every key the profiling build
@@ -125,6 +126,7 @@ static const char* reason_name( Report::Reason r )
     case Report::Reason::Strays: return "Strays";
     case Report::Reason::LeafOccupancy: return "LeafOccupancy";
     case Report::Reason::RankImbalance: return "RankImbalance";
+    case Report::Reason::OutsideLiveSet: return "OutsideLiveSet";
     }
     return "Unknown";
 }
@@ -568,12 +570,14 @@ int main( int argc, char* argv[] )
                              "strays=%lld max_leaf=%d imbalance=%.4f cells=%d "
                              "leaves=%d empty_leaves=%d ilist_builds=%d "
                              "m2l_pairs=%lld p2p_pairs=%lld m2l_fallback=%lld "
-                             "fb_range=%lld fb_cap=%lld\n",
+                             "fb_range=%lld fb_cap=%lld outside_live=%lld "
+                             "pruned_leaves=%d\n",
                              tag, level, action_name( r.action ),
                              reason_name( r.reason ), r.keys_changed, r.strays,
                              r.max_leaf_count, r.rank_imbalance, r.num_cells,
                              r.num_leaves, r.num_empty_leaves, ilb, g_pairs[0],
-                             g_pairs[1], g_pairs[2], g_pairs[3], g_pairs[4] );
+                             g_pairs[1], g_pairs[2], g_pairs[3], g_pairs[4],
+                             r.occupied_outside_live, r.num_pruned_leaves );
                 std::fflush( stdout );
             }
         };

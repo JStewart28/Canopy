@@ -63,10 +63,11 @@ Canopy::Solver<...> solver( MPI_Comm comm, const Canopy::FmmConfig& cfg );
 | `indexed_comm_plan` | Build the communication plan through per-cell index arrays (children, owner, subtree relevance) instead of a hash lookup at every step of its dual-tree traversal, and group and de-duplicate the traversal's emissions once afterwards instead of inserting each send, receive and ghost into a `std::set`. The plan is identical either way, so this selects cost only. The plan is rebuilt at every rebalance, which `auto_maintain` under `ExactTopology` chooses whenever any cell key changed. | `true` |
 | `dense_key_classify` | De-duplicate the interaction list's canonical M2L keys (stage 3 of `build_interaction_list_device`) through one dense table with a slot per key the range guards admit, claimed by each pair in first-occurrence order, instead of a `std::unordered_map` per host thread merged afterwards. Both admit keys in the same order, so the operator columns, every pair's `op_idx` and the fallback pairs are identical either way; this selects cost only. The table has $(L \cdot D) \cdot 65^3$ four-byte slots, where $L$ is `max_depth + 1` if the basis keeps the level (`key_needs_level`) and 1 otherwise, and $D$ is $2 \cdot$ `m2l_key_dd_max` $+ 1$ if it keeps `dd` and 1 otherwise: 3.0 M slots for `CartesianTaylorBasis` at `max_depth` 10, 3.6 M for `LaplaceKernel`. | `true` |
 | `tree_balance_max_level_delta` | Balance the tree at the end of every tree build: refine any leaf more than this many levels shallower than a leaf it touches (by a face, an edge or a corner), to a fixed point. In levels, `>= 1`; `1` is the 2:1 balance, and a value below `1` throws. Refinement creates only occupied children, so every cell stays occupied, unless `complete_octants` is set; balancing then keeps complete octants, and every leaf it refines gets all eight children, an empty one as a leaf with zero particles. Moves the cell set for every basis, at a cost in cells that depends on the distribution (1.10-1.28x on the two-scale test fixture at `1`). Off by default because it does not pay there: at `1` it also raises the M2L pairs refused to the per-pair fallback 1.6-3.5x (362-556 more per run), each about 12x a table pair's cost on SERIAL and 52-109x on HIP. `TreeBuilder::update()` does not balance. | `TREE_BALANCE_OFF` (off) |
-| `complete_octants` | Emit all eight children of every split cell at every tree build. An empty child is a leaf with zero particles, and is never split further. A particle that moves anywhere inside the root box then still lands in an existing leaf. Empty leaves have zero multipoles, so they change no field value; they only add M2L and P2P pairs (1.75x the leaves on the recorded deforming-sheet trajectory). Required by `maintain_policy = AdmissibleTopology`. | `false` |
+| `complete_octants` | Emit all eight children of every split cell at every tree build. An empty child is a leaf with zero particles, and is never split further. A particle that moves anywhere inside the root box then still lands in an existing leaf. Empty leaves have zero multipoles, so they change no field value; they only add M2L and P2P pairs (1.75x the leaves on the recorded deforming-sheet trajectory); `empty_leaf_pairs` drops most of those pairs. Required by `maintain_policy = AdmissibleTopology` and by `empty_leaf_pairs = NearOccupied`. | `false` |
 | `maintain_policy` | How `auto_maintain()` decides whether the current tree can be kept: `MaintainPolicy::ExactTopology` (keep it only if a fresh build gives the same cell keys) or `MaintainPolicy::AdmissibleTopology` (keep it while it is admissible; see "Between timesteps" under Typical Usage Pattern). `AdmissibleTopology` without `complete_octants` throws `std::invalid_argument` from the `Solver` constructor. | `ExactTopology` |
 | `max_leaf_occupancy_factor` | `AdmissibleTopology`: a kept tree is rebalanced once its largest leaf holds more than this times `ncrit` particles. Dimensionless, `> 1`; otherwise the `Solver` constructor throws `std::invalid_argument`. | `2.0` |
 | `rebalance_imbalance_tolerance` | `AdmissibleTopology`: a kept tree is rebalanced once, after particles are redistributed to the current owners, max over ranks of local particle count ÷ mean − 1 exceeds this. Dimensionless, `>= 0`; a negative value throws `std::invalid_argument` from the `Solver` constructor. | `0.10` |
+| `empty_leaf_pairs` | Which pairs naming an empty leaf the communication plan keeps. `EmptyLeafPairs::All` keeps every pair. `EmptyLeafPairs::NearOccupied` computes a live set at each plan build: the occupied leaves, the empty leaves touching an occupied leaf (by a face, an edge or a corner), and every internal cell with a live child. No M2L or P2P pair names a cell outside it, so those pairs are never classified, evaluated or exchanged; the field is unchanged, since an empty leaf contributes zero. The plan then depends on which leaves were occupied at its build: every path that reuses it (`migrate()` and `auto_maintain`'s Migrate under either policy) first checks that no occupied leaf is outside the live set, and otherwise rebalances with reason `OutsideLiveSet`. `NearOccupied` without `complete_octants` throws `std::invalid_argument` from the `Solver` constructor. | `All` |
 
 The multipole far-field is built from the **unsoftened** `1/r` Laplace kernel, so
 it is only accurate where the Plummer `softening` is negligible (separation
@@ -143,16 +144,18 @@ Under either `FmmConfig::maintain_policy`, a particle outside the bounding box
 gives `Rebuild`. Then:
 
 - `MaintainPolicy::ExactTopology` (default) builds a fresh tree from the
-  current positions. If its cell-key set differs from the current one, the
-  result is `Rebalance` (repartition, communication plan, sweep setups);
-  otherwise `Migrate` (redistribute; the communication plan and the device
+  current positions. If its cell-key set differs from the current one, or an
+  occupied leaf is outside the communication plan's live set
+  (`empty_leaf_pairs`), the result is `Rebalance` (repartition, communication
+  plan, sweep setups); otherwise `Migrate` (redistribute; the communication plan and the device
   interaction list are reused).
 - `MaintainPolicy::AdmissibleTopology` keeps the current tree and builds
   nothing while the tree stays admissible. It bins every particle into the
   existing cells on the device (`TreeBuilder::rebin`). A particle that
   reaches no leaf (a stray), or a leaf holding more than
-  `max_leaf_occupancy_factor × ncrit` particles, gives `Rebalance`. Otherwise
-  it redistributes the particles to the leaves' current owners; a per-rank
+  `max_leaf_occupancy_factor × ncrit` particles, gives `Rebalance`, as does
+  an occupied leaf outside the communication plan's live set
+  (`empty_leaf_pairs`). Otherwise it redistributes the particles to the leaves' current owners; a per-rank
   imbalance above `rebalance_imbalance_tolerance` gives `Rebalance`.
   Otherwise the result is `Migrate`: sort by leaf and the sweep setups, with
   the communication plan and the device interaction list kept. A `Rebalance`
@@ -169,12 +172,14 @@ particle count per call.
 | Field | Meaning |
 |---|---|
 | `action` | The path taken (`setup()` and `rebuild()` report `Rebuild`) |
-| `reason` | `MaintenanceReport::Reason`: `KeysChanged` (a fresh build's cell keys differ; `ExactTopology`), `Escaped` (a particle left the root box), `Strays`, `LeafOccupancy` or `RankImbalance` (the admissibility check a kept tree failed; `AdmissibleTopology`), or `None` (the caller chose the path, or `auto_maintain` took Migrate) |
+| `reason` | `MaintenanceReport::Reason`: `KeysChanged` (a fresh build's cell keys differ; `ExactTopology`), `Escaped` (a particle left the root box), `Strays`, `LeafOccupancy` or `RankImbalance` (the admissibility check a kept tree failed; `AdmissibleTopology`), `OutsideLiveSet` (an occupied leaf is outside the live set of the communication plan the call would reuse; `migrate()` and either policy, with `empty_leaf_pairs = NearOccupied`), or `None` (the caller chose the path, or `auto_maintain` took Migrate) |
 | `keys_changed` | Size of the symmetric difference of the cell-key sets before and after a fresh build, from `auto_maintain` under `ExactTopology` and from `migrate()`; −1 from paths that compare no key sets, including every `AdmissibleTopology` path |
 | `strays` | Particles that reached no leaf of the kept tree, from `auto_maintain` under `AdmissibleTopology` (except on `Rebuild`); −1 elsewhere (not computed) |
 | `max_leaf_count` | Largest leaf global particle count in the resulting tree |
 | `rank_imbalance` | max over ranks of local particle count ÷ mean − 1, after the call |
 | `num_cells`, `num_leaves`, `num_empty_leaves` | Cell and leaf counts of the resulting tree; `num_empty_leaves` is 0 unless `complete_octants` is set |
+| `occupied_outside_live` | Occupied leaves outside the live set of the communication plan the call would reuse, from `migrate()` and `auto_maintain` when they check a plan for reuse; −1 when the call checked none. 0 under `EmptyLeafPairs::All` |
+| `num_pruned_leaves` | Leaves outside the live set of the communication plan in force after the call; 0 under `EmptyLeafPairs::All` |
 
 ### Minimal End-to-End Example
 
@@ -362,9 +367,14 @@ The basis is `CartesianTaylorBasis`, order 3 (a compile-time constant), three
 charge components fixed by row from `mt19937(1234)`, U[−1, 1]. Per evaluation
 rank 0 prints a `REPLAY level=… action=… reason=… keys_changed=… strays=…
 max_leaf=… imbalance=… cells=… leaves=… empty_leaves=… ilist_builds=…
-m2l_pairs=… p2p_pairs=…` line from `last_maintenance()` (the pair counts are the
+m2l_pairs=… p2p_pairs=… m2l_fallback=… fb_range=… fb_cap=… outside_live=…
+pruned_leaves=…` line from `last_maintenance()` (the pair counts are the
 communication plan's directed M2L interaction-list and P2P neighbour-list
-entries, self pairs included, summed over ranks), and `CANOPY_TIMER` lines as `scaling_breakdown` does;
+entries, self pairs included, summed over ranks; `m2l_fallback` is the M2L
+pairs the last interaction-list build sent to the per-pair fallback, split by
+reason into `fb_range` (range guard) and `fb_cap` (count cap), summed over
+ranks; `outside_live` and `pruned_leaves` are the report's
+`occupied_outside_live` and `num_pruned_leaves`), and `CANOPY_TIMER` lines as `scaling_breakdown` does;
 at the end, `REPLAY_MEDIAN` lines give each key's median over the evaluations.
 The defaults are the configuration the recorded deforming-sheet trajectory
 was measured with:
@@ -375,6 +385,7 @@ maintain_replay [--ncrit 64] [--max-depth 10] [--mac-theta 0.3] [--bbox-tol 0.1]
                 [--maintain-policy exact|admissible (exact)]
                 [--max-leaf-occupancy-factor 2.0]
                 [--rebalance-imbalance-tolerance 0.10]
+                [--empty-leaf-pairs all|near-occupied (all)]
                 [--replication-depth 3]
                 [--imbalance-tolerance 0.10] [--softening 0.04]
                 [--near-softening-factor 0] [--m2l-op-count-cap 262144]
@@ -383,7 +394,9 @@ maintain_replay [--ncrit 64] [--max-depth 10] [--mac-theta 0.3] [--bbox-tol 0.1]
 
 `--bbox-tol` sets all six bounding-box tolerances. Tree balancing is off. The
 job script is
-[scripts/tuolumne/run_maintain_replay.flux](scripts/tuolumne/run_maintain_replay.flux).
+[scripts/tuolumne/run_maintain_replay.flux](scripts/tuolumne/run_maintain_replay.flux);
+[scripts/tuolumne/run_maintain_replay_live.flux](scripts/tuolumne/run_maintain_replay_live.flux)
+runs `dense/` with and without `--empty-leaf-pairs near-occupied`.
 
 ## Algorithm and Design Documentation
 

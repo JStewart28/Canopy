@@ -209,7 +209,9 @@ struct MaintenanceDispatch;
 // maintenance call after step s's solve. ilist_builds[s] is
 // interaction_list_build_count() after step s's solve; one extra solve
 // after the loop gives ilist_builds[num_steps]. reason is the
-// MaintenanceReport::Reason as an int.
+// MaintenanceReport::Reason as an int. setup_pruned_leaves is setup()'s
+// num_pruned_leaves; first_grad (rank 0 only) is the first solve's gradient,
+// 3 per particle, indexed by GlobalId.
 struct MaintainTrace
 {
     std::vector<int> action;
@@ -218,6 +220,8 @@ struct MaintainTrace
     std::vector<int> max_leaf;
     std::vector<double> imbalance;
     std::vector<int> ilist_builds;
+    int setup_pruned_leaves = 0;
+    std::vector<double> first_grad;
 };
 
 template <class Solver, class AoSoA>
@@ -280,12 +284,14 @@ inline void testMultiStepGravity(
     // maintain_policy, max_leaf_occupancy_factor: the FmmConfig fields.
     // trace: if non-null, filled per step (see MaintainTrace), identically
     //   on every rank.
+    // empty_leaf_pairs: FmmConfig::empty_leaf_pairs.
     bool clustered = false, double mac_theta_override = 0.0,
     long long* out_max_fallback_total = nullptr,
     double probe_field_tol = 0.0, bool complete_octants = false,
     Canopy::MaintainPolicy maintain_policy =
         Canopy::MaintainPolicy::ExactTopology,
-    double max_leaf_occupancy_factor = 2.0, MaintainTrace* trace = nullptr )
+    double max_leaf_occupancy_factor = 2.0, MaintainTrace* trace = nullptr,
+    Canopy::EmptyLeafPairs empty_leaf_pairs = Canopy::EmptyLeafPairs::All )
 {
     using namespace MultiSolveTest;
 
@@ -458,9 +464,12 @@ inline void testMultiStepGravity(
     cfg.complete_octants = complete_octants;
     cfg.maintain_policy = maintain_policy;
     cfg.max_leaf_occupancy_factor = max_leaf_occupancy_factor;
+    cfg.empty_leaf_pairs = empty_leaf_pairs;
     Solver_t solver( MPI_COMM_WORLD, cfg );
     solver.template setup<Position, Charge>( particles,
                                              num_particles_per_rank );
+    if ( trace )
+        trace->setup_pruned_leaves = solver.last_maintenance().num_pruned_leaves;
     if ( complete_octants && rank == 0 )
     {
         std::printf( "[t2-multisolve] case %s nprocs %d setup cells %d "
@@ -519,6 +528,41 @@ inline void testMultiStepGravity(
         if ( trace )
             trace->ilist_builds.push_back(
                 solver.downward().interaction_list_build_count() );
+        if ( trace && step == 0 )
+        {
+            const int n_loc = solver.num_local_particles();
+            auto g_h = Kokkos::create_mirror_view_and_copy(
+                Kokkos::HostSpace(), solver.gradient() );
+            auto id_h = Canopy::create_mirror_view_and_copy(
+                Kokkos::HostSpace(), Cabana::slice<GlobalId>( particles ),
+                "trace_gid" );
+            std::vector<double> loc( 4 * n_loc );
+            for ( int i = 0; i < n_loc; i++ )
+            {
+                loc[4 * i] = id_h( i );
+                for ( int d = 0; d < 3; d++ )
+                    loc[4 * i + 1 + d] = g_h( i, 0, d );
+            }
+            const int len = 4 * n_loc;
+            std::vector<int> lens( nprocs ), displs( nprocs, 0 );
+            MPI_Gather( &len, 1, MPI_INT, lens.data(), 1, MPI_INT, 0,
+                        MPI_COMM_WORLD );
+            for ( int r = 1; r < nprocs; r++ )
+                displs[r] = displs[r - 1] + lens[r - 1];
+            std::vector<double> all( rank == 0 ? 4 * total_particles : 0 );
+            MPI_Gatherv( loc.data(), len, MPI_DOUBLE, all.data(), lens.data(),
+                         displs.data(), MPI_DOUBLE, 0, MPI_COMM_WORLD );
+            if ( rank == 0 )
+            {
+                trace->first_grad.assign( 3 * total_particles, 0.0 );
+                for ( int i = 0; i < total_particles; i++ )
+                {
+                    const int gid = static_cast<int>( all[4 * i] );
+                    for ( int d = 0; d < 3; d++ )
+                        trace->first_grad[3 * gid + d] = all[4 * i + 1 + d];
+                }
+            }
+        }
 
         // Fallback-count probe. Each rank's downward sweep tracks how many
         // refused pairs it carried through m2l_translate this build;
@@ -1575,8 +1619,9 @@ TEST( MultiSolve, AutoRebalance )
 // after that hold leaves at max_depth far above ncrit, which every later
 // evaluation rejects for occupancy.
 //---------------------------------------------------------------------------//
-inline void testAutoAdmissibleArm( const char* label, double factor,
-                                   MaintainTrace& trace, int counts[3] )
+inline void testAutoAdmissibleArm(
+    const char* label, double factor, MaintainTrace& trace, int counts[3],
+    Canopy::EmptyLeafPairs empty_leaf_pairs = Canopy::EmptyLeafPairs::All )
 {
     testMultiStepGravity( MultiSolveTest::Mode::Auto, label,
                           /*npp=*/200, /*nsteps=*/8,
@@ -1590,7 +1635,74 @@ inline void testAutoAdmissibleArm( const char* label, double factor,
                           /*probe_field_tol=*/1.9e-6,
                           /*complete_octants=*/true,
                           Canopy::MaintainPolicy::AdmissibleTopology, factor,
-                          &trace );
+                          &trace, empty_leaf_pairs );
+}
+
+// Rank 0 prints one line per arm: the action counts, each step's
+// action:reason:max_leaf, and the build count after each solve.
+inline void printAdmissibleTrace( const char* tag, const char* label,
+                                  const MaintainTrace& t, const int counts[3] )
+{
+    int rank, nprocs;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+    if ( rank != 0 )
+        return;
+    std::string seq, builds;
+    for ( std::size_t s = 0; s < t.action.size(); ++s )
+    {
+        seq += std::to_string( t.action[s] ) + ":" +
+               std::to_string( t.reason[s] ) + ":" +
+               std::to_string( t.max_leaf[s] ) + " ";
+    }
+    for ( int b : t.ilist_builds )
+        builds += std::to_string( b ) + " ";
+    double max_imb = 0.0;
+    for ( double x : t.imbalance )
+        max_imb = std::max( max_imb, x );
+    std::printf( "%s arm %s nprocs %d migrate %d rebalance "
+                 "%d rebuild %d action:reason:max_leaf [ %s] "
+                 "ilist_builds [ %s] max_imbalance %.4f\n",
+                 tag, label, nprocs, counts[0], counts[1], counts[2],
+                 seq.c_str(), builds.c_str(), max_imb );
+    std::fflush( stdout );
+}
+
+// An arm that must keep the tree: at least one Migrate, each with reason
+// None and the interaction-list build count flat across it; every Rebalance
+// or Rebuild raises the count by one; no stray except on a Rebuild.
+inline void expectKeptArm( const MaintainTrace& t )
+{
+    using namespace MultiSolveTest;
+    using Solver_t =
+        Solver<TEST_MEMSPACE, TEST_EXECSPACE, double, P_ORDER, /*NComps=*/1>;
+    using Action = Solver_t::MaintenanceAction;
+    using Reason = Solver_t::MaintenanceReport::Reason;
+    ASSERT_EQ( t.ilist_builds.size(), t.action.size() + 1 );
+    int kept = 0;
+    for ( std::size_t s = 0; s < t.action.size(); ++s )
+    {
+        const int across = t.ilist_builds[s + 1] - t.ilist_builds[s];
+        if ( t.action[s] == static_cast<int>( Action::Migrate ) )
+        {
+            ++kept;
+            EXPECT_EQ( t.reason[s], static_cast<int>( Reason::None ) )
+                << "step " << s;
+            EXPECT_EQ( across, 0 )
+                << "step " << s
+                << ": the build count rose across a kept-tree Migrate";
+        }
+        else
+        {
+            EXPECT_EQ( across, 1 )
+                << "step " << s << ": a Rebalance or Rebuild did not "
+                                   "rebuild the interaction list once";
+        }
+        if ( t.action[s] != static_cast<int>( Action::Rebuild ) )
+            EXPECT_EQ( t.strays[s], 0 )
+                << "step " << s << ": a stray with complete octants";
+    }
+    EXPECT_GT( kept, 0 ) << "AdmissibleTopology never kept the tree";
 }
 
 TEST( MultiSolve, AutoAdmissible )
@@ -1601,66 +1713,13 @@ TEST( MultiSolve, AutoAdmissible )
     using Action = Solver_t::MaintenanceAction;
     using Reason = Solver_t::MaintenanceReport::Reason;
 
-    int rank, nprocs;
-    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
-
-    auto describe = [&]( const char* label, const MaintainTrace& t,
-                         const int counts[3] )
-    {
-        if ( rank != 0 )
-            return;
-        std::string seq, builds;
-        for ( std::size_t s = 0; s < t.action.size(); ++s )
-        {
-            seq += std::to_string( t.action[s] ) + ":" +
-                   std::to_string( t.reason[s] ) + ":" +
-                   std::to_string( t.max_leaf[s] ) + " ";
-        }
-        for ( int b : t.ilist_builds )
-            builds += std::to_string( b ) + " ";
-        double max_imb = 0.0;
-        for ( double x : t.imbalance )
-            max_imb = std::max( max_imb, x );
-        std::printf( "[t5-admissible] arm %s nprocs %d migrate %d rebalance "
-                     "%d rebuild %d action:reason:max_leaf [ %s] "
-                     "ilist_builds [ %s] max_imbalance %.4f\n",
-                     label, nprocs, counts[0], counts[1], counts[2],
-                     seq.c_str(), builds.c_str(), max_imb );
-        std::fflush( stdout );
-    };
-
     // ---- factor 2.0: the tree is kept ----
     {
         MaintainTrace t;
         int counts[3] = { 0, 0, 0 };
         testAutoAdmissibleArm( "factor2", 2.0, t, counts );
-        describe( "factor2", t, counts );
-        ASSERT_EQ( t.ilist_builds.size(), t.action.size() + 1 );
-        int kept = 0;
-        for ( std::size_t s = 0; s < t.action.size(); ++s )
-        {
-            const int across = t.ilist_builds[s + 1] - t.ilist_builds[s];
-            if ( t.action[s] == static_cast<int>( Action::Migrate ) )
-            {
-                ++kept;
-                EXPECT_EQ( t.reason[s], static_cast<int>( Reason::None ) )
-                    << "step " << s;
-                EXPECT_EQ( across, 0 )
-                    << "step " << s
-                    << ": the build count rose across a kept-tree Migrate";
-            }
-            else
-            {
-                EXPECT_EQ( across, 1 )
-                    << "step " << s << ": a Rebalance or Rebuild did not "
-                                       "rebuild the interaction list once";
-            }
-            if ( t.action[s] != static_cast<int>( Action::Rebuild ) )
-                EXPECT_EQ( t.strays[s], 0 )
-                    << "step " << s << ": a stray with complete octants";
-        }
-        EXPECT_GT( kept, 0 ) << "AdmissibleTopology never kept the tree";
+        printAdmissibleTrace( "[t5-admissible]", "factor2", t, counts );
+        expectKeptArm( t );
     }
 
     // ---- factor 1.0001: the failure direction ----
@@ -1668,7 +1727,7 @@ TEST( MultiSolve, AutoAdmissible )
         MaintainTrace t;
         int counts[3] = { 0, 0, 0 };
         testAutoAdmissibleArm( "factor1.0001", 1.0001, t, counts );
-        describe( "factor1.0001", t, counts );
+        printAdmissibleTrace( "[t5-admissible]", "factor1.0001", t, counts );
         int occupancy = 0;
         for ( std::size_t s = 0; s < t.action.size(); ++s )
             occupancy +=
@@ -1728,6 +1787,214 @@ TEST( MultiSolve, RefuseNegativeImbalanceTolerance )
     Canopy::FmmConfig cfg = admissibleConfig();
     cfg.rebalance_imbalance_tolerance = -0.01;
     expectSolverRefuses( cfg, "rebalance_imbalance_tolerance" );
+}
+
+TEST( MultiSolve, RefuseNearOccupiedWithoutCompleteOctants )
+{
+    Canopy::FmmConfig cfg;
+    cfg.ncrit = 16;
+    cfg.max_depth = 6;
+    cfg.empty_leaf_pairs = Canopy::EmptyLeafPairs::NearOccupied;
+    expectSolverRefuses( cfg, "empty_leaf_pairs" );
+}
+
+//---------------------------------------------------------------------------//
+// Test 4d: EmptyLeafPairs::NearOccupied on testAutoAdmissibleArm's factor-2.0
+// configuration. The arm must keep the tree as AutoAdmissible's does, with
+// the probe within 1.9e-6. The first solve's gradient must equal the same
+// configuration's under All to 1e-12 relative, per particle: pruned pairs
+// name only empty leaves, which contribute exact zeros. setup()'s
+// num_pruned_leaves is printed; at 0 the comparison exercises no pruning.
+//---------------------------------------------------------------------------//
+TEST( MultiSolve, AutoAdmissible_NearOccupied )
+{
+    int rank, nprocs;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+
+    MaintainTrace all_t, near_t;
+    int all_counts[3] = { 0, 0, 0 }, near_counts[3] = { 0, 0, 0 };
+    testAutoAdmissibleArm( "factor2_all", 2.0, all_t, all_counts,
+                           Canopy::EmptyLeafPairs::All );
+    testAutoAdmissibleArm( "factor2_near", 2.0, near_t, near_counts,
+                           Canopy::EmptyLeafPairs::NearOccupied );
+    printAdmissibleTrace( "[t5b-near]", "factor2_all", all_t, all_counts );
+    printAdmissibleTrace( "[t5b-near]", "factor2_near", near_t, near_counts );
+    expectKeptArm( near_t );
+    EXPECT_EQ( all_t.setup_pruned_leaves, 0 );
+
+    if ( rank == 0 )
+    {
+        ASSERT_EQ( near_t.first_grad.size(), all_t.first_grad.size() );
+        ASSERT_GT( near_t.first_grad.size(), 0u );
+        double max_rel = 0.0;
+        for ( std::size_t i = 0; i < all_t.first_grad.size(); i += 3 )
+        {
+            double dg2 = 0.0, g2 = 0.0;
+            for ( int d = 0; d < 3; ++d )
+            {
+                const double diff = near_t.first_grad[i + d] - all_t.first_grad[i + d];
+                dg2 += diff * diff;
+                g2 += all_t.first_grad[i + d] * all_t.first_grad[i + d];
+            }
+            const double rel = g2 > 0.0 ? std::sqrt( dg2 / g2 ) : std::sqrt( dg2 );
+            max_rel = std::max( max_rel, rel );
+            EXPECT_LE( rel, 1e-12 ) << "particle " << i / 3;
+        }
+        std::printf( "[t5b-near] nprocs %d setup_pruned_leaves %d "
+                     "first_grad_max_rel %.3e\n",
+                     nprocs, near_t.setup_pruned_leaves, max_rel );
+        std::fflush( stdout );
+    }
+}
+
+//---------------------------------------------------------------------------//
+// Test 4e: a particle moved into a pruned leaf. The draw is two tight
+// Gaussian blobs, half the particles each, around (0.25, 0.25, 0.25) and
+// (0.75, 0.75, 0.75) with sigma 0.03, clamped to [0, 1], 400 per rank from
+// mt19937(4242 + 7919 * rank); the space between them holds empty leaves
+// that touch no occupied leaf at every rank count. After setup under
+// AdmissibleTopology and NearOccupied, rank 0 moves one particle to the
+// centre of the first pruned leaf (in cell-list order) whose centre is
+// inside root_box(), so the escape check passes. auto_maintain must return
+// Rebalance with reason OutsideLiveSet and occupied_outside_live 1. The same
+// move under All, whose live set is every cell, must not give
+// OutsideLiveSet.
+//---------------------------------------------------------------------------//
+TEST( MultiSolve, OutsideLiveSet_Rebalances )
+{
+    using namespace MultiSolveTest;
+    using DataTypes = Cabana::MemberTypes<double[3], double[1]>;
+    using AoSoA_t = Cabana::AoSoA<DataTypes, TEST_MEMSPACE>;
+    using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
+    using Solver_t =
+        Solver<TEST_MEMSPACE, TEST_EXECSPACE, double, P_ORDER, /*NComps=*/1>;
+    using Action = Solver_t::MaintenanceAction;
+    using Reason = Solver_t::MaintenanceReport::Reason;
+
+    int rank, nprocs;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+    constexpr int npp = 400;
+
+    struct Arm
+    {
+        Solver_t::MaintenanceReport setup, after;
+        Action action = Action::Rebuild;
+        int num_cells = 0;
+        int leaf = -1;
+        double center[3] = { 0.0, 0.0, 0.0 };
+    };
+
+    // `to`: where rank 0's particle 0 goes; null picks the leaf here.
+    auto run = [&]( Canopy::EmptyLeafPairs mode, const double* to ) -> Arm
+    {
+        Arm arm;
+        AoSoA_ht h( "two_blobs_h", npp );
+        auto hp = Cabana::slice<0>( h );
+        auto hq = Cabana::slice<1>( h );
+        std::mt19937 gen( 4242 + 7919 * rank );
+        std::normal_distribution<double> blob( 0.0, 0.03 );
+        for ( int i = 0; i < npp; ++i )
+        {
+            const double c = ( i % 2 == 0 ) ? 0.25 : 0.75;
+            for ( int d = 0; d < 3; ++d )
+                hp( i, d ) = std::clamp( c + blob( gen ), 0.0, 1.0 );
+            hq( i, 0 ) = 1.0;
+        }
+        AoSoA_t particles( "two_blobs", npp );
+        Cabana::deep_copy( particles, h );
+
+        Canopy::FmmConfig cfg;
+        cfg.ncrit = 16;
+        cfg.max_depth = 8;
+        cfg.xmin_tol = cfg.xmax_tol = cfg.ymin_tol = cfg.ymax_tol =
+            cfg.zmin_tol = cfg.zmax_tol = 0.1;
+        cfg.replication_depth = 2;
+        cfg.softening = 0.0;
+        cfg.complete_octants = true;
+        cfg.maintain_policy = Canopy::MaintainPolicy::AdmissibleTopology;
+        cfg.empty_leaf_pairs = mode;
+        Solver_t solver( MPI_COMM_WORLD, cfg );
+        solver.template setup<0, 1>( particles, npp );
+        arm.setup = solver.last_maintenance();
+        arm.num_cells = static_cast<int>( solver.builder().cells().size() );
+
+        if ( to )
+        {
+            for ( int d = 0; d < 3; ++d )
+                arm.center[d] = to[d];
+        }
+        else
+        {
+            const auto& cells = solver.builder().cells();
+            const auto& live = solver.comm_plan().live_cells();
+            const auto& box = solver.builder().root_box();
+            for ( std::size_t i = 0; i < cells.size() && arm.leaf < 0; ++i )
+            {
+                if ( !cells[i].is_leaf || live[i] )
+                    continue;
+                bool inside = true;
+                for ( int d = 0; d < 3; ++d )
+                    inside = inside && cells[i].center[d] >= box.min[d] &&
+                             cells[i].center[d] <= box.max[d];
+                if ( !inside )
+                    continue;
+                arm.leaf = static_cast<int>( i );
+                for ( int d = 0; d < 3; ++d )
+                    arm.center[d] = cells[i].center[d];
+            }
+            if ( arm.leaf < 0 )
+                return arm;
+        }
+
+        int has_local = solver.num_local_particles() > 0;
+        MPI_Bcast( &has_local, 1, MPI_INT, 0, MPI_COMM_WORLD );
+        if ( !has_local )
+            return arm;
+        if ( rank == 0 )
+        {
+            auto m = Cabana::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                          particles );
+            auto mp = Cabana::slice<0>( m );
+            for ( int d = 0; d < 3; ++d )
+                mp( 0, d ) = arm.center[d];
+            Cabana::deep_copy( particles, m );
+        }
+        Kokkos::fence();
+        arm.action = solver.template auto_maintain<0, 1>( particles );
+        arm.after = solver.last_maintenance();
+        return arm;
+    };
+
+    const Arm near = run( Canopy::EmptyLeafPairs::NearOccupied, nullptr );
+    ASSERT_GE( near.leaf, 0 ) << "no pruned leaf with its centre in root_box()";
+    const Arm all = run( Canopy::EmptyLeafPairs::All, near.center );
+
+    if ( rank == 0 )
+    {
+        std::printf( "[t5b-outside] nprocs %d cells %d pruned_leaves %d leaf %d "
+                     "center (%.6f, %.6f, %.6f) near action %d reason %d "
+                     "outside_live %lld | all cells %d action %d reason %d "
+                     "outside_live %lld\n",
+                     nprocs, near.num_cells, near.setup.num_pruned_leaves,
+                     near.leaf, near.center[0], near.center[1], near.center[2],
+                     static_cast<int>( near.after.action ),
+                     static_cast<int>( near.after.reason ),
+                     near.after.occupied_outside_live, all.num_cells,
+                     static_cast<int>( all.after.action ),
+                     static_cast<int>( all.after.reason ),
+                     all.after.occupied_outside_live );
+        std::fflush( stdout );
+    }
+    EXPECT_GT( near.setup.num_pruned_leaves, 0 );
+    EXPECT_EQ( all.setup.num_pruned_leaves, 0 );
+    EXPECT_EQ( near.num_cells, all.num_cells );
+    EXPECT_EQ( near.action, Action::Rebalance );
+    EXPECT_EQ( near.after.action, Action::Rebalance );
+    EXPECT_EQ( near.after.reason, Reason::OutsideLiveSet );
+    EXPECT_EQ( near.after.occupied_outside_live, 1 );
+    EXPECT_NE( all.after.reason, Reason::OutsideLiveSet );
 }
 
 //---------------------------------------------------------------------------//
