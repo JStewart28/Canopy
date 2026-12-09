@@ -265,13 +265,14 @@ acceptance rule per optimization and reverts any rejected one alone.
   from commit `5c0363b`; it is being produced, and V1 cannot start until it has
   `rep_exact_np01.log`, `rep_exact_np04.log` and a `JOBID` file. The table in
   Problem is from an earlier run and only indicative.
-- `scripts/tuolumne/opt_profile/` exists in the main checkout
-  (`/g/g20/stewartj/research-bridges/canopy-dev/Canopy`) and may be absent
-  from the clone's `5c0363b`; V1j uses whichever copy exists, clone first.
+- `scripts/tuolumne/opt_profile/` exists in the clone (`opt_profile.py`,
+  `README.md`, `run_opt_profile.flux`, `stage_opt_profile.sh`); V1j uses the
+  clone's copy.
 - The work happens in the clone
   `/g/g20/stewartj/research-bridges/canopy-dev/Canopy-opt-exact-maintain`,
   branch `opt/exact-maintain`, build directory `build-tuolumne/` inside it.
-  Nothing is implemented yet.
+  O0 added the gate script `scripts/tuolumne/run_ctest_opt_exact_maintain.flux`
+  and configured `build-tuolumne/` with `run_cmake_tuolumne.sh`.
 
 Known pre-existing defects in the gate stems' neighbourhood (README Known
 Issues): HIP results are not bit-reproducible run to run, so the bitwise line
@@ -308,7 +309,7 @@ Shared definitions used by the exit criteria:
   "Tagged lines match O0" means `diff` of this output for the task's log and
   O0's SERIAL log is empty, after removing lines of tests the task added.
 
-### O0 — Configure the clone, add the gate script, record the gate at `5c0363b` — **NOT STARTED**
+### O0 — Configure the clone, add the gate script, record the gate at `5c0363b` — **DONE**
 **Depends on:** none
 **Fill in:** `scripts/tuolumne/run_ctest_opt_exact_maintain.flux` (new).
 **Removes:** nothing
@@ -338,6 +339,13 @@ progress log lists every failing entry by name, or states that none failed,
 and gives the path of `ctest-oem-o0-serial.<jobid>.LastTest.log` with a
 non-zero tagged-line count. A failure here is recorded, not fixed: later tasks
 must not add failures beyond this list.
+
+**Met.** Gate job `fBeDtas9H` (tag `o0`, all eight stems) logged provenance
+HEAD `38df2dc` (`[O0] gate script`, source identical to `5c0363b`), a clean
+`git status` for `src examples tests`, and both `ctest ... rc=0` lines: SERIAL
+48/48 passed (656 s), HIP 32/32 passed (270 s). No entry failed.
+`build-tuolumne/ctest-oem-o0-serial.fBeDtas9H.LastTest.log` has 2083 tagged
+lines.
 
 ### O1 — Re-key migrated particles with `rebin` instead of a second build — **NOT STARTED**
 **Depends on:** O0

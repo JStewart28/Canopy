@@ -42,4 +42,46 @@ departed from the task's stated **Do** steps, and why — a task marked `**DONE*
 that was done differently than it was written is the quietest way for a design
 to stop describing the code.
 
-(No entries yet.)
+## O0
+
+**Commits:** `38df2dc` `[O0] gate script`; the docs commit that follows it
+(design doc DONE + this section).
+**Jobs:** `fBeDtas9H` (inside allocation `f3pz472onTX5`, wrapper ID
+`alloc:f3pz472onTX5:fBeDtas9H`), `scripts/tuolumne/run_ctest_opt_exact_maintain.flux
+o0 'TreeBuilder|TreePartitioner|CommunicationPlan|DownwardSweep|FarFieldContract|LaplaceSolve|CartesianTaylorSolve|MultiSolve'`;
+log `build-tuolumne/canopy-ctest-opt-exact-maintain.fBeDtas9H.log`;
+`build-tuolumne/ctest-oem-o0-serial.fBeDtas9H.LastTest.log`,
+`build-tuolumne/ctest-oem-o0-hip.fBeDtas9H.LastTest.log`. Baseline gate
+recorded.
+
+- **Configure/build.** `build-tuolumne/` created and configured with
+  `../run_cmake_tuolumne.sh` unchanged, spack env active. Exactly the 16 targets
+  `Canopy_Test_<S>_MPI_{SERIAL,HIP}` for the eight stems were built
+  (`make help | grep` found all 16 before building) with
+  `timeout 540 make -j 32 <targets>`, repeated until rc 0 (five passes; the
+  earlier ones were cut by the timeout or by loop interruptions, never by a
+  compile error).
+- **Provenance.** HEAD `38df2dc`; `git status --porcelain -- src examples tests`
+  empty; `git diff --quiet 5c0363b HEAD -- src tests examples` rc 0, re-checked
+  just before submitting, so the gate records the baseline source. All 16
+  binaries' md5s are in the job log.
+- **Results.** SERIAL np 1-6: 48/48 passed, 656.38 s. HIP np 1-4: 32/32
+  passed, 269.54 s. No entry failed at any backend or rank count; nothing
+  added to README Known Issues.
+- **Tagged lines.** `sed -E 's/^[0-9]+: //' build-tuolumne/ctest-oem-o0-serial.fBeDtas9H.LastTest.log | grep -E '^\[(multisolve-dev|Canopy diag\] (partition|refresh_ownership|auto_maintain))' | sort | wc -l`
+  = 2083.
+- **Run time.** SERIAL took 11 min, longer than the 3.4 min of the five-stem
+  cheap-maintain sweep (three more stems, LaplaceSolve and FarFieldContract
+  among them); the whole job fits the 30 min limit with about 14 min to spare.
+- **Decisions (from the task prompt).** HEAD is the `[O0]` commit on top of
+  docs-only commits over `5c0363b`, not `5c0363b` itself; the gate script takes
+  `<tag>` as `$1` and `<stems>` as `$2` (pipe-separated), builds both regexes
+  and loops the provenance md5 over `${STEMS//|/ }` — no hard-coded stem list;
+  `--output` and `CANOPY_SRC` point at the clone (`grep 'canopy-dev/Canopy/'`
+  finds only clone paths). The script also prints `tag:` and `stems:` in the
+  provenance block and exits 2 on missing arguments.
+- **Design doc.** "Current state" corrected: `opt_profile/` is present in the
+  clone and V1j uses it; the "Nothing is implemented yet" line names the gate
+  script and the configured `build-tuolumne/`.
+
+**Affects:** none
