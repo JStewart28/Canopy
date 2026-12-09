@@ -770,7 +770,9 @@ class Solver
     // Read-only access to internal sweep stages, primarily for tests and
     // diagnostics (e.g. asserting that the M2L bin-edge fallback path was
     // exercised). Not part of the supported runtime API.
+    const upward_type& upward() const { return _upward; }
     const downward_type& downward() const { return _downward; }
+    const p2p_type& p2p() const { return _p2p; }
 
     const builder_type& builder() const { return _builder; }
     const partitioner_type& partitioner() const { return _partitioner; }

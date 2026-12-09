@@ -284,7 +284,7 @@ It needs the eight targets `Canopy_Test_{DownwardSweep,LaplaceSolve,MultiSolve,U
 built. The cheap-maintain sweep ran five stems this way in 13.1 min, so the
 gate is waited on in the session.
 
-### T1 — Configure the clone's build and add `Solver::upward()` and `Solver::p2p()` — **NOT STARTED**
+### T1 — Configure the clone's build and add `Solver::upward()` and `Solver::p2p()` — **DONE**
 **Depends on:** none
 **Fill in:** `src/Canopy_Solver.hpp` (beside `downward()`, `:773`).
 **Removes:** nothing.
@@ -294,6 +294,8 @@ gate is waited on in the session.
 2. Add `const upward_type& upward() const` and `const p2p_type& p2p() const` under the existing "Read-only access to internal sweep stages" comment, which covers them.
 3. One commit, no `opt(...)` prefix.
 **Exit criterion:** `make -j 16 Canopy_Test_MultiSolve_MPI_SERIAL` in `$CLONE/build-tuolumne` succeeds with no new warning in `Canopy_Solver.hpp`, and `grep -n 'upward() const\|p2p() const' src/Canopy_Solver.hpp` shows both accessors. No test runs: nothing calls them yet (T2 and T4 do).
+
+**Met.** `build-tuolumne/` was created and configured with `../run_cmake_tuolumne.sh` under `spack env activate ${HOME}/spack_envs/tuolumne_trilinos`. `make -j 16 Canopy_Test_MultiSolve_MPI_SERIAL` exited 0 (`[100%] Built target Canopy_Test_MultiSolve_MPI_SERIAL`); the build output contains no warning at all, so none in `Canopy_Solver.hpp`. The grep prints `773:    const upward_type& upward() const { return _upward; }` and `775:    const p2p_type& p2p() const { return _p2p; }`. No `.clang-tidy` in the repository, so clang-tidy was not run.
 
 ### T2 — O1: refresh only the particle-dependent sweep state on the kept path — **NOT STARTED**
 **Depends on:** T1

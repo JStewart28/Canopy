@@ -40,4 +40,13 @@ departed from the task's stated **Do** steps, and why — a task marked `**DONE*
 that was done differently than it was written is the quietest way for a design
 to stop describing the code.
 
-(No entries yet.)
+## T1
+
+**Commits:** the single commit that adds this section, subject `feat(solver): add Solver::upward() and Solver::p2p() diagnostic accessors` (`git log -1 --format=%H -- tasks/opt-admissible-maintain-progress-log.md` at the end of T1; its SHA cannot be written into itself).
+
+- `build-tuolumne/` was absent in `$CLONE`; created it and ran `../run_cmake_tuolumne.sh` from inside it after `source /usr/workspace/stewartj/spack/share/spack/setup-env.sh && spack env activate ${HOME}/spack_envs/tuolumne_trilinos`. Configure succeeded first try. The directory is ignored by git.
+- Added `upward()` above and `p2p()` below the existing `downward()` (`src/Canopy_Solver.hpp:773-775`), under the unchanged "Read-only access to internal sweep stages" comment, so the three sweep accessors read in pipeline order.
+- `make -j 16 Canopy_Test_MultiSolve_MPI_SERIAL` exited 0 with zero warnings in its output. The repository has no `.clang-tidy`, so clang-tidy was skipped as the prompt allows.
+- Nothing was run; nothing calls the accessors yet.
+
+**Affects:** none
