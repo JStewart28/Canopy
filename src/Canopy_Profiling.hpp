@@ -147,8 +147,8 @@ static constexpr const char* TIMER_ILIST_S3_MERGE             = "ilist_s3_merge"
 static constexpr const char* TIMER_ILIST_S3_REMAP             = "ilist_s3_remap";
 // Nested in TIMER_ILIST_S3_MERGE, and only on the dense-key path
 // (DownwardSweep::set_dense_key_classify): the profiling-only demanded-key
-// set, timed on its own. The hash-map path fills that set inside its merge
-// loop, where it cannot be timed apart.
+// count, timed on its own. The hash-map path counts inside its merge loop,
+// where it cannot be timed apart.
 static constexpr const char* TIMER_ILIST_S3_INSTRUMENTATION   = "ilist_s3_instrumentation";
 static constexpr const char* TIMER_ILIST_S4_OP_TABLE_BUILD    = "ilist_s4_op_table_build";
 static constexpr const char* TIMER_ILIST_S4_OP_TABLE_COPY     = "ilist_s4_op_table_copy";

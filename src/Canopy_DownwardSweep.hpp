@@ -684,9 +684,11 @@ class DownwardSweep
     // -----------------------------------------------------------------------
     static constexpr int M2L_OP_COUNT_CAP = 32768;
 
-    // Bound on the DIAGNOSTIC demanded-key set, which exists only under
-    // CANOPY_ENABLE_PROFILING and feeds nothing in the solve. 2^20 keys is
-    // about 56 MB of unordered_set, and it is chosen to exceed what the 2 GB
+    // Bound on the DIAGNOSTIC demanded-key count, which exists only under
+    // CANOPY_ENABLE_PROFILING and feeds nothing in the solve. The hash-map
+    // path counts in an unordered_set that holds up to 2^20 keys (about
+    // 56 MB); the dense path reads the count off its merge list. The bound is
+    // chosen to exceed what the 2 GB
     // default byte budget could ever buy: at the CartesianTaylor basis's
     // 3200 B per key that budget is 671088 columns, so a demanded count that
     // SATURATES this bound is already an answer — it says the tree wants more
@@ -2431,24 +2433,17 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
 
 #ifdef CANOPY_ENABLE_PROFILING
         {
-        // THE DEMANDED KEY SET, as in the hash-map merge above: read-only,
-        // inserted into before the cap test, and capped at
-        // M2L_DEMAND_COUNT_CAP. Here every distinct key arrives once, so the
-        // count is the same. Timed on its own, as profiling-only cost.
+        // The demanded-key count, read off first_seen: every distinct key
+        // appears there once, before the op-count cap, so its size is the
+        // count the hash-map merge's set reaches, capped at
+        // M2L_DEMAND_COUNT_CAP. Timed on its own, as profiling-only cost.
         CANOPY_SCOPED_TIMER_DETAILED(
             Canopy::Profiling::TIMER_ILIST_S3_INSTRUMENTATION );
-        std::unordered_set<M2LKey, M2LKeyHash> demanded;
-        demanded.reserve( S3_PER_THREAD_KEYMAP_RESERVE );
-        _m2l_demand_saturated = false;
-        for ( const auto& fs : first_seen )
-        {
-            if ( static_cast<int>( demanded.size() ) <
-                 M2L_DEMAND_COUNT_CAP )
-                demanded.insert( slot_key( fs.second ) );
-            else
-                _m2l_demand_saturated = true;
-        }
-        _m2l_demanded_op_count = static_cast<int>( demanded.size() );
+        const std::size_t demand_cap =
+            static_cast<std::size_t>( M2L_DEMAND_COUNT_CAP );
+        _m2l_demand_saturated = first_seen.size() > demand_cap;
+        _m2l_demanded_op_count =
+            static_cast<int>( std::min( first_seen.size(), demand_cap ) );
         }
 #endif
 
