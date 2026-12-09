@@ -304,3 +304,99 @@ Timer key names unchanged. No prompt file `tasks/opt-ilist-build_T2.md` remains.
    hash-map merge builds it. Cosmetic; for the next doc touch.
 
 **Affects:** none
+
+## T3
+
+**Commits:** `11cb2a8` (`ilist-build B: flat per-target and per-pair arrays for the interaction-list build`); docs and the job script in the following `ilist-build docs:` commit.
+**Jobs:** `f3pzMggtR6dM`, script `scripts/tuolumne/run_ctest_ilist_T3.flux`,
+output `build-tuolumne/canopy-ctest-ilist-t3.f3pzMggtR6dM.log`. Flux exit 0;
+echoed HEAD `11cb2a8`, `git status --porcelain -- src tests` empty. SERIAL
+np 1-6 30/30 passed, HIP np 1-4 20/20 passed, `rc_serial=0 rc_hip=0`. The
+direction shown: `LaplaceSolve.bitForBitArtifacts` passed, so the committed
+CSR and op-index hashes are unchanged. It runs on `Kokkos::Serial` at np 1-2
+only and skips itself on HIP and at np >= 3 (`tests/tstLaplaceSolve.hpp:1211-1223`).
+On HIP, the evidence that the output is unchanged is
+`DownwardSweepCaching.denseKeyClassify{Laplace,CartesianTaylor}`, which compares
+the dense path with the hash-map path. Both now read the same flat arrays.
+ctest prints gtest output only on failure, so the log shows binary-level passes.
+
+- Stage 1 builds a `TargetRecord{ depth, target_idx, target_key, shared,
+  const PlanSources* sources }` per kept target. `PlanSources` is the plan
+  map's `mapped_type`. Stage 2 sorts the records with the unchanged (depth,
+  `target_idx`) comparator. Then a second `TIMER_ILIST_S1_COLLECT_ENTRIES`
+  scope fills the per-target arrays, the prefix sum, and the pair arrays.
+  The pair arrays are filled by `Kokkos::parallel_for( "ilist_s1_fill_pairs" )`
+  on `DefaultHostExecutionSpace`, followed by a fence. **Departure:** stage 1's
+  timer is opened twice, before and after the S2 sort, because the offsets
+  and pair fill need the sorted order. `Profiling::accumulate` sums scopes by
+  key, so the key name and nesting are unchanged.
+- New members (`src/Canopy_DownwardSweep.hpp:869-890`):
+  `Kokkos::View<MortonKey*, memory_space> _s3_entry_key` (`"ilist_s3_entry_key"`),
+  `Kokkos::View<int*, memory_space> _s3_entry_depth` (`"ilist_s3_entry_depth"`),
+  `Kokkos::View<int*, memory_space> _s3_entry_offset` (`"ilist_s3_entry_offset"`,
+  $n_{\text{entries}} + 1$ used),
+  `Kokkos::View<MortonKey*, memory_space> _s3_pair_source_key`
+  (`"ilist_s3_pair_source_key"`). Each has a `host_mirror_type` mirror,
+  `_s3_entry_key_h`, `_s3_entry_depth_h`, `_s3_entry_offset_h` and
+  `_s3_pair_source_key_h`. Host `std::vector` members are
+  `_s3_entry_target_idx` (int), `_s3_entry_shared` (unsigned char) and
+  `_s3_pair_source` (int). A local generic `grow` lambda reallocates a View
+  only when the build needs more than its extent, to
+  `max( n, 2 * extent )`, and re-creates the mirror. Nothing is copied to the
+  device; that upload is T4's job. The `TopologyChange::Changed` branch of
+  `setup()` does not drop them. They are scratch that each build overwrites,
+  kept only for their capacity.
+- Decisions from the prompt, applied as given:
+  - stage 5's `CsrTargetEntry` is renamed `CsrTarget`;
+  - every comment naming `pair_target_depth`, `pair_target_is_shared` or
+    `pair_target` was rewritten (the fallback-breakdown member comment, the
+    hash-map remap comment, and the stage-5 header);
+  - `pair_op_idx` stays a per-pair host `std::vector<int>`;
+  - both remaps' profiling breakdowns loop over each thread's entries
+    (`entry_begin[t]` to `entry_begin[t+1]`), reading `entry_depth` once per
+    entry, then over that entry's pairs;
+  - the per-entry `tci` gather is gone from the dense classify; in the
+    hash-map classify it remains only under `CANOPY_ENABLE_DEBUG`, for the FP
+    side-by-side check, which needs `tci.center`;
+  - the fallback table walks targets in entry order and each target's pair
+    range, skipping a target whose depth is outside $[0, \text{max depth}]$.
+    This gives the same per-depth slot order as the per-pair walk.
+- Stage 3 keeps a function-local `entry_begin`, a lower_bound over the
+  stage-1 offsets. The per-entry offset recomputation is gone. Stage 5 reads
+  `entry_shared` for the partition, as the T3 Do step says.
+- Build: I built the ten targets on the login node. The only warnings are HIP
+  `-Wpass-failed` occupancy notes on untouched device kernels:
+  `DownwardSweep::run_m2l_fallback_at_depth` (5) and
+  `UpwardSweep::run_m2m_at_depth` (3). This change edits host code only.
+  T2's four-target build reported 4 notes of the first kind. Of the 8 here,
+  the 4 notes beyond that 4 come from the three extra HIP stems; I did not
+  rebuild the base commit to compare counts. One header edit (`PlanSources`
+  as `mapped_type`) landed while the first build ran, so I deleted the
+  DownwardSweep SERIAL object and rebuilt it. That binary's 15:01 mtime is in
+  the job's provenance. clang-tidy was not run: there is no
+  `build-tuolumne/compile_commands.json` and no `.clang-tidy`.
+- Design doc: I updated the T3 entry's line references to the code after
+  this change, and replaced the `invalidate` mention with the
+  `TopologyChange::Changed` branch of `setup()`. I fixed the Current state
+  sentence on the demanded-key set: only the hash-map merge builds it.
+- SERIAL stem runtimes, np 1-6 in seconds, for T4's **R8** comparison:
+  - CartesianTaylorSolve: 107.21, 58.28, 46.36, 36.67, 33.39, 30.72
+  - DownwardSweep: 8.95, 9.78, 9.47, 10.46, 11.35, 12.31
+  - FarFieldContract: 3.87, 4.25, 5.23, 6.33, 7.24, 8.07
+  - LaplaceSolve: 8.23, 7.83, 7.90, 8.51, 9.21, 10.11
+  - MultiSolve: 11.11, 12.16, 17.32, 19.00, 24.90, 24.98
+  - Total SERIAL time: 571.28 s.
+- HIP stem runtimes, np 1-4 in seconds:
+  - CartesianTaylorSolve: 18.18, 14.74, 14.71, 14.86
+  - DownwardSweep: 6.91, 8.66, 10.29, 11.60
+  - FarFieldContract: 4.02, 4.50, 5.49, 6.68
+  - LaplaceSolve: 6.66, 7.68, 8.61, 9.64
+  - MultiSolve: 8.99, 12.09, 15.11, 19.27
+  - Total HIP time: 208.75 s.
+
+**Affects:** T4. Its entry names the per-target arrays generically. The
+members are `_s3_entry_key`, `_s3_entry_depth`, `_s3_entry_offset` and
+`_s3_pair_source_key`, with `_h` host mirrors. Inside
+`build_interaction_list_device` they have the local aliases `entry_key`,
+`entry_depth`, `entry_pair_offset` and `pair_source_key`, which are host-mirror
+copies. T4's kernels must capture the device Views, not these aliases.

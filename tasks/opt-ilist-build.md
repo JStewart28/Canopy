@@ -283,7 +283,8 @@ These designs run concurrently in other clones; expect merge conflicts here:
   `INT_MAX - p` of the first pair during the classify, the global op index
   from merge to remap, and 0 otherwise. A `CANOPY_ENABLE_DEBUG` side-by-side
   FP check exists in the hash-map branch only (`:1976-2053`).
-- The demanded-key set is built in both merges (`:2091-2118`, `:2440-2451`);
+- The demanded-key set is built in the hash-map merge only (`:2091-2118`);
+  the dense merge reads the count off `first_seen` (`:2434-2448`).
   `M2L_DEMAND_COUNT_CAP` is $2^{20}$ (`:686-696`). Members
   `_m2l_demanded_op_count` (−1 outside profiling) and `_m2l_demand_saturated`
   are at `:887-906`; accessors at `:1308-1332`.
@@ -419,18 +420,32 @@ op-count cap (the `"count cap"` stage). `M2L_DEMAND_COUNT_CAP` is a
 semantics at `:2440-2451`. `grep -n unordered_set src/Canopy_DownwardSweep.hpp`
 hits only the hash branch and includes.
 
-### T3 — B, part 1: flat per-target and per-pair arrays for stages 1–5 — **NOT STARTED**
+### T3 — B, part 1: flat per-target and per-pair arrays for stages 1–5 — **DONE**
+**Met.** Job `f3pzMggtR6dM` (`scripts/tuolumne/run_ctest_ilist_T3.flux`, HEAD
+`11cb2a8`, clean `src`/`tests`, the ten binaries built with profiling on at
+level 2) exited 0:
+`^Canopy_Test_(DownwardSweep|LaplaceSolve|CartesianTaylorSolve|MultiSolve|FarFieldContract)_MPI_SERIAL_np_[1-6]$`
+passed 30/30 and the `_MPI_HIP_np_[1-4]$` regex passed 20/20,
+`rc_serial=0 rc_hip=0`. That includes `LaplaceSolve.bitForBitArtifacts` (which
+runs on `Kokkos::Serial` at np 1–2 and skips itself elsewhere) and
+`DownwardSweepCaching.denseKeyClassify*` on both backends.
+`grep -n "pair_target_depth\|pair_target_is_shared\|TargetEntry" src/Canopy_DownwardSweep.hpp`
+returns nothing. The build added no warnings.
+
 **Depends on:** T2.
 **Fill in:** `build_interaction_list_device` stages 1, 2, the hash-map and
 dense branches' reads, stage 5; new private members for the flat storage
-(next to `:848-865`); `invalidate`/reset code at `:1650-1660` if it must drop
+(`:869-890`, after the dense-table members `:850-867`); the
+`TopologyChange::Changed` branch of `setup()` (`:1660-1684`) if it must drop
 them.
-**Removes:** `struct TargetEntry` and `entries` (`:1689-1698`); the per-pair
-host arrays `pair_target`, `pair_target_depth`, `pair_target_is_shared`
-(`:1777-1780`) and every write to them (`:2056-2059`, `:2398-2401`); the
-stage-3 `entry_pair_offset` recomputation (`:1836-1840`), replaced by the
-stage-1 offsets.
-**Reference:** pair order `:1735-1741`; stage 5 `:2812-2998`.
+**Removes:** `struct TargetEntry` and `entries` (replaced by `TargetRecord`
+and `records`, `:1710-1728`); the per-pair host arrays `pair_target`,
+`pair_target_depth`, `pair_target_is_shared` (beside `pair_op_idx`, `:1856`)
+and every write to them (beside `pair_op_idx[p] = local_op` `:2127` and
+`pair_op_idx[p] = slot` `:2460`); the stage-3 `entry_pair_offset`
+recomputation (before `entry_begin`, `:1918-1931`), replaced by the stage-1
+offsets (`:1762-1827`).
+**Reference:** pair order `:1753-1759`; stage 5 `:2850-3085`.
 **Do:**
 1. Stage 1: one small record per kept target (`depth`, `target_idx`,
    `target_key`, shared flag from `h_dc_for_filter`, `const` pointer to the
