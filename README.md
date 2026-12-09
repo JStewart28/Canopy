@@ -425,6 +425,10 @@ level-2013 gradient comparison, and
 [scripts/tuolumne/run_maintain_replay_t6_np16.flux](scripts/tuolumne/run_maintain_replay_t6_np16.flux)
 the admissible one at np 16 on 4 nodes.
 
+[scripts/tuolumne/opt_profile/](scripts/tuolumne/opt_profile/README.md) runs
+both drivers as one fixed suite and compares a run with the stored baseline;
+the `tasks/opt-*.md` designs judge their optimizations with it.
+
 ## Algorithm and Design Documentation
 
 The algorithms used in Canopy — for example the load-balancing approach, a
