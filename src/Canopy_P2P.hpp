@@ -26,6 +26,8 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -121,6 +123,20 @@ class P2P
     setup( const TreeBuilder<MemorySpace, ExecutionSpace>& tree_builder,
            const TreePartitioner<MemorySpace, ExecutionSpace>& partitioner,
            const CommunicationPlan<MemorySpace, ExecutionSpace>& comm_plan );
+
+    // -----------------------------------------------------------------------
+    // refresh_particles()
+    //
+    // Take the partitioner's leaf_particle_offsets() after a
+    // sort_particles_by_leaf on the cell list, ownership and communication
+    // plan of the last setup(), and rebuild the particle -> league map on
+    // the device. The exchange plan and neighbour lists are kept.
+    //
+    // Throws std::logic_error if the offsets' extent differs from that of
+    // the last setup() (the cell count changed, so setup() is needed).
+    // -----------------------------------------------------------------------
+    void refresh_particles(
+        const TreePartitioner<MemorySpace, ExecutionSpace>& partitioner );
 
     // -----------------------------------------------------------------------
     // execute()
@@ -313,6 +329,41 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::setup(
         }
         Kokkos::deep_copy( _particle_to_league, p2l_h );
     }
+}
+
+template <class MemorySpace, class ExecutionSpace, class KernelType>
+void P2P<MemorySpace, ExecutionSpace, KernelType>::refresh_particles(
+    const TreePartitioner<MemorySpace, ExecutionSpace>& partitioner )
+{
+    const auto& offsets = partitioner.leaf_particle_offsets();
+    if ( offsets.extent( 0 ) != _leaf_particle_offsets.extent( 0 ) )
+        throw std::logic_error(
+            "P2P::refresh_particles: leaf offsets extent " +
+            std::to_string( offsets.extent( 0 ) ) + " != " +
+            std::to_string( _leaf_particle_offsets.extent( 0 ) ) +
+            " of the last setup(); call setup()" );
+    _leaf_particle_offsets = offsets;
+
+    const int n_total = partitioner.num_local_particles();
+    if ( static_cast<int>( _particle_to_league.extent( 0 ) ) != n_total )
+        _particle_to_league = Kokkos::View<int*, memory_space>(
+            Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                                "p2p_particle_to_league" ),
+            n_total );
+
+    auto p2l = _particle_to_league;
+    auto off = _leaf_particle_offsets;
+    auto local_leaves = _local_leaf_cells;
+    Kokkos::deep_copy( execution_space(), p2l, -1 );
+    Kokkos::parallel_for(
+        "p2p_refresh_particle_to_league",
+        Kokkos::RangePolicy<execution_space>(
+            0, static_cast<int>( local_leaves.extent( 0 ) ) ),
+        KOKKOS_LAMBDA( const int g ) {
+            const int c = local_leaves( g );
+            for ( int p = off( c ); p < off( c + 1 ); p++ )
+                p2l( p ) = g;
+        } );
 }
 
 // --------------------------------------------------------------------------

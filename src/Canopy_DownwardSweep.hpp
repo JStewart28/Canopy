@@ -251,6 +251,30 @@ class DownwardSweep
                 int num_local_particles, TopologyChange topology );
 
     // -----------------------------------------------------------------------
+    // refresh_particles()
+    //
+    // Take the particle-cell index of `upward_sweep` after its
+    // refresh_particles(), keeping everything else setup() built. Valid only
+    // when the last setup() ran against `upward_sweep`'s current cells.
+    //
+    // Throws std::logic_error if setup() never ran or ran against other
+    // cells.
+    // -----------------------------------------------------------------------
+    void refresh_particles(
+        const UpwardSweep<MemorySpace, ExecutionSpace, KernelType>&
+            upward_sweep,
+        int num_local_particles )
+    {
+        if ( _device_cells.data() == nullptr ||
+             _device_cells.data() != upward_sweep.device_cells().data() )
+            throw std::logic_error(
+                "DownwardSweep::refresh_particles: setup() did not run "
+                "against this UpwardSweep's current cells" );
+        _num_local_particles = num_local_particles;
+        _particle_cell_idx = upward_sweep.particle_cell_idx();
+    }
+
+    // -----------------------------------------------------------------------
     // allocate_potential / allocate_gradient — helper to size outputs.
     // Callers can use these or allocate their own.
     // -----------------------------------------------------------------------

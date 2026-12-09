@@ -906,7 +906,7 @@ class Solver
         }
         else
         {
-            _sort_and_setup_kept<PositionIdx>( particles );
+            _sort_and_refresh_kept<PositionIdx>( particles );
         }
         _fill_report( action, reason, -1, rebinned.strays, outside );
 #if defined( CANOPY_ENABLE_PROFILING )
@@ -1105,6 +1105,30 @@ class Solver
             _push_root_half_width();
             _downward.setup( _upward, _num_local, TopologyChange::None );
             _p2p.setup( _builder, _partitioner, _comm_plan );
+        }
+        CANOPY_PRINT_COMMPLAN_TIMERS( _comm );
+    }
+
+    // -----------------------------------------------------------------------
+    // _sort_and_refresh_kept: sort by leaf and refresh only the particle-
+    // dependent state of the sweeps and P2P. Precondition: no build() since
+    // the last full setup, so the cells, centres, ownership, communication
+    // plan and root are those the setups saw, and the particle keys come
+    // from a rebin() with no stray (every key names a leaf).
+    // -----------------------------------------------------------------------
+    template <int PositionIdx, class AoSoA>
+    void _sort_and_refresh_kept( AoSoA& particles )
+    {
+        { CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_SORT_BY_LEAF );
+          _partitioner.sort_particles_by_leaf( _builder, particles ); }
+
+        {
+            CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_MAINT_SWEEP_SETUP );
+            Kokkos::fence( "_sort_and_refresh_kept: pre-refresh" );
+            _upward.refresh_particles( _partitioner.particle_leaf_cell_idx(),
+                                       _num_local );
+            _downward.refresh_particles( _upward, _num_local );
+            _p2p.refresh_particles( _partitioner );
         }
         CANOPY_PRINT_COMMPLAN_TIMERS( _comm );
     }
