@@ -42,4 +42,162 @@ departed from the task's stated **Do** steps, and why — a task marked `**DONE*
 that was done differently than it was written is the quietest way for a design
 to stop describing the code.
 
-(No entries yet.)
+## T1
+
+**Commits:** none in code; this section lands in the T1 docs commit.
+
+Baseline: suite job `f3pyUehLtCaK` (commit `5c0363b`), logs in
+`/p/lustre5/stewartj/Canopy/opt_baseline/runs/`. Summary written with
+`python3 scripts/tuolumne/opt_profile/opt_profile.py summary
+/p/lustre5/stewartj/Canopy/opt_baseline/runs --csv
+build-tuolumne/ilist_T1/baseline_summary.csv` (scratch, not committed; 1375
+lines, byte-identical after sorting to the suite's own `summary.csv`). Every
+number below is read from that CSV.
+
+**Decisions** (made before the session, recorded here):
+- "Slowest-rank median" is the `median_max_s` column of `opt_profile.py summary --csv`.
+- The scratch CSV lives at `build-tuolumne/ilist_T1/baseline_summary.csv`;
+  nothing is written under `/p/lustre5/stewartj/Canopy/opt_baseline/`.
+- 5(c) is answered from the `### CANOPY_SCALING end` lines of the `ct_*`
+  logs; the `rep_*` logs carry no `op_keys_built_max` / `op_cache_size_max`
+  fields, so 5(c) covers the scaling configs only.
+- A key absent from a config/state is tabulated as `—` with a footnote, never as 0.
+- The transfer estimate for B is $1.5\times$ the measured
+  `ilist_s5_device_upload` of the same config and state
+  ($12\,\text{B}/8\,\text{B}$ per pair).
+
+### Step 2: stage breakdown (ms, slowest-rank median)
+
+Columns: `dn_build_ilist`, `ilist_s1_collect_entries`,
+`ilist_s2_sort_by_depth`, `ilist_s3_classify_pairs`, its nested
+`ilist_s3_classify_shard`, `ilist_s3_merge`, `ilist_s3_instrumentation`
+(nested in merge), `ilist_s3_remap`, then `ilist_s4_op_table_build`,
+`ilist_s4_op_table_copy`, `ilist_s5_csr_partition_sort`,
+`ilist_s5_csr_build`, `ilist_s5_fallback_table`, `ilist_s5_device_upload`,
+`drv_call_wall`. Nested timers are already inside their parents; medians of
+the slowest rank do not add exactly (stages 1–5 sum to 83–104 % of the build).
+
+| config | state | build | s1 | s2 | s3 | s3 shard | s3 merge | s3 instr | s3 remap | s4 build | s4 copy | s5 psort | s5 csr | s5 fb | s5 upload | call wall |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `lap_np01` | cold | 2522.93 | 400.17 | 9.18 | 1426.79 | 1360.68 | 0.23 | 0.12 | 63.80 | 106.44 | 4.43 | 5.58 | 279.16 | 40.75 | 61.80 | 3435.47 |
+| `lap_np01` | warmB | 2416.44 | 440.54 | 7.13 | 1421.70 | 1355.38 | 0.61 | 0.45 | 64.99 | — ¹ | 0.37 | 5.59 | 286.75 | 40.77 | 61.49 | 3303.64 |
+| `lap_np04` | cold | 741.18 | 98.56 | 2.31 | 409.88 | 391.58 | 0.25 | 0.14 | 16.44 | 107.32 | 4.11 | 1.33 | 45.31 | 10.37 | 29.37 | 1014.37 |
+| `lap_np04` | warmB | 591.33 | 107.72 | 1.69 | 411.48 | 394.05 | 0.50 | 0.41 | 17.34 | — ¹ | 0.36 | 1.54 | 18.61 | 10.39 | 10.62 | 858.40 |
+| `lap_np16` | cold | 330.95 | 25.62 | 0.71 | 170.32 | 164.60 | 0.34 | 0.16 | 4.21 | 106.58 | 5.75 | 0.36 | 5.20 | 2.95 | 3.34 | 506.11 |
+| `lap_np16` | warmB | 225.94 | 28.03 | 0.48 | 178.34 | 172.85 | 0.54 | 0.44 | 4.89 | — ¹ | 0.38 | 0.34 | 5.05 | 2.98 | 3.35 | 359.83 |
+| `lap_w16` | cold | 2088.99 | 269.05 | 6.59 | 1027.75 | 981.42 | 0.84 | 0.69 | 43.72 | 132.02 | 22.23 | 3.47 | 203.90 | 27.25 | 61.91 | 4002.52 |
+| `lap_w16` | warmB | 1905.98 | 288.21 | 6.93 | 1023.82 | 979.09 | 0.94 | 0.76 | 44.15 | — ¹ | 0.41 | 3.42 | 196.71 | 27.16 | 39.87 | 3257.74 |
+| `ct_np01` | cold | 2545.00 | 376.88 | 9.71 | 1491.47 | 1433.36 | 0.62 | 0.43 | 55.98 | 13.17 | 1.22 | 5.61 | 282.21 | 35.47 | 61.88 | 2649.94 |
+| `ct_np01` | warmB | 2458.94 | 427.00 | 7.18 | 1485.26 | 1427.54 | 1.06 | 0.80 | 56.78 | 13.51 | 1.29 | 5.61 | 281.69 | 35.57 | 56.87 | 2561.58 |
+| `ct_np04` | cold | 616.88 | 92.14 | 2.16 | 410.71 | 395.16 | 0.71 | 0.52 | 14.42 | 12.60 | 1.36 | 1.34 | 45.47 | 9.10 | 14.59 | 667.59 |
+| `ct_np04` | warmB | 600.00 | 106.28 | 1.61 | 421.96 | 406.08 | 1.21 | 1.00 | 14.78 | 12.78 | 1.61 | 1.34 | 17.90 | 9.08 | 9.93 | 644.29 |
+| `ct_np16` | cold | 230.10 | 24.67 | 0.51 | 175.11 | 170.09 | 0.72 | 0.58 | 3.76 | 12.10 | 1.40 | 0.32 | 17.43 | 2.61 | 5.12 | 258.51 |
+| `ct_np16` | warmB | 228.60 | 26.81 | 0.41 | 174.31 | 169.54 | 1.11 | 0.91 | 4.18 | 12.22 | 1.47 | 0.50 | 4.85 | 2.46 | 3.06 | 253.32 |
+| `ct_w16` | cold | 1927.45 | 251.22 | 5.50 | 1069.09 | 1026.30 | 1.05 | 0.78 | 41.23 | 16.77 | 3.17 | 3.72 | 199.91 | 23.64 | 39.55 | 2220.85 |
+| `ct_w16` | warmB | 1939.90 | 276.05 | 5.39 | 1072.28 | 1029.27 | 1.68 | 1.33 | 41.16 | 17.05 | 2.09 | 3.46 | 192.46 | 23.68 | 39.55 | 2101.75 |
+| `rep_exact_np01` | solve | 378.51 | 60.94 | 1.20 | 249.62 | 225.71 | 12.37 | 9.63 | 10.80 | 0.19 | 3.17 | 0.88 | 10.13 | 14.73 | 5.38 | 854.81 |
+| `rep_exact_np04` | solve | 176.99 | 14.95 | 0.29 | 134.47 | 123.79 | 10.21 | 7.70 | 2.95 | 1.02 | 3.48 | 0.19 | 2.83 | 3.78 | 1.72 | 585.51 |
+| `rep_adm_np01` | solve | 0.0012 | — ² | — ² | — ² | — ² | — ² | — ² | — ² | — ² | — ² | — ² | — ² | — ² | — ² | 1207.92 |
+| `rep_adm_np04` | solve | 0.0010 | — ² | — ² | — ² | — ² | — ² | — ² | — ² | — ² | — ² | — ² | — ² | — ² | — ² | 773.32 |
+
+¹ Absent: on `lap_*` at warmB the level-keyed Laplace cache is fully reused
+(`op_keys_built_max=0`, `op_cache_size_max=2356`/`2886`), so the op-table
+build scope never opens. C's metric globs `ct_*` only, so this does not reach
+a target metric.
+² Absent: the admissible replay (`action=Migrate` on every level,
+`ilist_builds=1` throughout) never rebuilds the interaction list after setup;
+`dn_build_ilist` at solve is the ~1 µs early-out.
+
+`ilist_s3_instrumentation` is present in every config that builds, so the
+baseline runs the dense-key path everywhere.
+
+Spot checks against raw `CANOPY_TIMER` lines (warm-up `rep=0` excluded, median
+of reps 1–3 of `max_s`): `ct_np01` warmB `ilist_s3_classify_pairs` reps
+1.485264/1.484493/1.496549 s → 1485.26 ms; `lap_np04` warmB `dn_build_ilist`
+0.592828/0.591333/0.583880 s → 591.33 ms; `ct_w16` warmB
+`ilist_s4_op_table_build` 0.017048/0.017095/0.017035 s → 17.05 ms;
+`rep_exact_np01` `REPLAY_MEDIAN ... key=ilist_s5_device_upload
+median_max_s=5.383e-03` → 5.38 ms. All match the table.
+
+### Step 3: baseline target metrics
+
+| Opt | Metric | Baseline | Contributors (ms) |
+|---|---|---:|---|
+| A | `lap_*,ct_*:warmB:ilist_s3_instrumentation` | 6.093134e-03 s | all eight: lap 0.446, 0.406, 0.437, 0.759; ct 0.803, 1.002, 0.910, 1.331 |
+| B | `lap_*,ct_*:warmB:dn_build_ilist` | 1.036713e+01 s | all eight (table, warmB rows) |
+| C | `ct_*:warmB:ilist_s4_op_table_build` | 5.555147e-02 s | all four ct: 13.51, 12.78, 12.22, 17.05 |
+
+A's metric is 0.06 % of B's and sub-millisecond per config: its percentage
+change will be sensitive to noise. In the replay, where A is not measured,
+the instrumentation is a larger share (`rep_exact_np01`: 9.63 of 12.37 ms of
+merge, 3.9 % of stage 3).
+
+### Step 4: M2L pair count and B's transfer estimate
+
+`rep_*` pair counts (`m2l_pairs=`, `REPLAY_SETUP` value, then the range over
+the 12 `REPLAY` lines): `rep_exact_np01` 8,025,660 (8,012,776–8,029,698);
+`rep_exact_np04` the same figures; `rep_adm_np01`/`np04` 24,247,900 on setup
+and every level. The np04 value equals the np01 value, so the field is the
+global count, not per rank; per rank at np04 it is about a quarter
+(~2.0M for `rep_exact`), the exact split is not logged.
+
+Estimate of B's added transfers per build, $1.5\times$ `ilist_s5_device_upload`:
+
+| config | state | upload (ms) | estimate (ms) | estimate / `dn_build_ilist` |
+|---|---|---:|---:|---:|
+| `rep_exact_np01` | solve | 5.38 | 8.07 | 2.1 % |
+| `rep_exact_np04` | solve | 1.72 | 2.59 | 1.5 % |
+| `lap_np01` | warmB | 61.49 | 92.24 | 3.8 % |
+| `lap_np04` | warmB | 10.62 | 15.93 | 2.7 % |
+| `lap_np16` | warmB | 3.35 | 5.02 | 2.2 % |
+| `lap_w16` | warmB | 39.87 | 59.80 | 3.1 % |
+| `ct_np01` | warmB | 56.87 | 85.30 | 3.5 % |
+| `ct_np04` | warmB | 9.93 | 14.90 | 2.5 % |
+| `ct_np16` | warmB | 3.06 | 4.59 | 2.0 % |
+| `ct_w16` | warmB | 39.55 | 59.33 | 3.1 % |
+
+`rep_adm_*` has no upload at solve (no rebuild), so no estimate. For
+`rep_exact_np01` the measured upload implies
+$8\,\text{B}\times 8.03\text{M}/5.38\,\text{ms}\approx 12\,\text{GB/s}$, and
+B's 12 B/pair is ~96 MB per build. The scaling configs do not log a pair
+count, so for them the formula above is the only estimate. This is the size
+R3 is judged against: about 2–4 % of the build, against a classify shard of
+51–77 % of it at warmB.
+
+### Step 5: answers
+
+**(a) Yes.** `(classify_shard + remap) / ilist_s3_classify_pairs` at warmB:
+lap_np01 99.9 %, lap_np04 100.0 %, lap_np16 99.7 %, lap_w16 99.9 %, ct_np01
+99.9 %, ct_np04 99.7 %, ct_np16 99.7 %, ct_w16 99.8 % (minimum 99.7 % ≥ 60 %).
+The shard alone is 95–97 % of stage 3; the merge is ≤ 0.6 %. At cold the
+ratio is 99.1–99.9 %. In the replay (`rep_exact_*`) it is 94.3–94.7 %, with
+the merge 5.0–7.6 %.
+
+**(b) Yes.** Stage 3 is the largest stage of `dn_build_ilist` in every
+scaling config at warmB: share of the build 58.8, 69.6, 78.9, 53.7 % (lap
+np01/np04/np16/w16), 60.4, 70.3, 76.3, 55.3 % (ct). Second is stage 1
+(11.7–18.2 %), then stage 5 (4.8–16.3 %). At cold stage 3 is also largest
+(49.2–76.1 %); the closest runner-up is stage 4 on `lap_np16` cold (33.9 %,
+the first build of the Laplace op table). `rep_exact` at solve: 65.9 / 76.0 %.
+
+**(c) No.** No `ct_*` `### CANOPY_SCALING end` line has
+$0 < $ `op_keys_built_max` $<$ `op_cache_size_max` (52 lines per config,
+checked every line). Per state, every config shows the same pattern: cold,
+tsolve and warmB build all keys (`built = cache` = 6356 for ct_np01, 6081
+ct_np04, 5827 ct_np16, 8108 ct_w16); warmA reuses all (`built=0`); maintain
+and setup show `0/0` (cache evicted). No partial reuse exists for C to
+extend. The `rep_*` logs do not report these fields, so (c) covers the
+scaling configs only. (For reference, the `lap_*` end lines show no partial
+reuse either: every rebuild after cold builds 0 keys against a full cache.)
+
+### Observation: teardown segfault
+
+`ct_np16`, `ct_w16`, `lap_np16` and `lap_w16` each end in
+`flux-job: task(s) Segmentation fault` after their `### CANOPY_SCALING done`
+line, and `runs/` holds 64 small `*.core` files from those launches (16 ranks
+× 4 configs). All timer data precede the crash and are complete. Not
+investigated; out of scope for this design. The four 16-rank configs are the
+ones affected; no other log contains the segfault line.
+
+**Affects:** none — 5(a) and 5(b) are yes, so T4's scope stands; all three
+target metrics have a nonzero baseline in every config they sum.

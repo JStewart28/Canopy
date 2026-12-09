@@ -332,7 +332,16 @@ on `scripts/tuolumne/run_ctest_cheap_t5_hip.flux` (1 node, `--time-limit=30m`,
 block), running the SERIAL regex and then the HIP regex. The SERIAL+HIP sweep
 of the five stems is about 15 minutes, so a task submits it and waits.
 
-### T1 — Break down the interaction-list build on the baseline — **NOT STARTED**
+### T1 — Break down the interaction-list build on the baseline — **DONE**
+**Met.** The log's `## T1` section tabulates step 2 for all twelve configs
+from `build-tuolumne/ilist_T1/baseline_summary.csv` (written by
+`opt_profile.py summary` from baseline job `f3pyUehLtCaK`, spot-checked
+against raw `CANOPY_TIMER` lines). Baselines: A 6.093134e-03 s, B
+1.036713e+01 s, C 5.555147e-02 s. 5(a) yes (min 99.7 %), 5(b) yes (stage 3
+53.7–78.9 % of the build at warmB), 5(c) no (no partial reuse in any `ct_*`
+end line). `rep_adm_*` never rebuilds the list at solve, so its `ilist_*` keys
+are absent.
+
 **Depends on:** none (needs the baseline job finished: `/p/lustre5/stewartj/Canopy/opt_baseline/JOBID` exists and its job log in `/p/lustre5/stewartj/Canopy/opt_logs/` ends with `### suite status=0`).
 **Fill in:** the progress log only. No code.
 **Removes:** nothing.
