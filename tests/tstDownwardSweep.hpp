@@ -1426,12 +1426,221 @@ void testSetupTopologyNoneKeepsList()
         << "setup( None ) cleared a dirty flag";
     expect_same( pot_ref, pot_dirty, "None after invalidate" );
 }
+
+// set_cell_occupancy() on a complete-octant tree with empty cells: the
+// compacted lists give the potentials of the built lists (bit for bit on
+// Kokkos::Serial, 1e-12 relative elsewhere) with fewer pairs and no rebuild,
+// and m2l_interaction_list() still reports the build. Failure direction: an
+// occupancy that marks one occupied source cell empty changes the field, and
+// restoring the true occupancy recompacts from the built lists.
+template <class TEST_MS, class TEST_ES>
+void testOccupancyCompaction()
+{
+    int rank = 0;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+
+    const int num_particles = 1000;
+    const int ncrit = 32;
+    const int max_depth = 6;
+    const double tol = 0.1;
+    const int replication_depth = 2;
+
+    TreeBuilder<TEST_MS, TEST_ES> builder(
+        MPI_COMM_WORLD, ncrit, max_depth,
+        std::array<double, 6>{ tol, tol, tol, tol, tol, tol }, tol, false,
+        TREE_BALANCE_OFF, /*complete_octants=*/true );
+    TreePartitioner<TEST_MS, TEST_ES> partitioner( MPI_COMM_WORLD,
+                                                   replication_depth );
+    CommunicationPlan<TEST_MS, TEST_ES> comm_plan( MPI_COMM_WORLD,
+                                                   get_test_mac_theta() );
+    UpwardSweep<TEST_MS, TEST_ES, Kernel> upward( MPI_COMM_WORLD );
+    DownwardSweep<TEST_MS, TEST_ES, Kernel> downward( MPI_COMM_WORLD );
+
+    // Most particles in one corner of the box and a few in the opposite one,
+    // so the complete-octant tree has empty leaves between them.
+    AoSoA_t particles( "particles", num_particles );
+    {
+        AoSoA_ht particles_h( "particles_h", num_particles );
+        auto h_pos = Cabana::slice<Position>( particles_h );
+        auto h_q = Cabana::slice<Charge>( particles_h );
+        std::mt19937 gen( 42 + rank );
+        std::uniform_real_distribution<double> near( 0.0, 0.3 );
+        std::uniform_real_distribution<double> far( 0.7, 1.0 );
+        std::uniform_real_distribution<double> q_dist( 0.1, 1.0 );
+        for ( int i = 0; i < num_particles; i++ )
+        {
+            auto& dist = ( i % 20 == 0 ) ? far : near;
+            for ( int d = 0; d < 3; d++ )
+                h_pos( i, d ) = dist( gen );
+            h_q( i, 0 ) = q_dist( gen );
+        }
+        Cabana::deep_copy( particles, particles_h );
+    }
+
+    auto positions = Cabana::slice<Position>( particles );
+    builder.build( positions, num_particles );
+    partitioner.partition( builder, particles, num_particles );
+    const int num_local = partitioner.num_local_particles();
+    positions = Cabana::slice<Position>( particles );
+    builder.build( positions, num_local );
+    comm_plan.build( builder.cells(), partitioner.ownership(),
+                     partitioner.cell_owner_map(), replication_depth );
+    upward.setup( builder.cells(), partitioner.cell_owner_map(),
+                  builder.particle_keys(), num_local );
+    upward.execute( Cabana::slice<Charge>( particles ),
+                    Cabana::slice<Position>( particles ), comm_plan );
+    downward.set_root_half_width( builder.root_half_width() );
+    downward.setup( upward, num_local, TopologyChange::Changed );
+
+    const std::vector<CellInfo> cells = builder.cells();
+    int n_empty = 0;
+    for ( const auto& c : cells )
+        n_empty += c.global_count == 0 ? 1 : 0;
+    ASSERT_GT( n_empty, 0 ) << "the complete-octant tree has no empty cell";
+
+    double rel_tol = 1e-12;
+#ifdef KOKKOS_ENABLE_SERIAL
+    if ( std::is_same<TEST_ES, Kokkos::Serial>::value )
+        rel_tol = 0.0;
+#endif
+
+    auto solve = [&]()
+    {
+        auto pot = downward.allocate_potential( num_local );
+        auto grad = downward.allocate_gradient( num_local );
+        Kokkos::deep_copy( pot, 0.0 );
+        downward.execute( upward.multipoles(),
+                          Cabana::slice<Position>( particles ), pot, grad,
+                          false, comm_plan );
+        return Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), pot );
+    };
+    auto max_rel_diff = [&]( const auto& ref, const auto& got )
+    {
+        double m = 0.0;
+        for ( int p = 0; p < num_local; p++ )
+        {
+            const double a = ref( p, 0 );
+            const double b = got( p, 0 );
+            const double r = std::abs( a - b ) / std::max( 1.0, std::abs( a ) );
+            m = std::isnan( r ) ? HUGE_VAL : std::max( m, r );
+        }
+        return m;
+    };
+    struct Extents
+    {
+        std::size_t ns_t, ns_o, ns_s, ns_op, sh_t, sh_o, sh_s, sh_op, fb_t,
+            fb_s;
+    };
+    auto extents = [&]()
+    {
+        const auto l = downward.m2l_interaction_list();
+        return Extents{ l.ns_targets.extent( 0 ),  l.ns_offsets.extent( 0 ),
+                        l.ns_sources.extent( 0 ),  l.ns_op_idx.extent( 0 ),
+                        l.sh_targets.extent( 0 ),  l.sh_offsets.extent( 0 ),
+                        l.sh_sources.extent( 0 ),  l.sh_op_idx.extent( 0 ),
+                        l.fallback_targets.extent( 0 ),
+                        l.fallback_sources.extent( 0 ) };
+    };
+    auto same_extents = []( const Extents& a, const Extents& b )
+    {
+        return a.ns_t == b.ns_t && a.ns_o == b.ns_o && a.ns_s == b.ns_s &&
+               a.ns_op == b.ns_op && a.sh_t == b.sh_t && a.sh_o == b.sh_o &&
+               a.sh_s == b.sh_s && a.sh_op == b.sh_op && a.fb_t == b.fb_t &&
+               a.fb_s == b.fb_s;
+    };
+
+    // P0: no occupancy, the built lists.
+    const auto pot0 = solve();
+    ASSERT_EQ( downward.interaction_list_build_count(), 1 );
+    const Extents ext0 = extents();
+    const long long total0 = downward.total_m2l_pair_count();
+    EXPECT_EQ( downward.active_m2l_pair_count(), total0 );
+
+    // P1: the true occupancy.
+    downward.set_cell_occupancy( cells );
+    EXPECT_EQ( downward.num_empty_cells(), n_empty );
+    const auto pot1 = solve();
+    EXPECT_EQ( downward.interaction_list_build_count(), 1 )
+        << "set_cell_occupancy rebuilt the interaction list";
+    EXPECT_TRUE( same_extents( ext0, extents() ) )
+        << "m2l_interaction_list() does not describe the build";
+    EXPECT_EQ( downward.total_m2l_pair_count(), total0 );
+    const long long active1 = downward.active_m2l_pair_count();
+    EXPECT_LE( active1, total0 );
+    const double p1_rel = max_rel_diff( pot0, pot1 );
+    EXPECT_LE( p1_rel, rel_tol ) << "compaction changed the potential";
+
+    long long sums[2] = { total0, active1 };
+    MPI_Allreduce( MPI_IN_PLACE, sums, 2, MPI_LONG_LONG, MPI_SUM,
+                   MPI_COMM_WORLD );
+    EXPECT_LT( sums[1], sums[0] ) << "compaction dropped no pair";
+
+    // P2: rank 0's first occupied nonshared source cell marked empty.
+    int bad_cell = -1;
+    if ( rank == 0 )
+    {
+        const auto l = downward.m2l_interaction_list();
+        for ( auto src : { l.ns_sources, l.sh_sources } )
+        {
+            auto h = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                          src );
+            for ( std::size_t s = 0; s < h.extent( 0 ) && bad_cell < 0; s++ )
+                if ( cells[h( s )].global_count > 0 )
+                    bad_cell = h( s );
+            if ( bad_cell >= 0 )
+                break;
+        }
+    }
+    MPI_Bcast( &bad_cell, 1, MPI_INT, 0, MPI_COMM_WORLD );
+    ASSERT_GE( bad_cell, 0 ) << "rank 0 has no occupied M2L source";
+    std::vector<CellInfo> cells_bad = cells;
+    cells_bad[bad_cell].global_count = 0;
+    downward.set_cell_occupancy( cells_bad );
+    const auto pot2 = solve();
+    double p2_rel = max_rel_diff( pot0, pot2 );
+    MPI_Allreduce( MPI_IN_PLACE, &p2_rel, 1, MPI_DOUBLE, MPI_MAX,
+                   MPI_COMM_WORLD );
+    EXPECT_GT( p2_rel, 1e-6 )
+        << "a wrong occupancy did not change the potential";
+
+    // P3: the true occupancy again, recompacted from the built lists.
+    downward.set_cell_occupancy( cells );
+    const auto pot3 = solve();
+    EXPECT_EQ( downward.active_m2l_pair_count(), active1 );
+    const double p3_rel = max_rel_diff( pot1, pot3 );
+    EXPECT_LE( p3_rel, rel_tol )
+        << "recompaction did not restore the true-occupancy potential";
+    EXPECT_EQ( downward.interaction_list_build_count(), 1 );
+
+    std::vector<CellInfo> cells_short( cells.begin(), cells.end() - 1 );
+    EXPECT_THROW( downward.set_cell_occupancy( cells_short ),
+                  std::invalid_argument );
+
+    const std::size_t ib = sizeof( int );
+    std::printf(
+        "[occupancy-compaction] rank %d empty_cells %d cells %zu "
+        "total_pairs %lld active_pairs %lld global_total %lld "
+        "global_active %lld p1_rel %.3e p2_rel %.3e p3_rel %.3e "
+        "bad_cell %d built_bytes ns %zu sh %zu fb %zu\n",
+        rank, n_empty, cells.size(), total0, active1, sums[0], sums[1],
+        p1_rel, p2_rel, p3_rel, bad_cell,
+        ( ext0.ns_t + ext0.ns_o + ext0.ns_s + ext0.ns_op ) * ib,
+        ( ext0.sh_t + ext0.sh_o + ext0.sh_s + ext0.sh_op ) * ib,
+        ( ext0.fb_t + ext0.fb_s ) * ib );
+    std::fflush( stdout );
+}
 } // namespace DownwardSweepTest
 
 TEST( DownwardSweepCaching, setupTopologyNoneKeepsList )
 {
     DownwardSweepTest::testSetupTopologyNoneKeepsList<TEST_MEMSPACE,
                                                       TEST_EXECSPACE>();
+}
+
+TEST( DownwardSweepCaching, occupancyCompaction )
+{
+    DownwardSweepTest::testOccupancyCompaction<TEST_MEMSPACE,
+                                               TEST_EXECSPACE>();
 }
 
 TEST( DownwardSweepCaching, skipsRebuildWhenClean )

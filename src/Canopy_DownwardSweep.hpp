@@ -1251,7 +1251,17 @@ class DownwardSweep
     // appear in both the per-target CSR (skipped by the fused kernel) and
     // the fallback table — they represent a single physical pair, so we
     // count CSR sources only and do not add the fallback total again.
+    // Counts the built list, m2l_interaction_list().
     long long total_m2l_pair_count() const
+    {
+        const auto built = m2l_interaction_list();
+        return static_cast<long long>( built.ns_sources.extent( 0 ) ) +
+               static_cast<long long>( built.sh_sources.extent( 0 ) );
+    }
+
+    // CSR pair count the M2L kernels run: total_m2l_pair_count() less the
+    // pairs compact_m2l_lists() dropped for an empty source or target.
+    long long active_m2l_pair_count() const
     {
         return static_cast<long long>(
                    _m2l_ns_csr_sources.extent( 0 ) ) +
@@ -1293,6 +1303,8 @@ class DownwardSweep
     // build_interaction_list_device(), for a test that compares two builds
     // pair by pair. op_idx indexes m2l_realized_keys(); -1 is a fallback
     // pair. Views share the sweep's storage; empty before the first build.
+    // Once compact_m2l_lists() has run on this build, this is its copy of
+    // the built lists, not the compacted lists the kernels run.
     struct m2l_interaction_list_type
     {
         Kokkos::View<int*, memory_space> ns_targets;
@@ -1311,6 +1323,8 @@ class DownwardSweep
 
     m2l_interaction_list_type m2l_interaction_list() const
     {
+        if ( _m2l_compacted_build_count == _interaction_list_build_count )
+            return _m2l_built;
         return { _m2l_ns_csr_targets,  _m2l_ns_csr_offsets,
                  _m2l_ns_csr_sources,  _m2l_ns_csr_op_idx,
                  _m2l_sh_csr_targets,  _m2l_sh_csr_offsets,
@@ -1319,6 +1333,75 @@ class DownwardSweep
                  _m2l_fallback_targets, _m2l_fallback_sources,
                  _m2l_fallback_offsets_host };
     }
+
+    // -----------------------------------------------------------------------
+    // set_cell_occupancy()
+    //
+    // Record which cells hold particles (global_count > 0; only that field
+    // is read). From then on compact_m2l_lists() drops every M2L pair whose
+    // target or source is empty from the lists the kernels run. An empty
+    // cell has a zero multipole and its local expansion reaches no particle,
+    // so the potentials are unchanged; locals() of an empty cell is not its
+    // far field. A call with the stored occupancy changes nothing.
+    //
+    // Throws std::logic_error if setup() never ran and std::invalid_argument
+    // if cells.size() differs from the cell count of the last setup().
+    // -----------------------------------------------------------------------
+    void set_cell_occupancy( const std::vector<CellInfo>& cells )
+    {
+        if ( _device_cells.data() == nullptr )
+            throw std::logic_error(
+                "DownwardSweep::set_cell_occupancy: setup() never ran" );
+        if ( cells.size() != _device_cells.extent( 0 ) )
+            throw std::invalid_argument(
+                "DownwardSweep::set_cell_occupancy: cells.size() differs "
+                "from the cell count of the last setup()" );
+        std::vector<char> occ( cells.size() );
+        for ( std::size_t i = 0; i < cells.size(); ++i )
+            occ[i] = cells[i].global_count > 0 ? 1 : 0;
+        if ( _has_cell_occupancy && occ == _cell_occupancy_host )
+            return;
+
+        std::vector<int> occ_int( occ.begin(), occ.end() );
+        if ( _d_cell_occupied.extent( 0 ) != occ.size() )
+            _d_cell_occupied = Kokkos::View<int*, memory_space>(
+                Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                                    "cell_occupied" ),
+                occ.size() );
+        Kokkos::View<const int*, Kokkos::HostSpace,
+                     Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+            h_occ( occ_int.data(), occ_int.size() );
+        Kokkos::deep_copy( _d_cell_occupied, h_occ );
+
+        _num_empty_cells = 0;
+        for ( char o : occ )
+            _num_empty_cells += o ? 0 : 1;
+        _cell_occupancy_host = std::move( occ );
+        _has_cell_occupancy = true;
+        _m2l_active_stale = true;
+    }
+
+    // Number of cells with global_count == 0 in the last set_cell_occupancy().
+    int num_empty_cells() const { return _num_empty_cells; }
+
+    // -----------------------------------------------------------------------
+    // compact_m2l_lists()
+    //
+    // With no occupancy set, returns at once and the kernels run the built
+    // lists. Otherwise keeps a copy of the built lists (m2l_interaction_list())
+    // and points the M2L members at compacted copies: target rows and
+    // fallback pairs with an empty target, and entries with an empty source,
+    // are removed, entry order within a row is kept, and the per-depth
+    // offsets are recomputed. Recomputed only when the build count or the
+    // occupancy changed. execute() calls it after the build.
+    //
+    // Throws std::logic_error if the occupancy is for another cell count
+    // (setup() changed the cells and no set_cell_occupancy() followed), or
+    // if a build reused the compaction's output buffers.
+    // Public because CUDA forbids extended lambdas in private member
+    // functions.
+    // -----------------------------------------------------------------------
+    void compact_m2l_lists();
 
     // Number of unique M2L operators realized by the last
     // build_interaction_list_device(); equals m2l_realized_keys().size(), and
@@ -1541,7 +1624,123 @@ class DownwardSweep
     void exchange_locals_after_l2l_at_depth(
         int depth,
         const CommunicationPlan<MemorySpace, ExecutionSpace>& comm_plan );
+
+  private:
+    // Occupancy compaction state (set_cell_occupancy, compact_m2l_lists).
+    bool _has_cell_occupancy = false;
+    std::vector<char> _cell_occupancy_host;
+    Kokkos::View<int*, memory_space> _d_cell_occupied;
+    int _num_empty_cells = 0;
+    bool _m2l_active_stale = true;
+
+    // Handle copy of the built lists, valid when _m2l_compacted_build_count
+    // equals _interaction_list_build_count.
+    m2l_interaction_list_type _m2l_built;
+    int _m2l_compacted_build_count = -1;
+
+    // Output buffers sized to the built lists; the M2L members are
+    // subviews of them once compacted. *_row_pos and *_entry_pos are scan
+    // scratch, one entry per built row (or fallback pair) plus one.
+    Kokkos::View<int*, memory_space> _m2l_active_ns_targets;
+    Kokkos::View<int*, memory_space> _m2l_active_ns_offsets;
+    Kokkos::View<int*, memory_space> _m2l_active_ns_sources;
+    Kokkos::View<int*, memory_space> _m2l_active_ns_op_idx;
+    Kokkos::View<int*, memory_space> _m2l_active_ns_row_pos;
+    Kokkos::View<int*, memory_space> _m2l_active_ns_entry_pos;
+    Kokkos::View<int*, memory_space> _m2l_active_sh_targets;
+    Kokkos::View<int*, memory_space> _m2l_active_sh_offsets;
+    Kokkos::View<int*, memory_space> _m2l_active_sh_sources;
+    Kokkos::View<int*, memory_space> _m2l_active_sh_op_idx;
+    Kokkos::View<int*, memory_space> _m2l_active_sh_row_pos;
+    Kokkos::View<int*, memory_space> _m2l_active_sh_entry_pos;
+    Kokkos::View<int*, memory_space> _m2l_active_fb_targets;
+    Kokkos::View<int*, memory_space> _m2l_active_fb_sources;
+    Kokkos::View<int*, memory_space> _m2l_active_fb_pos;
 };
+
+namespace detail
+{
+
+// Read one entry of a device view on the host.
+template <class IntView>
+int read_view_entry( const IntView& v, int i )
+{
+    int h = 0;
+    Kokkos::deep_copy( h, Kokkos::subview( v, i ) );
+    return h;
+}
+
+// Copy into out_* the rows of a target-major CSR whose target is occupied,
+// keeping in each such row only the entries whose source is occupied, in
+// their order; rows left with no entry are dropped. On return row_pos(k) is
+// the number of kept rows before built row k (k in [0, n_rows]) and
+// entry_pos(n_rows) the number of kept entries. All views have the extents
+// of the built CSR; row_pos and entry_pos have n_rows + 1 entries.
+template <class ExecutionSpace, class IntView>
+void compact_csr_by_occupancy( const IntView& occ, const IntView& targets,
+                               const IntView& offsets, const IntView& sources,
+                               const IntView& op_idx, const IntView& out_targets,
+                               const IntView& out_offsets,
+                               const IntView& out_sources,
+                               const IntView& out_op_idx, const IntView& row_pos,
+                               const IntView& entry_pos )
+{
+    using policy = Kokkos::RangePolicy<ExecutionSpace>;
+    const int n_rows = static_cast<int>( targets.extent( 0 ) );
+
+    // out_offsets holds the per-row kept-entry count until the scatter.
+    Kokkos::parallel_for(
+        "m2l_active_count", policy( 0, n_rows ), KOKKOS_LAMBDA( const int k ) {
+            int cnt = 0;
+            if ( occ( targets( k ) ) )
+                for ( int s = offsets( k ); s < offsets( k + 1 ); ++s )
+                    cnt += occ( sources( s ) ) ? 1 : 0;
+            out_offsets( k ) = cnt;
+        } );
+    Kokkos::parallel_scan(
+        "m2l_active_entry_scan", policy( 0, n_rows + 1 ),
+        KOKKOS_LAMBDA( const int k, int& update, const bool final ) {
+            const int v = k < n_rows ? out_offsets( k ) : 0;
+            if ( final )
+                entry_pos( k ) = update;
+            update += v;
+        } );
+    Kokkos::parallel_scan(
+        "m2l_active_row_scan", policy( 0, n_rows + 1 ),
+        KOKKOS_LAMBDA( const int k, int& update, const bool final ) {
+            const int v = ( k < n_rows && out_offsets( k ) > 0 ) ? 1 : 0;
+            if ( final )
+                row_pos( k ) = update;
+            update += v;
+        } );
+    Kokkos::parallel_for(
+        "m2l_active_scatter", policy( 0, n_rows + 1 ),
+        KOKKOS_LAMBDA( const int k ) {
+            if ( k == n_rows )
+            {
+                out_offsets( row_pos( n_rows ) ) = entry_pos( n_rows );
+                return;
+            }
+            const int e0 = entry_pos( k );
+            if ( entry_pos( k + 1 ) == e0 )
+                return;
+            const int r = row_pos( k );
+            out_targets( r ) = targets( k );
+            out_offsets( r ) = e0;
+            int j = e0;
+            for ( int s = offsets( k ); s < offsets( k + 1 ); ++s )
+            {
+                if ( !occ( sources( s ) ) )
+                    continue;
+                out_sources( j ) = sources( s );
+                out_op_idx( j ) = op_idx( s );
+                ++j;
+            }
+        } );
+    Kokkos::fence();
+}
+
+} // namespace detail
 
 // ============================================================================
 // Implementation
@@ -1680,6 +1879,23 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::setup(
     _m2l_fallback_sources = Kokkos::View<int*, memory_space>();
     _m2l_fallback_offsets_host.clear();
     _m2l_fallback_count_per_active_depth.clear();
+    _m2l_built = m2l_interaction_list_type();
+    _m2l_compacted_build_count = -1;
+    _m2l_active_ns_targets = Kokkos::View<int*, memory_space>();
+    _m2l_active_ns_offsets = Kokkos::View<int*, memory_space>();
+    _m2l_active_ns_sources = Kokkos::View<int*, memory_space>();
+    _m2l_active_ns_op_idx = Kokkos::View<int*, memory_space>();
+    _m2l_active_ns_row_pos = Kokkos::View<int*, memory_space>();
+    _m2l_active_ns_entry_pos = Kokkos::View<int*, memory_space>();
+    _m2l_active_sh_targets = Kokkos::View<int*, memory_space>();
+    _m2l_active_sh_offsets = Kokkos::View<int*, memory_space>();
+    _m2l_active_sh_sources = Kokkos::View<int*, memory_space>();
+    _m2l_active_sh_op_idx = Kokkos::View<int*, memory_space>();
+    _m2l_active_sh_row_pos = Kokkos::View<int*, memory_space>();
+    _m2l_active_sh_entry_pos = Kokkos::View<int*, memory_space>();
+    _m2l_active_fb_targets = Kokkos::View<int*, memory_space>();
+    _m2l_active_fb_sources = Kokkos::View<int*, memory_space>();
+    _m2l_active_fb_pos = Kokkos::View<int*, memory_space>();
     _interaction_list_dirty = true;
 }
 
@@ -3059,6 +3275,192 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
 
 template <class MemorySpace, class ExecutionSpace, class KernelType>
 void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
+    compact_m2l_lists()
+{
+    using int_view = Kokkos::View<int*, memory_space>;
+
+    if ( !_has_cell_occupancy )
+        return;
+    if ( _cell_occupancy_host.size() != _device_cells.extent( 0 ) )
+        throw std::logic_error(
+            "DownwardSweep::compact_m2l_lists: the cell occupancy is for "
+            "another cell count; call set_cell_occupancy() after setup()" );
+
+    if ( _m2l_compacted_build_count != _interaction_list_build_count )
+    {
+        m2l_interaction_list_type built{
+            _m2l_ns_csr_targets,  _m2l_ns_csr_offsets,
+            _m2l_ns_csr_sources,  _m2l_ns_csr_op_idx,
+            _m2l_sh_csr_targets,  _m2l_sh_csr_offsets,
+            _m2l_sh_csr_sources,  _m2l_sh_csr_op_idx,
+            _m2l_sh_csr_depth_offsets,
+            _m2l_fallback_targets, _m2l_fallback_sources,
+            _m2l_fallback_offsets_host };
+
+        const int_view* buffers[] = {
+            &_m2l_active_ns_targets, &_m2l_active_ns_offsets,
+            &_m2l_active_ns_sources, &_m2l_active_ns_op_idx,
+            &_m2l_active_sh_targets, &_m2l_active_sh_offsets,
+            &_m2l_active_sh_sources, &_m2l_active_sh_op_idx,
+            &_m2l_active_fb_targets, &_m2l_active_fb_sources };
+        const int_view* built_views[] = {
+            &built.ns_targets, &built.ns_offsets, &built.ns_sources,
+            &built.ns_op_idx,  &built.sh_targets, &built.sh_offsets,
+            &built.sh_sources, &built.sh_op_idx,  &built.fallback_targets,
+            &built.fallback_sources };
+        for ( const int_view* b : built_views )
+            for ( const int_view* o : buffers )
+                if ( b->data() != nullptr && b->data() == o->data() )
+                    throw std::logic_error(
+                        "DownwardSweep::compact_m2l_lists: the interaction "
+                        "list build wrote into the compaction's output "
+                        "buffers" );
+
+        auto alloc = []( const char* label, std::size_t n )
+        {
+            return int_view(
+                Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                                    std::string( label ) ),
+                n );
+        };
+        const std::size_t n_ns = built.ns_targets.extent( 0 );
+        const std::size_t n_sh = built.sh_targets.extent( 0 );
+        const std::size_t n_fb = built.fallback_targets.extent( 0 );
+        _m2l_active_ns_targets = alloc( "m2l_active_ns_targets", n_ns );
+        _m2l_active_ns_offsets =
+            alloc( "m2l_active_ns_offsets", built.ns_offsets.extent( 0 ) );
+        _m2l_active_ns_sources =
+            alloc( "m2l_active_ns_sources", built.ns_sources.extent( 0 ) );
+        _m2l_active_ns_op_idx =
+            alloc( "m2l_active_ns_op_idx", built.ns_op_idx.extent( 0 ) );
+        _m2l_active_ns_row_pos = alloc( "m2l_active_ns_row_pos", n_ns + 1 );
+        _m2l_active_ns_entry_pos =
+            alloc( "m2l_active_ns_entry_pos", n_ns + 1 );
+        _m2l_active_sh_targets = alloc( "m2l_active_sh_targets", n_sh );
+        _m2l_active_sh_offsets =
+            alloc( "m2l_active_sh_offsets", built.sh_offsets.extent( 0 ) );
+        _m2l_active_sh_sources =
+            alloc( "m2l_active_sh_sources", built.sh_sources.extent( 0 ) );
+        _m2l_active_sh_op_idx =
+            alloc( "m2l_active_sh_op_idx", built.sh_op_idx.extent( 0 ) );
+        _m2l_active_sh_row_pos = alloc( "m2l_active_sh_row_pos", n_sh + 1 );
+        _m2l_active_sh_entry_pos =
+            alloc( "m2l_active_sh_entry_pos", n_sh + 1 );
+        _m2l_active_fb_targets = alloc( "m2l_active_fb_targets", n_fb );
+        _m2l_active_fb_sources = alloc( "m2l_active_fb_sources", n_fb );
+        _m2l_active_fb_pos = alloc( "m2l_active_fb_pos", n_fb + 1 );
+
+        _m2l_built = std::move( built );
+        _m2l_compacted_build_count = _interaction_list_build_count;
+        _m2l_active_stale = true;
+    }
+
+    if ( !_m2l_active_stale )
+        return;
+    _m2l_active_stale = false;
+
+    const auto& b = _m2l_built;
+    _m2l_ns_csr_targets = b.ns_targets;
+    _m2l_ns_csr_offsets = b.ns_offsets;
+    _m2l_ns_csr_sources = b.ns_sources;
+    _m2l_ns_csr_op_idx = b.ns_op_idx;
+    _m2l_sh_csr_targets = b.sh_targets;
+    _m2l_sh_csr_offsets = b.sh_offsets;
+    _m2l_sh_csr_sources = b.sh_sources;
+    _m2l_sh_csr_op_idx = b.sh_op_idx;
+    _m2l_sh_csr_depth_offsets = b.sh_depth_offsets;
+    _m2l_fallback_targets = b.fallback_targets;
+    _m2l_fallback_sources = b.fallback_sources;
+    _m2l_fallback_offsets_host = b.fallback_offsets;
+    if ( _num_empty_cells == 0 )
+        return;
+
+    const auto occ = _d_cell_occupied;
+    const auto range = []( int n ) { return Kokkos::make_pair( 0, n ); };
+
+    const int n_ns = static_cast<int>( b.ns_targets.extent( 0 ) );
+    if ( n_ns > 0 )
+    {
+        detail::compact_csr_by_occupancy<execution_space>(
+            occ, b.ns_targets, b.ns_offsets, b.ns_sources, b.ns_op_idx,
+            _m2l_active_ns_targets, _m2l_active_ns_offsets,
+            _m2l_active_ns_sources, _m2l_active_ns_op_idx,
+            _m2l_active_ns_row_pos, _m2l_active_ns_entry_pos );
+        const int rows =
+            detail::read_view_entry( _m2l_active_ns_row_pos, n_ns );
+        const int entries =
+            detail::read_view_entry( _m2l_active_ns_entry_pos, n_ns );
+        _m2l_ns_csr_targets = int_view( _m2l_active_ns_targets, range( rows ) );
+        _m2l_ns_csr_offsets =
+            int_view( _m2l_active_ns_offsets, range( rows + 1 ) );
+        _m2l_ns_csr_sources =
+            int_view( _m2l_active_ns_sources, range( entries ) );
+        _m2l_ns_csr_op_idx = int_view( _m2l_active_ns_op_idx, range( entries ) );
+    }
+
+    const int n_sh = static_cast<int>( b.sh_targets.extent( 0 ) );
+    if ( n_sh > 0 )
+    {
+        detail::compact_csr_by_occupancy<execution_space>(
+            occ, b.sh_targets, b.sh_offsets, b.sh_sources, b.sh_op_idx,
+            _m2l_active_sh_targets, _m2l_active_sh_offsets,
+            _m2l_active_sh_sources, _m2l_active_sh_op_idx,
+            _m2l_active_sh_row_pos, _m2l_active_sh_entry_pos );
+        for ( std::size_t d = 0; d < b.sh_depth_offsets.size(); ++d )
+            _m2l_sh_csr_depth_offsets[d] = detail::read_view_entry(
+                _m2l_active_sh_row_pos, b.sh_depth_offsets[d] );
+        const int rows =
+            detail::read_view_entry( _m2l_active_sh_row_pos, n_sh );
+        const int entries =
+            detail::read_view_entry( _m2l_active_sh_entry_pos, n_sh );
+        _m2l_sh_csr_targets = int_view( _m2l_active_sh_targets, range( rows ) );
+        _m2l_sh_csr_offsets =
+            int_view( _m2l_active_sh_offsets, range( rows + 1 ) );
+        _m2l_sh_csr_sources =
+            int_view( _m2l_active_sh_sources, range( entries ) );
+        _m2l_sh_csr_op_idx = int_view( _m2l_active_sh_op_idx, range( entries ) );
+    }
+
+    const int n_fb = static_cast<int>( b.fallback_targets.extent( 0 ) );
+    if ( n_fb > 0 && !b.fallback_offsets.empty() )
+    {
+        using policy = Kokkos::RangePolicy<execution_space>;
+        const auto fb_t = b.fallback_targets;
+        const auto fb_s = b.fallback_sources;
+        const auto out_t = _m2l_active_fb_targets;
+        const auto out_s = _m2l_active_fb_sources;
+        const auto pos = _m2l_active_fb_pos;
+        Kokkos::parallel_scan(
+            "m2l_active_fb_scan", policy( 0, n_fb + 1 ),
+            KOKKOS_LAMBDA( const int p, int& update, const bool final ) {
+                const int v =
+                    ( p < n_fb && occ( fb_t( p ) ) && occ( fb_s( p ) ) ) ? 1
+                                                                         : 0;
+                if ( final )
+                    pos( p ) = update;
+                update += v;
+            } );
+        Kokkos::parallel_for(
+            "m2l_active_fb_scatter", policy( 0, n_fb ),
+            KOKKOS_LAMBDA( const int p ) {
+                const int j = pos( p );
+                if ( pos( p + 1 ) == j )
+                    return;
+                out_t( j ) = fb_t( p );
+                out_s( j ) = fb_s( p );
+            } );
+        Kokkos::fence();
+        for ( std::size_t d = 0; d < b.fallback_offsets.size(); ++d )
+            _m2l_fallback_offsets_host[d] =
+                detail::read_view_entry( pos, b.fallback_offsets[d] );
+        const int kept = _m2l_fallback_offsets_host.back();
+        _m2l_fallback_targets = int_view( out_t, range( kept ) );
+        _m2l_fallback_sources = int_view( out_s, range( kept ) );
+    }
+}
+
+template <class MemorySpace, class ExecutionSpace, class KernelType>
+void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
     exchange_multipoles_for_m2l(
         const typename UpwardSweep<MemorySpace, ExecutionSpace,
                                    KernelType>::coeff_view_type& multipoles,
@@ -3708,6 +4110,7 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::execute(
             CANOPY_SCOPED_TIMER_DETAILED(
                 Canopy::Profiling::TIMER_DN_BUILD_ILIST );
             build_interaction_list_device( comm_plan );
+            compact_m2l_lists();
         }
 
         // Pre-sweep: exchange remote multipoles needed for M2L

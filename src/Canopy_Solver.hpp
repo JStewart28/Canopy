@@ -457,6 +457,10 @@ class Solver
             _gradient = gradient_view_type( "fmm_gradient", 0 );
         }
 
+        // Only complete-octant trees have empty cells to skip.
+        if ( _builder.complete_octants() )
+            _downward.set_cell_occupancy( _builder.cells() );
+
         double _t0 = CANOPY_WTIME();
         _upward.execute( charges, positions, _comm_plan );
         double _t_up = CANOPY_WTIME() - _t0;
