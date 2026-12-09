@@ -269,3 +269,38 @@ DownwardSweep binaries of both backends.
 **Affects:** none. T4 reads A's count as
 `min( n_distinct, M2L_DEMAND_COUNT_CAP )` from the merge list, as this change
 does.
+
+## T2 review
+
+**Verdict:** Passed
+**Reviewed:** `0e34dc4^..0e34dc4` (`src/Canopy_DownwardSweep.hpp`, `src/Canopy_Profiling.hpp`; the following `9868f64` touches only `tasks/` and the job script)
+**Evidence:** implementing session's job `f3pz6a6vGauD`, output read —
+`scripts/tuolumne/run_ctest_ilist_T2.flux`, output
+`build-tuolumne/canopy-ctest-ilist-t2.f3pz6a6vGauD.log`; flux `COMPLETED`,
+return code 0, queue wait 3 s, run time 3.6 min. Provenance: echoed HEAD
+`0e34dc4`, `git status --porcelain -- src tests` empty, the four binaries
+built 14:22–14:28 from sources last modified 14:17, and `build-tuolumne/`
+has `Canopy_ENABLE_PROFILING=ON` (level 2), so `CANOPY_ENABLE_PROFILING` is
+defined and `m2l_n_demanded_ops()` is a real count, not −1 on both sides.
+SERIAL np 1–6 12/12 and HIP np 1–4 8/8 passed under the anchored regexes,
+`rc_serial=0 rc_hip=0`. The failure direction is the
+`EXPECT_EQ( hash_path.m2l_n_demanded_ops(), dense_path.m2l_n_demanded_ops() )`
+in `tests/tstDownwardSweep.hpp:1652`, run in the default and `"count cap"`
+stages; saturation (unreachable by tests) verified by reading: `first_seen`
+gets one entry per slot (the single CAS that replaces the 0 pushes it), one
+slot per canonical key, so its size is the set's size before capping;
+`n > cap` raises the flag exactly when the set would have refused a key.
+Mechanical checks (`review_checks.py`) found no candidates. **Removes:** the
+dense branch's set and `reserve` are gone; `git grep unordered_set` in the
+file hits only the include, the cap comment and the hash-map branch
+(`:2093`); `S3_PER_THREAD_KEYMAP_RESERVE` and `slot_key` keep other users.
+Timer key names unchanged. No prompt file `tasks/opt-ilist-build_T2.md` remains.
+
+1. [nit] `scripts/tuolumne/run_ctest_ilist_T2.flux` landed in the
+   `ilist-build docs:` commit `9868f64`. It is not optimization code, so the
+   revert-unit convention is unaffected; accepted.
+2. [nit] The design doc's Current state still says "The demanded-key set is
+   built in both merges (`:2091-2118`, `:2440-2451`)"; after T2 only the
+   hash-map merge builds it. Cosmetic; for the next doc touch.
+
+**Affects:** none
