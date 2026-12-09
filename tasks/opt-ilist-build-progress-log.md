@@ -201,3 +201,29 @@ ones affected; no other log contains the segfault line.
 
 **Affects:** none — 5(a) and 5(b) are yes, so T4's scope stands; all three
 target metrics have a nonzero baseline in every config they sum.
+
+## T1 review
+
+**Verdict:** Passed
+**Reviewed:** `de9323c^..de9323c` (touches only `tasks/opt-ilist-build-progress-log.md` and the T1 status/**Met.** lines of `tasks/opt-ilist-build.md`; no code)
+**Evidence:** no job needed; the criterion is the log section. Recomputed on the
+login node from the suite's own `/p/lustre5/stewartj/Canopy/opt_baseline/summary.csv`
+(baseline job `f3pyUehLtCaK`, `COMMIT` `5c0363b`, job log ends `### suite status=0`):
+all 300 cells of the step-2 table (20 config/state rows × 15 keys) match
+`median_max_s` within rounding, and every `—` cell is a key absent from the CSV.
+The three target metrics recompute to A 6.093134e-03 s, B 1.036713e+01 s,
+C 5.555147e-02 s. 5(a): `(shard+remap)/s3` at warmB 99.7–100.0 % per config.
+5(b): stage 3 share 53.7–78.9 %, stage 1 next (11.7–18.2 %). 5(c): the 208
+`ct_*` `### CANOPY_SCALING end` lines hold only `built=0`, `built=cache`, or
+`0/0`; no partial reuse. `rep_*` `m2l_pairs=` ranges, the segfault lines in the
+four 16-rank logs and the 64 `*.core` files also match the section. No prompt
+file `tasks/opt-ilist-build_T1.md` remains.
+
+1. [follow-up] The teardown segfault after `### CANOPY_SCALING done` in
+   `lap_np16`, `lap_w16`, `ct_np16`, `ct_w16` is a confirmed defect not fixed
+   in this design; CLAUDE.md asks that such a defect be recorded under README
+   "Known Issues". T1's **Fill in** is the log only, so it is not charged to T1;
+   whether to record it (and whether it predates `5c0363b`'s maintain work) is
+   for the user.
+
+**Affects:** none
