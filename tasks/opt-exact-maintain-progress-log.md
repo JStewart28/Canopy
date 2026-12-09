@@ -85,3 +85,36 @@ recorded.
   script and the configured `build-tuolumne/`.
 
 **Affects:** none
+
+## O0 review
+
+**Verdict:** Passed
+**Reviewed:** `38df2dc^..5448e66` (code: `38df2dc`, the gate script; `5448e66`
+is docs only)
+**Evidence:** implementing session's job `fBeDtas9H`, output read in full —
+`scripts/tuolumne/run_ctest_opt_exact_maintain.flux o0 <eight stems>`, log
+`build-tuolumne/canopy-ctest-opt-exact-maintain.fBeDtas9H.log`. Flux: COMPLETED,
+returncode 0, queue wait under 1 s (inside allocation `f3pz472onTX5`), run time
+15.6 min against a 30 min limit. Provenance: HEAD `38df2dc`, empty
+`git status --porcelain -- src examples tests`, md5 of all 16 binaries;
+`git diff --quiet 5c0363b 38df2dc -- src tests examples` rc 0, so the gate
+records the baseline source. SERIAL `100% tests passed, 0 tests failed out of
+48` (= 8 stems × np 1-6), `rc=0`; HIP `0 tests failed out of 32` (= 8 × np 1-4),
+`rc=0`. Tagged-line count of `ctest-oem-o0-serial.fBeDtas9H.LastTest.log`
+recomputed: 2083, matching the log. The failure direction (a failing ctest
+makes the job exit 1) is shown by reading: `rc_serial`/`rc_hip` checked at the
+end of the script; O0 is a baseline record and its criterion has no failing
+case to exercise.
+
+Diff: one file, in **Fill in**. Against its reference
+`run_ctest_cheap_sweep.flux` it differs only in job name, the 30 min limit the
+task specifies, output and `CANOPY_SRC` paths of the clone, the `<tag>` /
+`<stems>` arguments with an exit-2 usage check, `tag:`/`stems:` provenance
+lines, the md5 loop over `${STEMS//|/ }`, and the `ctest-oem-<tag>-*` copy
+names — all as **Do** step 2 and the log's decisions state. Regexes are
+anchored, SERIAL np 1-6 then HIP np 1-4 with the HIP environment of the
+reference. `bash -n` clean. `review_checks.py` found no candidates. Design-doc
+edits in `5448e66` (Current state, DONE, **Met.**) agree with the evidence. No
+prompt file `tasks/opt-exact-maintain_O0.md` remains.
+
+**Affects:** none
