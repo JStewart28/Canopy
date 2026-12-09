@@ -1520,6 +1520,139 @@ TEST( MultiSolve, AutoMaintain )
 }
 
 //---------------------------------------------------------------------------//
+// MigrateRekeyMatchesBuild: with zero bounding-box tolerances and x spanning
+// [lo, hi] = [0.49543508709194095, 0.9449261518806791] (c - h > lo in bare
+// double; the padded root box still holds both extremes). After setup, a
+// displacement that keeps every particle inside the root box, auto_maintain()
+// and migrate(),
+// the solver's cells and local particle keys equal those of an independent
+// TreeBuilder built on its particles.
+//---------------------------------------------------------------------------//
+TEST( MultiSolve, MigrateRekeyMatchesBuild )
+{
+    using namespace MultiSolveTest;
+    using DataTypes = Cabana::MemberTypes<double[3], double[1], double[3], int>;
+    using AoSoA_t = Cabana::AoSoA<DataTypes, TEST_MEMSPACE>;
+    using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
+    using Solver_t =
+        Solver<TEST_MEMSPACE, TEST_EXECSPACE, double, P_ORDER, /*NComps=*/1>;
+    using builder_t = TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE>;
+
+    int rank;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+
+    const double lo = 0.49543508709194095;
+    const double hi = 0.9449261518806791;
+    const double cx = 0.5 * ( lo + hi );
+    const double cyz = 0.7;
+    const int npp = 200;
+
+    AoSoA_ht particles_h( "particles_h", npp );
+    {
+        auto hp = Cabana::slice<Position>( particles_h );
+        auto hq = Cabana::slice<Charge>( particles_h );
+        auto hv = Cabana::slice<Velocity>( particles_h );
+        auto hid = Cabana::slice<GlobalId>( particles_h );
+        std::mt19937 gen( 42 + rank * 7919 );
+        std::uniform_real_distribution<double> x_dist( lo, hi );
+        std::uniform_real_distribution<double> yz_dist( 0.55, 0.85 );
+        for ( int i = 0; i < npp; ++i )
+        {
+            hp( i, 0 ) = x_dist( gen );
+            hp( i, 1 ) = yz_dist( gen );
+            hp( i, 2 ) = yz_dist( gen );
+            hq( i, 0 ) = 1.0;
+            for ( int d = 0; d < 3; ++d )
+                hv( i, d ) = 0.0;
+            hid( i ) = rank * npp + i;
+        }
+        if ( rank == 0 )
+        {
+            hp( 0, 0 ) = lo;
+            hp( 1, 0 ) = hi;
+            for ( int i = 0; i < 2; ++i )
+                hp( i, 1 ) = hp( i, 2 ) = cyz;
+        }
+    }
+    AoSoA_t particles( "particles", npp );
+    Cabana::deep_copy( particles, particles_h );
+
+    Canopy::FmmConfig cfg;
+    cfg.ncrit = 16;
+    cfg.max_depth = 6;
+    cfg.xmin_tol = cfg.xmax_tol = 0.0;
+    cfg.ymin_tol = cfg.ymax_tol = 0.0;
+    cfg.zmin_tol = cfg.zmax_tol = 0.0;
+    cfg.ncrit_tol = 0.1;
+    cfg.replication_depth = 2;
+    cfg.imbalance_tolerance = 0.05;
+    cfg.mac_theta = get_test_mac_theta();
+    cfg.softening = 0.0;
+    Solver_t solver( MPI_COMM_WORLD, cfg );
+    solver.template setup<Position, Charge>( particles, npp );
+
+    auto expect_matches_build = [&]( const char* which )
+    {
+        const int n = solver.num_local_particles();
+        auto positions = Cabana::slice<Position>( particles );
+        builder_t ref( MPI_COMM_WORLD, cfg.ncrit, cfg.max_depth,
+                       std::array<double, 6>{ cfg.xmin_tol, cfg.xmax_tol,
+                                              cfg.ymin_tol, cfg.ymax_tol,
+                                              cfg.zmin_tol, cfg.zmax_tol },
+                       cfg.ncrit_tol, cfg.quantize_root_half_width,
+                       cfg.tree_balance_max_level_delta, cfg.complete_octants );
+        ref.build( positions, n );
+
+        const auto& got = solver.builder().cells();
+        const auto& want = ref.cells();
+        ASSERT_EQ( got.size(), want.size() ) << which;
+        for ( std::size_t c = 0; c < got.size(); ++c )
+        {
+            ASSERT_EQ( got[c].key, want[c].key ) << which << " cell " << c;
+            ASSERT_EQ( got[c].is_leaf, want[c].is_leaf )
+                << which << " cell " << c;
+            ASSERT_EQ( got[c].global_count, want[c].global_count )
+                << which << " cell " << c;
+        }
+        ASSERT_EQ( static_cast<int>( solver.builder().particle_keys().extent( 0 ) ),
+                   n )
+            << which;
+        Kokkos::View<MortonKey*, Kokkos::HostSpace> got_keys( "got_keys", n );
+        Kokkos::View<MortonKey*, Kokkos::HostSpace> want_keys( "want_keys", n );
+        Kokkos::deep_copy( got_keys, solver.builder().particle_keys() );
+        Kokkos::deep_copy( want_keys, ref.particle_keys() );
+        for ( int i = 0; i < n; ++i )
+            ASSERT_EQ( got_keys( i ), want_keys( i ) )
+                << which << " particle key " << i;
+    };
+
+    // Contract every particle but the two extremes toward the centre: the
+    // bounding box, and so the root cube, are unchanged.
+    {
+        const int n = solver.num_local_particles();
+        auto positions = Cabana::slice<Position>( particles );
+        Kokkos::parallel_for(
+            "MultiSolve::rekey_displace",
+            Kokkos::RangePolicy<TEST_EXECSPACE>( 0, n ), KOKKOS_LAMBDA( int i ) {
+                const double x = positions( i, 0 );
+                if ( x == lo || x == hi )
+                    return;
+                positions( i, 0 ) = cx + 0.99 * ( x - cx );
+                positions( i, 1 ) = cyz + 0.99 * ( positions( i, 1 ) - cyz );
+                positions( i, 2 ) = cyz + 0.99 * ( positions( i, 2 ) - cyz );
+            } );
+        Kokkos::fence();
+    }
+    const auto action =
+        solver.template auto_maintain<Position, Charge>( particles );
+    EXPECT_NE( action, Solver_t::MaintenanceAction::Rebuild );
+    expect_matches_build( "auto_maintain" );
+
+    solver.template migrate<Position>( particles );
+    expect_matches_build( "migrate" );
+}
+
+//---------------------------------------------------------------------------//
 // Test 4a: AutoMaintain's run and bounds with FmmConfig::complete_octants:
 // every tree carries zero-particle leaves, which every stage downstream of
 // TreeBuilder::build() must handle. Empty leaves have zero multipoles, so the

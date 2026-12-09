@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <unordered_set>
 
 namespace Canopy
@@ -415,7 +416,7 @@ class Solver
     // -----------------------------------------------------------------------
     // setup(): one-time pipeline initialization.
     //
-    //   build → partition → build → sort_by_leaf → build → comm_plan.build
+    //   build → partition → build → sort_by_leaf → comm_plan.build
     //   → upward.setup → downward.setup → p2p.setup
     //
     // After setup() the AoSoA has been permuted (particles grouped by leaf)
@@ -478,7 +479,7 @@ class Solver
     // migrate(): cheapest maintenance. Tree topology assumed unchanged;
     // only particle positions shifted (possibly across ranks).
     //
-    //   redistribute → build → sort_by_leaf → build
+    //   build → redistribute → rebin → sort_by_leaf
     //   → upward.setup → downward.setup → p2p.setup
     //
     // comm_plan is reused when topology is confirmed stable. If build()
@@ -546,7 +547,7 @@ class Solver
     // rebalance(): moderate maintenance. Tree topology may change
     // (refine / coarsen) but bounding box still valid.
     //
-    //   builder.update → repartition → build → sort_by_leaf → build
+    //   build → repartition → rebin → sort_by_leaf
     //   → comm_plan.build → upward.setup → downward.setup → p2p.setup
     // -----------------------------------------------------------------------
     template <int PositionIdx, class AoSoA>
@@ -575,7 +576,7 @@ class Solver
     // rebuild(): heavy maintenance. Full do-over (e.g. particles escaped
     // the bounding box).
     //
-    //   build → partition → build → sort_by_leaf → build → comm_plan.build
+    //   build → partition → build → sort_by_leaf → comm_plan.build
     //   → upward.setup → downward.setup → p2p.setup
     // -----------------------------------------------------------------------
     template <int PositionIdx, int ChargeIdx, class AoSoA>
@@ -1031,8 +1032,7 @@ class Solver
         _num_local = _partitioner.num_local_particles();
 
         { CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_BUILDER_BUILD );
-          auto positions = Cabana::slice<PositionIdx>( particles );
-          _builder.build( positions, _num_local ); }
+          _rekey_migrated<PositionIdx>( particles ); }
 
         // sort_particles_by_leaf permutes builder.particle_keys() in place,
         // so a follow-up _builder.build() is unnecessary here.
@@ -1072,12 +1072,53 @@ class Solver
     template <int PositionIdx, class AoSoA>
     void _finish_topology_stable( AoSoA& particles )
     {
-        // Rebuild particle_keys for the (now migrated) particles
         { CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_BUILDER_BUILD );
-          auto positions = Cabana::slice<PositionIdx>( particles );
-          _builder.build( positions, _num_local ); }
+          _rekey_migrated<PositionIdx>( particles ); }
 
         _sort_and_setup_kept<PositionIdx>( particles );
+    }
+
+    // -----------------------------------------------------------------------
+    // _rekey_migrated: recompute the leaf key of every local particle after
+    // repartition or redistribute. Precondition: the cell list was built from
+    // the same global particle set, and only rank ownership changed since.
+    // build() pads the root box, so rebin finds no strays here; if it ever
+    // does, build() re-keys instead. Collective: both branches are decided by
+    // global values. Throws std::logic_error if the leaf total plus strays differs
+    // from the total before.
+    // -----------------------------------------------------------------------
+    template <int PositionIdx, class AoSoA>
+    void _rekey_migrated( AoSoA& particles )
+    {
+        auto leaf_total = [this]() {
+            long long n = 0;
+            for ( const auto& c : _builder.cells() )
+                if ( c.is_leaf )
+                    n += c.global_count;
+            return n;
+        };
+        const long long before = leaf_total();
+        auto positions = Cabana::slice<PositionIdx>( particles );
+        const RebinResult r = _builder.rebin( positions, _num_local );
+        const long long after = leaf_total();
+        if ( after + r.strays != before )
+            throw std::logic_error(
+                "Canopy::Solver::_rekey_migrated: leaf total before=" +
+                std::to_string( before ) + " after=" + std::to_string( after ) +
+                " strays=" + std::to_string( r.strays ) +
+                "; the migration lost or duplicated particles" );
+        if ( r.strays > 0 )
+        {
+            _builder.build( positions, _num_local );
+#if defined( CANOPY_ENABLE_PROFILING )
+            int _diag_rank = 0;
+            MPI_Comm_rank( _comm, &_diag_rank );
+            if ( _diag_rank == 0 && Profiling::reporting_enabled() )
+                std::fprintf( stderr,
+                              "[Canopy diag] rekey fallback strays=%lld\n",
+                              r.strays );
+#endif
+        }
     }
 
     // -----------------------------------------------------------------------
