@@ -374,7 +374,17 @@ numbers for each of 5(a)–(c). If 5(a) or 5(b) is "no", the section says which
 stage dominates instead and lists T4 under **Affects:** for a design-doc
 revision before T4 starts.
 
-### T2 — A: read the demanded-key count off the dense merge — **NOT STARTED**
+### T2 — A: read the demanded-key count off the dense merge — **DONE**
+**Met.** Job `f3pz6a6vGauD` (`scripts/tuolumne/run_ctest_ilist_T2.flux`, HEAD
+`0e34dc4`, clean `src`/`tests`) ran the four targets built with profiling on
+(level 2): `^Canopy_Test_(DownwardSweep|LaplaceSolve)_MPI_SERIAL_np_[1-6]$`
+passed 12/12 and `^Canopy_Test_(DownwardSweep|LaplaceSolve)_MPI_HIP_np_[1-4]$`
+passed 8/8, `rc_serial=0 rc_hip=0`. That includes `testDenseKeyClassify`'s
+hash-map vs list-derived count comparison (`tests/tstDownwardSweep.hpp:1652`),
+default and under the op-count cap. `grep -n unordered_set
+src/Canopy_DownwardSweep.hpp` hits `:38` (include), `:689` (the cap comment,
+naming the hash-map path's set) and `:2093` (the hash-map branch). The build
+added no warnings.
 **Depends on:** T1.
 **Fill in:** `src/Canopy_DownwardSweep.hpp` dense merge (`:2432-2453`);
 the comment on `TIMER_ILIST_S3_INSTRUMENTATION`
@@ -402,9 +412,12 @@ ctest --output-on-failure -R '^Canopy_Test_(DownwardSweep|LaplaceSolve)_MPI_HIP_
 all pass (inside `run_ctest_ilist_T2.flux`). Both directions are in
 `testDenseKeyClassify`: the hash-map path still builds the set, and the
 `EXPECT_EQ( m2l_n_demanded_ops() )` at `tests/tstDownwardSweep.hpp:1652`
-fails if the list-derived count differs from it, including under the count
-cap. `grep -n unordered_set src/Canopy_DownwardSweep.hpp` hits only the hash
-branch and includes.
+fails if the list-derived count differs from it, including under the
+op-count cap (the `"count cap"` stage). `M2L_DEMAND_COUNT_CAP` is a
+`static constexpr` $2^{20}$ that no test reaches, so saturation
+(`n > M2L_DEMAND_COUNT_CAP`) is verified by reading against the set's
+semantics at `:2440-2451`. `grep -n unordered_set src/Canopy_DownwardSweep.hpp`
+hits only the hash branch and includes.
 
 ### T3 — B, part 1: flat per-target and per-pair arrays for stages 1–5 — **NOT STARTED**
 **Depends on:** T2.

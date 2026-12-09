@@ -227,3 +227,45 @@ file `tasks/opt-ilist-build_T1.md` remains.
    for the user.
 
 **Affects:** none
+
+## T2
+
+**Commits:** `0e34dc4` (`ilist-build A: read the dense path's demanded-key count off first_seen`)
+**Jobs:** `f3pz6a6vGauD`, script `scripts/tuolumne/run_ctest_ilist_T2.flux`,
+output `build-tuolumne/canopy-ctest-ilist-t2.f3pz6a6vGauD.log`. SERIAL
+np 1-6 12/12 passed, HIP np 1-4 8/8 passed, `rc_serial=0 rc_hip=0`, at HEAD
+`0e34dc4` with clean `src`/`tests`. The pass direction is
+`testDenseKeyClassify`'s `EXPECT_EQ( hash_path.m2l_n_demanded_ops(),
+dense_path.m2l_n_demanded_ops() )` (`tests/tstDownwardSweep.hpp:1652`), which
+compares the hash-map set's count with the list-derived count. It runs in the
+default stage and in the `"count cap"` (op-count cap) stage, in the
+DownwardSweep binaries of both backends.
+
+- The dense branch sets `_m2l_demand_saturated = first_seen.size() >
+  demand_cap` and `_m2l_demanded_op_count = static_cast<int>( std::min(
+  first_seen.size(), demand_cap ) )`, with `demand_cap =
+  static_cast<std::size_t>( M2L_DEMAND_COUNT_CAP )`. Comparing in `size_t`
+  avoids `-Wsign-compare`, and the cast to `int` is safe because the min is at
+  most the cap. `n == cap` is not saturated, which matches the set: it inserts
+  while `size < cap`, so the flag is raised only by a key after the cap-th.
+  Saturation is checked by reading only. `M2L_DEMAND_COUNT_CAP` ($2^{20}$) is
+  `static constexpr` and no test reaches it.
+- The timer scope and the `#ifdef` guard are where they were. The comments are
+  rewritten on the dense count, on `M2L_DEMAND_COUNT_CAP` (the hash-map path
+  holds up to $2^{20}$ keys in a set, about 56 MB; the dense path reads the
+  count off its merge list) and on `TIMER_ILIST_S3_INSTRUMENTATION`.
+  `slot_key` is still used by the op admission loop.
+- I configured `build-tuolumne/` for the first time with
+  `../run_cmake_tuolumne.sh` (profiling on, level 2) and built only the four
+  exit-criterion targets. The only build warnings are 4
+  `-Wpass-failed` HIP occupancy notes on `run_m2l_fallback_at_depth` kernels,
+  none from this change.
+- The step was interrupted once: the loop guard blocked `spack env activate`
+  until the policy allowed it. There was no other deviation from the Do steps.
+- Design doc: I reworded the T2 exit criterion's "including under the count cap"
+  clause. It now says the count is compared under the op-count cap, and that
+  saturation is verified by reading.
+
+**Affects:** none. T4 reads A's count as
+`min( n_distinct, M2L_DEMAND_COUNT_CAP )` from the merge list, as this change
+does.
