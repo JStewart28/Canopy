@@ -50,3 +50,13 @@ to stop describing the code.
 - Nothing was run; nothing calls the accessors yet.
 
 **Affects:** none
+
+## T1 review
+
+**Verdict:** Passed
+**Reviewed:** `2aaf955^..2aaf955`
+**Evidence:** no job needed (the criterion is a build). The reviewer touched `src/Canopy_Solver.hpp` and reran `make -j 16 Canopy_Test_MultiSolve_MPI_SERIAL` in `$CLONE/build-tuolumne` under the tuolumne spack environment at commit `2aaf955`: exit 0, `[100%] Built target Canopy_Test_MultiSolve_MPI_SERIAL`, zero lines matching `warning`. `grep -n 'upward() const\|p2p() const' src/Canopy_Solver.hpp` prints lines 773 and 775. The failure direction does not apply: the criterion runs no test, and nothing calls the accessors yet.
+
+The diff is two `const` accessors returning `const upward_type&` and `const p2p_type&` beside `downward()`, under the existing comment, in `src/Canopy_Solver.hpp` only (the task's **Fill in**). The commit carries no `opt(...)` prefix, as the Conventions require of T1. `review_checks.py` reported no candidates, and no prompt file `tasks/opt-admissible-maintain_T1.md` remains. **Removes** is "nothing".
+
+**Affects:** none
