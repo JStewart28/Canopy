@@ -60,3 +60,28 @@ to stop describing the code.
 The diff is two `const` accessors returning `const upward_type&` and `const p2p_type&` beside `downward()`, under the existing comment, in `src/Canopy_Solver.hpp` only (the task's **Fill in**). The commit carries no `opt(...)` prefix, as the Conventions require of T1. `review_checks.py` reported no candidates, and no prompt file `tasks/opt-admissible-maintain_T1.md` remains. **Removes** is "nothing".
 
 **Affects:** none
+
+## T2
+
+**Commits:** `63e74e5` (gate script, no prefix), `b443276` (`opt(O1): …`, source and test), and the commit that adds this section (design-doc corrections, T2 marked DONE).
+**Jobs:** `f3pzNmRh6Lsy`, `scripts/tuolumne/run_ctest_opt_admissible.flux` on the system queue (pdebug), at HEAD `b443276`. Job log `build-tuolumne/canopy-ctest-opt-admissible.f3pzNmRh6Lsy.log`; kept logs `build-tuolumne/ctest-opt-admissible-serial.f3pzNmRh6Lsy.LastTest.log` and `build-tuolumne/ctest-opt-admissible-hip.f3pzNmRh6Lsy.LastTest.log`. SERIAL 24/24 (np 1–6, 261 s), HIP 16/16 (np 1–4, 153 s). It shows the passing direction and, inside the same test, the failure direction: Check B is an `ASSERT_GT` on the count of changed entries (a stale index would give 0 and fail), and the two refusals are `EXPECT_THROW`s that passed.
+
+- Decision (prompt): `_sort_and_refresh_kept` does not call `_push_root_half_width()`. Checked: `DownwardSweep::setup` neither reads nor resets `_root_half_width`; only `set_root_half_width` writes it, and `rebin` does not change `builder.root_half_width()`. So the value pushed at the last full setup stays in force.
+- Decision (prompt, my call): no check that `leaf_off( num_cells ) == partitioner.num_local_particles()` in `P2P::refresh_particles`; it would cost a host read per evaluation. Both come from the same `sort_particles_by_leaf` over `particles.size()` entries, and `_num_local_after` equals that after `redistribute`. `_particle_to_league` is sized from `num_local_particles()` and reallocated only when the count changes.
+- `UpwardSweep::refresh_particles` and `DownwardSweep::refresh_particles` are inline in the class (no kernel launch); `P2P::refresh_particles` is declared beside `setup` and defined after it, filling −1 with `deep_copy` on the execution space and then a `parallel_for` over target leagues (`"p2p_refresh_particle_to_league"`), capturing local copies only. `DownwardSweep::refresh_particles` also throws when `_device_cells.data()` is null (never set up), so two never-set-up sweeps cannot compare equal.
+- The refusal cases are in `AdmissibleKeptRefresh` itself (`tests/tstMultiSolve.hpp`), not in `tstDownwardSweep.hpp`'s `CachingFixture`: a second `upward_type` set up on the solver's cells gives the `std::logic_error`, and a `particle_cell_idx_view_type` one entry short (one entry long on a rank with no particles) gives the `std::invalid_argument`. The test file gained `#include <unordered_map>`.
+- Job submission: the gate's 40 min walltime first did not fit the loop's allocation (wrapper exit 6, relocated to the login node), then exceeded the policy's 30 min `max_walltime_minutes` (exit 3). The user approved the script unchanged, once; the walltime was not shortened.
+- `AdmissibleKeptRefresh` numbers (`checkB_changed` = particles whose leaf index changed, counted over particles that stayed on their rank):
+
+  | backend | np 1 | np 2 | np 3 | np 4 | np 5 | np 6 |
+  |---|---|---|---|---|---|---|
+  | SERIAL Check B | 57 | 136 | 234 | 370 | 529 | 610 |
+  | HIP Check B | 54 | 131 | 245 | 364 | — | — |
+  | HIP G1/G2 max rel | 0 | 0 | 1.15e-16 | 2.40e-16 | — | — |
+
+  Check A was 0 mismatches everywhere; SERIAL G1 `==` G2 at every np. HIP and SERIAL Check B counts differ slightly because the partition differs between backends.
+- Build: the eight gate targets built from the touched headers at `b443276`, exit 0. Warnings are only HIP `-Wpass-failed` occupancy notes on `run_m2m_at_depth` (3) and `run_m2l_fallback_at_depth` (5), kernels this task does not touch. `git diff 56fbde9..b443276` leaves `src/Canopy_Profiling.hpp`, `tests/CMakeLists.txt` and `README.md` untouched, and adds no `MPI_` call in `src/`.
+- Design-doc corrections (cosmetic, from the prompt): Solver line numbers after T1 and T2, the `strays` citation reworded to `rebinned.strays > 0` → `Reason::Strays` at `:872-873`, `OutsideLiveSet_Rebalances` at `:1869-2057`, `build_particle_cell_idx` at `:448-468`, and the Upward/Downward/P2P line numbers in Approach O1, the first five Current-state bullets and the T2 entry moved to their post-T2 values. The first Current-state bullet now describes the Migrate branch calling `_sort_and_refresh_kept`.
+- Optimization opportunity noticed, not acted on: `sort_particles_by_leaf` still builds its sorted key table on the host each call (O(cells)); on the kept path the cell list is unchanged, so the table could be cached. Not in T2's scope; recorded here only.
+
+**Affects:** T3, T4 — `src/Canopy_DownwardSweep.hpp` lines below `:249` moved by +24 and `src/Canopy_P2P.hpp` lines below `:125` by +16 (setup now `:278-332`), so their cited line numbers are stale; T5 — the replay check exercises `_sort_and_refresh_kept` on every Migrate step.

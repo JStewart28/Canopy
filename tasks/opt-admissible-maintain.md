@@ -16,7 +16,7 @@ is 9.9 % slower per evaluation than `ExactTopology` at np 1 (1735.0 against
 1. **Sweep setups on the kept path.** `maint_sweep_setup` is 536.8 ms at np 1
    and 125.8 ms at np 4, against 129.6 and 38.2 ms under `ExactTopology` on the
    tree without empty leaves. The kept path reruns the full `UpwardSweep`,
-   `DownwardSweep` and `P2P` setups (`src/Canopy_Solver.hpp:1090-1107`), which
+   `DownwardSweep` and `P2P` setups (`src/Canopy_Solver.hpp:1091-1110`), which
    rebuild host hash maps, per-depth cell lists, child tables, neighbour lists
    and a particle→cell index by a host hash lookup per particle, all from a
    cell list, ownership and plan that did not change.
@@ -44,7 +44,7 @@ under `==` on `Kokkos::Serial`, and within HIP's run-to-run round-off on HIP.
 
 Out of scope:
 - The `ExactTopology` paths, including `_finish_topology_stable`
-  (`src/Canopy_Solver.hpp:1070-1081`), which runs `build()` and so may move
+  (`src/Canopy_Solver.hpp:1074-1083`), which runs `build()` and so may move
   cell centres; O1 applies only where no `build()` ran.
 - Changing defaults (`maintain_policy`, `complete_octants`, `empty_leaf_pairs`).
 - The P2P ghost exchange plan: empty ghost leaves are still exchanged (a zero
@@ -67,21 +67,22 @@ produce, only these depend on the particles:
 | Component | Particle-dependent state | Source on the kept path |
 |---|---|---|
 | `UpwardSweep` | `_particle_cell_idx`, `_num_local_particles` | `TreePartitioner::particle_leaf_cell_idx()`, built on the device by `sort_particles_by_leaf` (`src/Canopy_TreePartitioner.hpp:1402-1420`) |
-| `DownwardSweep` | `_particle_cell_idx`, `_num_local_particles` | borrowed from the `UpwardSweep`, as `setup` does (`src/Canopy_DownwardSweep.hpp:1627`) |
+| `DownwardSweep` | `_particle_cell_idx`, `_num_local_particles` | borrowed from the `UpwardSweep`, as `setup` does (`src/Canopy_DownwardSweep.hpp:1651`) |
 | `P2P` | `_leaf_particle_offsets`, `_particle_to_league` | `TreePartitioner::leaf_particle_offsets()`, and a device fill from it over `_local_leaf_cells` |
 
 Everything else is a function of the cell list, ownership, the plan or the
 kernel parameters and is kept as is. `_multipoles` and `_locals` are kept
 too: `UpwardSweep::execute` and `DownwardSweep::execute` zero them on entry
-(`src/Canopy_UpwardSweep.hpp:701`, `src/Canopy_DownwardSweep.hpp:3664`).
+(`src/Canopy_UpwardSweep.hpp:734`, `src/Canopy_DownwardSweep.hpp:3688`).
 
 `particle_leaf_cell_idx()` equals what `UpwardSweep::build_particle_cell_idx`
-computes (`src/Canopy_UpwardSweep.hpp:415-435`) whenever every particle key
+computes (`src/Canopy_UpwardSweep.hpp:448-468`) whenever every particle key
 names a cell: both are the index in `builder.cells()` of the particle's leaf,
 in sorted particle order. They differ only for a key not in the cell list
 (the sort maps it to cell 0, `src/Canopy_TreePartitioner.hpp:1314-1315`; the
-sweep to −1). The Migrate branch is taken only with `strays == 0`
-(`src/Canopy_Solver.hpp:870`), so on that branch every key names a leaf.
+sweep to −1). Any stray sets `Reason::Strays` and so takes the Rebalance
+branch (`src/Canopy_Solver.hpp:872-873`), so on the Migrate branch every key
+names a leaf.
 
 ### O2: compact the kept lists to occupied cells
 
@@ -192,23 +193,25 @@ named in each task's **Fill in**:
 
 ## Current state
 
-- `_auto_maintain_admissible` (`src/Canopy_Solver.hpp:859-925`) ends its
-  Migrate branch with `_sort_and_setup_kept` (`:905-908`), which sorts by leaf
-  and runs `_upward.setup`, `_push_root_half_width`,
+- `_auto_maintain_admissible` (`src/Canopy_Solver.hpp:861-929`) ends its
+  Migrate branch with `_sort_and_refresh_kept` (`:909`; T2), which sorts by
+  leaf and calls the three `refresh_particles` under `TIMER_MAINT_SWEEP_SETUP`
+  (`:1119-1134`). `_sort_and_setup_kept` (`:1091-1110`) sorts by leaf and runs
+  `_upward.setup`, `_push_root_half_width`,
   `_downward.setup( …, TopologyChange::None )` and `_p2p.setup` under
-  `TIMER_MAINT_SWEEP_SETUP` (`:1090-1107`). `_finish_topology_stable`
-  (`:1070-1081`) is its other caller.
-- `UpwardSweep::setup` (`src/Canopy_UpwardSweep.hpp:288-413`) reallocates
+  `TIMER_MAINT_SWEEP_SETUP`; `_finish_topology_stable` (`:1074-1083`) is its
+  caller.
+- `UpwardSweep::setup` (`src/Canopy_UpwardSweep.hpp:321-446`) reallocates
   `_multipoles`, rebuilds the aux tables, `_key_to_cell_idx`, `_device_cells`,
   the per-depth lists and `_d_cell_children`, then `build_particle_cell_idx`
-  (`:415-435`) mirrors the keys to the host and looks each up in the hash map.
-  P2M skips a particle whose index is −1 (`:452-454`).
-- `DownwardSweep::setup` (`src/Canopy_DownwardSweep.hpp:1526-1660`) borrows
+  (`:448-468`) mirrors the keys to the host and looks each up in the hash map.
+  P2M skips a particle whose index is −1 (`:486-487`).
+- `DownwardSweep::setup` (`src/Canopy_DownwardSweep.hpp:1550-1684`) borrows
   the upward sweep's cells, reallocates `_locals`, rebuilds three per-depth
   list families on the host and borrows `particle_cell_idx()`; with
   `TopologyChange::None` it returns before dropping the interaction list
-  (`:1632-1633`).
-- `P2P::setup` (`src/Canopy_P2P.hpp:262-316`) builds a host key map, the
+  (`:1656-1657`).
+- `P2P::setup` (`src/Canopy_P2P.hpp:278-332`) builds a host key map, the
   exchange plan (`build_exchange_plan`, `:327-357`), the neighbour lists
   (`build_neighbor_lists_device`, `:371-447`, one hash lookup per neighbour
   entry) and `_particle_to_league` by a host loop over particles.
@@ -297,18 +300,18 @@ gate is waited on in the session.
 
 **Met.** `build-tuolumne/` was created and configured with `../run_cmake_tuolumne.sh` under `spack env activate ${HOME}/spack_envs/tuolumne_trilinos`. `make -j 16 Canopy_Test_MultiSolve_MPI_SERIAL` exited 0 (`[100%] Built target Canopy_Test_MultiSolve_MPI_SERIAL`); the build output contains no warning at all, so none in `Canopy_Solver.hpp`. The grep prints `773:    const upward_type& upward() const { return _upward; }` and `775:    const p2p_type& p2p() const { return _p2p; }`. No `.clang-tidy` in the repository, so clang-tidy was not run.
 
-### T2 — O1: refresh only the particle-dependent sweep state on the kept path — **NOT STARTED**
+### T2 — O1: refresh only the particle-dependent sweep state on the kept path — **DONE**
 **Depends on:** T1
 **Fill in:**
 - `src/Canopy_UpwardSweep.hpp`: new public `void refresh_particles( const Kokkos::View<int*, memory_space>& particle_leaf_cell_idx, int num_local_particles );` — borrows the view as `_particle_cell_idx` and sets `_num_local_particles`. Throws `std::invalid_argument` if the view's extent is not `num_local_particles`, and `std::logic_error` if `setup` never ran (`_device_cells` empty). Comment: the view is the index into the `cells` of the last `setup` of each particle's leaf, in the AoSoA's current order; every entry must name a leaf (no −1 entries arrive this way).
 - `src/Canopy_DownwardSweep.hpp`: new public `void refresh_particles( const UpwardSweep<…>& upward_sweep, int num_local_particles );` — sets `_num_local_particles` and borrows `upward_sweep.particle_cell_idx()`. Throws `std::logic_error` unless `_device_cells.data() == upward_sweep.device_cells().data()` (the last `setup` was against this sweep's current cells). Declare it beside `setup` (`:249-251`).
 - `src/Canopy_P2P.hpp`: new public `void refresh_particles( const TreePartitioner<…>& partitioner );` — takes `leaf_particle_offsets()`, throws `std::logic_error` if its extent differs from the current `_leaf_particle_offsets` extent (the cell count changed, so `setup` is needed), and rebuilds `_particle_to_league` on the device: fill −1 over `partitioner.num_local_particles()` entries, then a `parallel_for` over the target leagues writing `g` into `[off(c), off(c+1))` for `c = _local_leaf_cells(g)`. Reallocate (`WithoutInitializing`, label `"p2p_particle_to_league"`) only when the count changed.
-- `src/Canopy_Solver.hpp`: new private `_sort_and_refresh_kept<PositionIdx>( particles )` beside `_sort_and_setup_kept`: the same sort under `TIMER_SORT_BY_LEAF`, then under `TIMER_MAINT_SWEEP_SETUP` a fence and `_upward.refresh_particles( _partitioner.particle_leaf_cell_idx(), _num_local )`, `_downward.refresh_particles( _upward, _num_local )`, `_p2p.refresh_particles( _partitioner )`, then `CANOPY_PRINT_COMMPLAN_TIMERS( _comm )` as `_sort_and_setup_kept` does. Its comment states the precondition: no `build()` since the last full setup, so cells, centres, ownership, the plan and the root are those the setups saw, and the keys came from a `rebin` with no stray. `_auto_maintain_admissible`'s Migrate branch (`:905-908`) calls it in place of `_sort_and_setup_kept`.
+- `src/Canopy_Solver.hpp`: new private `_sort_and_refresh_kept<PositionIdx>( particles )` beside `_sort_and_setup_kept`: the same sort under `TIMER_SORT_BY_LEAF`, then under `TIMER_MAINT_SWEEP_SETUP` a fence and `_upward.refresh_particles( _partitioner.particle_leaf_cell_idx(), _num_local )`, `_downward.refresh_particles( _upward, _num_local )`, `_p2p.refresh_particles( _partitioner )`, then `CANOPY_PRINT_COMMPLAN_TIMERS( _comm )` as `_sort_and_setup_kept` does. Its comment states the precondition: no `build()` since the last full setup, so cells, centres, ownership, the plan and the root are those the setups saw, and the keys came from a `rebin` with no stray. `_auto_maintain_admissible`'s Migrate branch (`:909`) calls it in place of `_sort_and_setup_kept`.
 - `tests/tstMultiSolve.hpp`: new `TEST( MultiSolve, AdmissibleKeptRefresh )`.
 - `scripts/tuolumne/run_ctest_opt_admissible.flux`: the gate script, modelled on `scripts/tuolumne/run_ctest_cheap_sweep.flux` with `CANOPY_SRC=$CLONE`, the stems above, kept logs named `ctest-opt-admissible-{serial,hip}.<jobid>.LastTest.log`, `# flux: --time-limit=40m`, `-q pdebug`, `--bank=unm`, 1 node. Committed without a prefix, before the `opt(O1)` commits.
 
 **Removes:** nothing. `_sort_and_setup_kept` keeps its caller `_finish_topology_stable`.
-**Reference:** the table in Approach, O1; `UpwardSweep::build_particle_cell_idx` (`src/Canopy_UpwardSweep.hpp:415-435`) and `P2P::setup`'s `_particle_to_league` loop (`src/Canopy_P2P.hpp:285-315`) are what the refresh must reproduce; the test layout follows `OutsideLiveSet_Rebalances` (`tests/tstMultiSolve.hpp:1852-2056`).
+**Reference:** the table in Approach, O1; `UpwardSweep::build_particle_cell_idx` (`src/Canopy_UpwardSweep.hpp:448-468`) and `P2P::setup`'s `_particle_to_league` loop (`src/Canopy_P2P.hpp:301-331`) are what the refresh must reproduce; the test layout follows `OutsideLiveSet_Rebalances` (`tests/tstMultiSolve.hpp:1869-2057`).
 **Do:**
 1. The test: `npp = 400` particles per rank drawn from `mt19937(4242 + 7919 * rank)` uniform in $[0.2, 0.8]^3$, unit charge, id = `rank * npp + i`; `FmmConfig` with `ncrit 16`, `max_depth 8`, all six bbox tolerances 0.1, `replication_depth 2`, `softening 0.0`, `complete_octants`, `AdmissibleTopology`, `max_leaf_occupancy_factor 8.0`, `rebalance_imbalance_tolerance 1.0` (so the tree is kept at every rank count). `setup`, `solve` with gradient.
 2. Copy `solver.upward().particle_cell_idx()` to the host, keyed by particle id (`idx_before`).
@@ -320,6 +323,8 @@ gate is waited on in the session.
 8. Commit the source and test as `opt(O1): …` commits (one or several, nothing else in them).
 
 **Exit criterion:** `make -j 16` of the eight gate targets succeeds with no new warning in the touched headers, and the gate job passes: SERIAL np 1–6 and HIP np 1–4 all pass, with `AdmissibleKeptRefresh` OK at every rank count, its printed line showing Migrate, Check A with 0 mismatches and Check B with a positive count of changed entries, and the two refusal cases throwing the named exception types. The failure direction is Check B (a stale index is detected) and the refusals.
+
+**Met.** `make -j 16` of the eight gate targets at `b443276` exited 0; its only warnings are HIP `-Wpass-failed` occupancy notes on `run_m2m_at_depth` and `run_m2l_fallback_at_depth`, kernels T2 does not touch, so none in the touched headers. Gate job `f3pzNmRh6Lsy` (`scripts/tuolumne/run_ctest_opt_admissible.flux`, HEAD `b443276`, clean `src examples tests`) passed SERIAL 24/24 (np 1–6) and HIP 16/16 (np 1–4). `AdmissibleKeptRefresh` is OK at every rank count and prints action Migrate, reason None, Check A 0 mismatches and Check B changed counts of 57/136/234/370/529/610 (SERIAL np 1–6) and 54/131/245/364 (HIP np 1–4); G1 `==` G2 on SERIAL, and HIP max relative difference ≤ 2.4e-16. Both refusal `EXPECT_THROW`s (`std::logic_error`, `std::invalid_argument`) pass within the OK test. `_sort_and_setup_kept` still exists, called by `_finish_topology_stable` (`src/Canopy_Solver.hpp:1082`). No `.clang-tidy`, so clang-tidy was skipped.
 
 ### T3 — O2, M2L: compact the kept interaction list to occupied cells — **NOT STARTED**
 **Depends on:** T1
