@@ -93,6 +93,66 @@ build_plan( TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE>& builder,
     return plan;
 }
 
+// Every public field of two plans is equal: the M2M and L2L sends,
+// receives, shared cells and max depth; every M2L interaction list (source
+// keys and cell indices) and the M2L sends and receives; every P2P neighbor
+// list, the ghost keys and owners, and the send leaves. Vectors are compared
+// in order, maps by key.
+template <class Plan>
+void expectSamePlan( const Plan& x, const Plan& y )
+{
+    auto same_transfers = []( const std::vector<CellTransfer>& a,
+                              const std::vector<CellTransfer>& b,
+                              const char* what )
+    {
+        ASSERT_EQ( a.size(), b.size() ) << what;
+        for ( std::size_t i = 0; i < a.size(); i++ )
+        {
+            EXPECT_EQ( a[i].cell_key, b[i].cell_key ) << what << " [" << i << "]";
+            EXPECT_EQ( a[i].remote_rank, b[i].remote_rank )
+                << what << " [" << i << "]";
+        }
+    };
+
+    same_transfers( x.m2m_plan().sends, y.m2m_plan().sends, "m2m sends" );
+    same_transfers( x.m2m_plan().receives, y.m2m_plan().receives,
+                    "m2m receives" );
+    EXPECT_EQ( x.m2m_plan().shared_cells, y.m2m_plan().shared_cells );
+    EXPECT_EQ( x.m2m_plan().max_depth, y.m2m_plan().max_depth );
+    same_transfers( x.l2l_plan().sends, y.l2l_plan().sends, "l2l sends" );
+    same_transfers( x.l2l_plan().receives, y.l2l_plan().receives,
+                    "l2l receives" );
+    EXPECT_EQ( x.l2l_plan().shared_cells, y.l2l_plan().shared_cells );
+    EXPECT_EQ( x.l2l_plan().max_depth, y.l2l_plan().max_depth );
+
+    const auto& xl = x.m2l_plan().interaction_lists;
+    const auto& yl = y.m2l_plan().interaction_lists;
+    EXPECT_EQ( xl.size(), yl.size() ) << "m2l target count";
+    for ( const auto& [t, sources] : xl )
+    {
+        auto it = yl.find( t );
+        ASSERT_TRUE( it != yl.end() ) << "m2l target " << t << " missing";
+        EXPECT_EQ( sources, it->second ) << "m2l list of " << t;
+    }
+    same_transfers( x.m2l_plan().sends, y.m2l_plan().sends, "m2l sends" );
+    same_transfers( x.m2l_plan().receives, y.m2l_plan().receives,
+                    "m2l receives" );
+
+    const auto& xn = x.p2p_plan().neighbor_lists;
+    const auto& yn = y.p2p_plan().neighbor_lists;
+    EXPECT_EQ( xn.size(), yn.size() ) << "p2p target count";
+    for ( const auto& [t, nbrs] : xn )
+    {
+        auto it = yn.find( t );
+        ASSERT_TRUE( it != yn.end() ) << "p2p target " << t << " missing";
+        EXPECT_EQ( nbrs, it->second ) << "p2p list of " << t;
+    }
+    EXPECT_EQ( x.p2p_plan().ghost_leaf_keys, y.p2p_plan().ghost_leaf_keys );
+    EXPECT_EQ( x.p2p_plan().ghost_leaf_owners, y.p2p_plan().ghost_leaf_owners );
+    same_transfers( x.p2p_plan().send_leaves, y.p2p_plan().send_leaves,
+                    "p2p send leaves" );
+}
+
 } // namespace CommunicationPlanTest
 
 //---------------------------------------------------------------------------//
@@ -631,61 +691,6 @@ void testIndexedMatchesLegacy( int num_particles_per_rank, int ncrit,
     ASSERT_TRUE( indexed.indexed_build() );
     ASSERT_FALSE( legacy.indexed_build() );
 
-    auto same_transfers = []( const std::vector<CellTransfer>& a,
-                              const std::vector<CellTransfer>& b,
-                              const char* what )
-    {
-        ASSERT_EQ( a.size(), b.size() ) << what;
-        for ( std::size_t i = 0; i < a.size(); i++ )
-        {
-            EXPECT_EQ( a[i].cell_key, b[i].cell_key ) << what << " [" << i << "]";
-            EXPECT_EQ( a[i].remote_rank, b[i].remote_rank )
-                << what << " [" << i << "]";
-        }
-    };
-
-    auto compare = [&]( const Plan& x, const Plan& y )
-    {
-        same_transfers( x.m2m_plan().sends, y.m2m_plan().sends, "m2m sends" );
-        same_transfers( x.m2m_plan().receives, y.m2m_plan().receives,
-                        "m2m receives" );
-        EXPECT_EQ( x.m2m_plan().shared_cells, y.m2m_plan().shared_cells );
-        EXPECT_EQ( x.m2m_plan().max_depth, y.m2m_plan().max_depth );
-        same_transfers( x.l2l_plan().sends, y.l2l_plan().sends, "l2l sends" );
-        same_transfers( x.l2l_plan().receives, y.l2l_plan().receives,
-                        "l2l receives" );
-        EXPECT_EQ( x.l2l_plan().shared_cells, y.l2l_plan().shared_cells );
-        EXPECT_EQ( x.l2l_plan().max_depth, y.l2l_plan().max_depth );
-
-        const auto& xl = x.m2l_plan().interaction_lists;
-        const auto& yl = y.m2l_plan().interaction_lists;
-        EXPECT_EQ( xl.size(), yl.size() ) << "m2l target count";
-        for ( const auto& [t, sources] : xl )
-        {
-            auto it = yl.find( t );
-            ASSERT_TRUE( it != yl.end() ) << "m2l target " << t << " missing";
-            EXPECT_EQ( sources, it->second ) << "m2l list of " << t;
-        }
-        same_transfers( x.m2l_plan().sends, y.m2l_plan().sends, "m2l sends" );
-        same_transfers( x.m2l_plan().receives, y.m2l_plan().receives,
-                        "m2l receives" );
-
-        const auto& xn = x.p2p_plan().neighbor_lists;
-        const auto& yn = y.p2p_plan().neighbor_lists;
-        EXPECT_EQ( xn.size(), yn.size() ) << "p2p target count";
-        for ( const auto& [t, nbrs] : xn )
-        {
-            auto it = yn.find( t );
-            ASSERT_TRUE( it != yn.end() ) << "p2p target " << t << " missing";
-            EXPECT_EQ( nbrs, it->second ) << "p2p list of " << t;
-        }
-        EXPECT_EQ( x.p2p_plan().ghost_leaf_keys, y.p2p_plan().ghost_leaf_keys );
-        EXPECT_EQ( x.p2p_plan().ghost_leaf_owners,
-                   y.p2p_plan().ghost_leaf_owners );
-        same_transfers( x.p2p_plan().send_leaves, y.p2p_plan().send_leaves,
-                        "p2p send leaves" );
-    };
-
     // The fixture must exercise every part of the plan being compared.
     EXPECT_GT( legacy.m2l_plan().interaction_lists.size(), 0u );
     EXPECT_GT( legacy.p2p_plan().neighbor_lists.size(), 0u );
@@ -702,12 +707,440 @@ void testIndexedMatchesLegacy( int num_particles_per_rank, int ncrit,
         EXPECT_GT( global, 0 ) << "no cross-rank traffic to compare";
     }
 
-    compare( legacy, indexed );
+    expectSamePlan( legacy, indexed );
 
     indexed.build( builder.cells(), partitioner.ownership(),
                    partitioner.cell_owner_map(),
                    partitioner.replication_depth() );
-    compare( legacy, indexed );
+    expectSamePlan( legacy, indexed );
+}
+
+//---------------------------------------------------------------------------//
+// Live cells (EmptyLeafPairs::NearOccupied) on a complete-octant tree with
+// balancing off. The draw is two tight Gaussian blobs, half the particles
+// each, around (0.25, 0.25, 0.25) and (0.75, 0.75, 0.75) with sigma 0.03,
+// clamped to [0, 1], from mt19937(4242 + 7919 * rank): the space between
+// them holds empty leaves that touch no occupied leaf. 2000 particles per
+// rank, ncrit 32, max_depth 10, tolerance 0.1, replication depth 2.
+//---------------------------------------------------------------------------//
+namespace LiveSetTest
+{
+using namespace CommunicationPlanTest;
+using Builder = TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE>;
+using Partitioner = TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE>;
+using Plan = CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE>;
+
+constexpr int NPP = 2000;
+constexpr int NCRIT = 32;
+constexpr int MAX_DEPTH = 10;
+constexpr double TOL = 0.1;
+constexpr int REPL_DEPTH = 2;
+
+inline void generate_two_blobs( AoSoA_t& particles, int n, int rank )
+{
+    AoSoA_ht h( "two_blobs_h", n );
+    auto hp = Cabana::slice<Position>( h );
+    std::mt19937 gen( 4242 + 7919 * rank );
+    std::normal_distribution<double> blob( 0.0, 0.03 );
+    for ( int i = 0; i < n; ++i )
+    {
+        const double c = ( i % 2 == 0 ) ? 0.25 : 0.75;
+        for ( int d = 0; d < 3; ++d )
+            hp( i, d ) = std::clamp( c + blob( gen ), 0.0, 1.0 );
+    }
+    particles.resize( n );
+    Cabana::deep_copy( particles, h );
+}
+
+inline Builder make_builder( bool complete )
+{
+    return Builder( MPI_COMM_WORLD, NCRIT, MAX_DEPTH,
+                    std::array<double, 6>{ TOL, TOL, TOL, TOL, TOL, TOL }, TOL,
+                    /*quantize_root_half_width=*/false, TREE_BALANCE_OFF,
+                    complete );
+}
+
+// Builds the tree on the two-blob draw and partitions it.
+inline void build_and_partition( Builder& builder, Partitioner& partitioner,
+                                 AoSoA_t& particles )
+{
+    int rank;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    generate_two_blobs( particles, NPP, rank );
+    auto positions = Cabana::slice<Position>( particles );
+    builder.build( positions, NPP );
+    partitioner.partition( builder, particles, NPP );
+}
+
+inline Plan make_plan( const Builder& builder, const Partitioner& partitioner,
+                       EmptyLeafPairs mode, bool indexed = true )
+{
+    Plan p( MPI_COMM_WORLD );
+    p.set_indexed_build( indexed );
+    p.set_empty_leaf_pairs( mode );
+    p.build( builder.cells(), partitioner.ownership(),
+             partitioner.cell_owner_map(), partitioner.replication_depth() );
+    return p;
+}
+
+// Closed-cube contact of two cells, on the lattice of the deepest depth D:
+// a cell of depth d spans [i * 2^(D-d), (i + 1) * 2^(D-d)] per axis.
+struct LatticeBox
+{
+    long long lo[3], hi[3];
+};
+
+inline LatticeBox lattice_box( const CellInfo& c, int deepest )
+{
+    uint64_t ijk[3];
+    key_to_lattice( c.key, c.depth, ijk );
+    const long long w = 1LL << ( deepest - c.depth );
+    LatticeBox b;
+    for ( int a = 0; a < 3; ++a )
+    {
+        b.lo[a] = static_cast<long long>( ijk[a] ) * w;
+        b.hi[a] = b.lo[a] + w;
+    }
+    return b;
+}
+
+inline bool boxes_touch( const LatticeBox& a, const LatticeBox& b )
+{
+    for ( int d = 0; d < 3; ++d )
+        if ( a.lo[d] > b.hi[d] || b.lo[d] > a.hi[d] )
+            return false;
+    return true;
+}
+
+// The union over ranks of a plan's directed (target key, source key) pairs,
+// M2L ( which = 0 ) or P2P ( which = 1 ), identical on every rank.
+inline std::set<std::pair<MortonKey, MortonKey>>
+gather_pairs( const Plan& plan, int which )
+{
+    std::vector<unsigned long long> local;
+    if ( which == 0 )
+    {
+        for ( const auto& [t, sources] : plan.m2l_plan().interaction_lists )
+            for ( const auto& s : sources )
+            {
+                local.push_back( t );
+                local.push_back( s.first );
+            }
+    }
+    else
+    {
+        for ( const auto& [t, nbrs] : plan.p2p_plan().neighbor_lists )
+            for ( MortonKey s : nbrs )
+            {
+                local.push_back( t );
+                local.push_back( s );
+            }
+    }
+    int nprocs;
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+    int len = static_cast<int>( local.size() );
+    std::vector<int> lens( nprocs ), displs( nprocs, 0 );
+    MPI_Allgather( &len, 1, MPI_INT, lens.data(), 1, MPI_INT, MPI_COMM_WORLD );
+    for ( int r = 1; r < nprocs; ++r )
+        displs[r] = displs[r - 1] + lens[r - 1];
+    std::vector<unsigned long long> all( displs[nprocs - 1] +
+                                         lens[nprocs - 1] );
+    MPI_Allgatherv( local.data(), len, MPI_UNSIGNED_LONG_LONG, all.data(),
+                    lens.data(), displs.data(), MPI_UNSIGNED_LONG_LONG,
+                    MPI_COMM_WORLD );
+    std::set<std::pair<MortonKey, MortonKey>> out;
+    for ( std::size_t i = 0; i + 1 < all.size(); i += 2 )
+        out.insert( { all[i], all[i + 1] } );
+    return out;
+}
+
+// Index of the first leaf in list order outside `plan`'s live set, or -1.
+inline int first_pruned_leaf( const std::vector<CellInfo>& cells,
+                              const Plan& plan )
+{
+    for ( std::size_t i = 0; i < cells.size(); ++i )
+        if ( cells[i].is_leaf && !plan.live_cells()[i] )
+            return static_cast<int>( i );
+    return -1;
+}
+
+} // namespace LiveSetTest
+
+//---------------------------------------------------------------------------//
+/**
+ * The live set against a brute force over every pair of leaves on the
+ * integer lattice: an occupied leaf is live; an empty leaf is live iff it
+ * touches (closed cubes) an occupied leaf; an internal cell is live iff a
+ * child is live. num_pruned_leaves() counts the leaves outside the set and
+ * is > 0 on this draw. Under All every cell is live and none is pruned.
+ */
+void testLiveSetHalo()
+{
+    using namespace LiveSetTest;
+    int rank, nprocs;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+
+    AoSoA_t particles( "particles", NPP );
+    Builder builder = make_builder( true );
+    Partitioner partitioner( MPI_COMM_WORLD, REPL_DEPTH );
+    build_and_partition( builder, partitioner, particles );
+    const auto& cells = builder.cells();
+    const Plan plan = make_plan( builder, partitioner,
+                                 EmptyLeafPairs::NearOccupied );
+    const auto& live = plan.live_cells();
+    ASSERT_EQ( live.size(), cells.size() );
+
+    int deepest = 0;
+    std::vector<int> leaves;
+    for ( std::size_t i = 0; i < cells.size(); ++i )
+    {
+        deepest = std::max( deepest, cells[i].depth );
+        if ( cells[i].is_leaf )
+            leaves.push_back( static_cast<int>( i ) );
+    }
+    std::vector<LatticeBox> box( cells.size() );
+    for ( std::size_t i = 0; i < cells.size(); ++i )
+        box[i] = lattice_box( cells[i], deepest );
+
+    std::vector<char> touches_occupied( cells.size(), 0 );
+    for ( int a : leaves )
+    {
+        if ( cells[a].global_count > 0 )
+            continue;
+        for ( int b : leaves )
+            if ( b != a && cells[b].global_count > 0 &&
+                 boxes_touch( box[a], box[b] ) )
+            {
+                touches_occupied[a] = 1;
+                break;
+            }
+    }
+
+    std::unordered_map<MortonKey, int> index;
+    for ( std::size_t i = 0; i < cells.size(); ++i )
+        index[cells[i].key] = static_cast<int>( i );
+    std::vector<char> live_child( cells.size(), 0 );
+    for ( std::size_t i = 0; i < cells.size(); ++i )
+        if ( cells[i].key != ROOT_KEY && live[i] )
+            live_child[index.at( parent_key( cells[i].key ) )] = 1;
+
+    int pruned = 0, empty = 0, halo = 0, bad = 0;
+    for ( std::size_t i = 0; i < cells.size(); ++i )
+    {
+        const CellInfo& c = cells[i];
+        bool expect;
+        if ( !c.is_leaf )
+            expect = live_child[i];
+        else if ( c.global_count > 0 )
+            expect = true;
+        else
+        {
+            ++empty;
+            expect = touches_occupied[i];
+            halo += expect;
+        }
+        if ( c.is_leaf && !live[i] )
+            ++pruned;
+        if ( bool( live[i] ) != expect )
+        {
+            ++bad;
+            ADD_FAILURE() << "cell " << c.key << " depth " << c.depth
+                          << " leaf " << c.is_leaf << " count "
+                          << c.global_count << " live " << int( live[i] )
+                          << " expected " << expect;
+            if ( bad > 10 )
+                break;
+        }
+    }
+    EXPECT_EQ( plan.num_pruned_leaves(), pruned );
+    EXPECT_GT( plan.num_pruned_leaves(), 0 ) << "the draw prunes nothing";
+    if ( rank == 0 )
+        std::printf( "[t5b-live] halo nprocs %d cells %zu leaves %zu empty %d "
+                     "live_empty %d pruned %d\n",
+                     nprocs, cells.size(), leaves.size(), empty, halo, pruned );
+
+    const Plan all = make_plan( builder, partitioner, EmptyLeafPairs::All );
+    ASSERT_EQ( all.live_cells().size(), cells.size() );
+    for ( char x : all.live_cells() )
+        ASSERT_EQ( x, 1 );
+    EXPECT_EQ( all.num_pruned_leaves(), 0 );
+}
+
+/**
+ * The NearOccupied plan's pairs between occupied cells are the pairs of an
+ * All plan on the tree built from the same particles without complete
+ * octants, as sets of directed (target key, source key) over all ranks, for
+ * M2L and for P2P. No NearOccupied pair names a pruned cell, and the All
+ * plan on the complete tree does (the off direction: the plans differ).
+ */
+void testLiveSetKeepsOccupiedPairs()
+{
+    using namespace LiveSetTest;
+    int rank, nprocs;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+
+    AoSoA_t pc( "particles_complete", NPP ), pi( "particles_incomplete", NPP );
+    Builder bc = make_builder( true ), bi = make_builder( false );
+    Partitioner partc( MPI_COMM_WORLD, REPL_DEPTH ),
+        parti( MPI_COMM_WORLD, REPL_DEPTH );
+    build_and_partition( bc, partc, pc );
+    build_and_partition( bi, parti, pi );
+
+    const Plan near = make_plan( bc, partc, EmptyLeafPairs::NearOccupied );
+    const Plan all_complete = make_plan( bc, partc, EmptyLeafPairs::All );
+    const Plan all_incomplete = make_plan( bi, parti, EmptyLeafPairs::All );
+
+    std::unordered_map<MortonKey, int> index;
+    for ( std::size_t i = 0; i < bc.cells().size(); ++i )
+        index[bc.cells()[i].key] = static_cast<int>( i );
+    auto occupied = [&]( MortonKey k )
+    { return bc.cells()[index.at( k )].global_count > 0; };
+    auto pruned = [&]( MortonKey k ) { return !near.live_cells()[index.at( k )]; };
+    for ( const auto& c : bi.cells() )
+        ASSERT_GT( c.global_count, 0 ) << "an empty cell without complete octants";
+
+    const char* name[2] = { "M2L", "P2P" };
+    for ( int which = 0; which < 2; ++which )
+    {
+        const auto n_pairs = gather_pairs( near, which );
+        const auto a_pairs = gather_pairs( all_incomplete, which );
+        const auto c_pairs = gather_pairs( all_complete, which );
+
+        std::set<std::pair<MortonKey, MortonKey>> n_occupied;
+        long long n_pruned = 0, c_pruned = 0;
+        for ( const auto& p : n_pairs )
+        {
+            n_pruned += pruned( p.first ) || pruned( p.second );
+            if ( occupied( p.first ) && occupied( p.second ) )
+                n_occupied.insert( p );
+        }
+        for ( const auto& p : c_pairs )
+            c_pruned += pruned( p.first ) || pruned( p.second );
+
+        long long missing = 0, extra = 0;
+        for ( const auto& p : a_pairs )
+            missing += !n_occupied.count( p );
+        for ( const auto& p : n_occupied )
+            extra += !a_pairs.count( p );
+        EXPECT_EQ( missing, 0 ) << name[which]
+                                << ": occupied pairs absent under NearOccupied";
+        EXPECT_EQ( extra, 0 ) << name[which]
+                              << ": occupied pairs absent without complete octants";
+        EXPECT_EQ( n_occupied.size(), a_pairs.size() ) << name[which];
+        EXPECT_EQ( n_pruned, 0 ) << name[which]
+                                 << ": a NearOccupied pair names a pruned cell";
+        EXPECT_GT( c_pruned, 0 ) << name[which]
+                                 << ": the All plan names no pruned cell";
+        if ( rank == 0 )
+            std::printf( "[t5b-live] pairs nprocs %d %s near %zu near_occupied "
+                         "%zu incomplete %zu all_complete %zu "
+                         "all_complete_pruned %lld\n",
+                         nprocs, name[which], n_pairs.size(), n_occupied.size(),
+                         a_pairs.size(), c_pairs.size(), c_pruned );
+    }
+}
+
+/**
+ * Under NearOccupied the indexed and the hash-driven builds give equal plans
+ * and equal live sets, also on a second indexed build of the same object.
+ */
+void testLiveSetIndexedMatchesLegacy()
+{
+    using namespace LiveSetTest;
+    int nprocs;
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+
+    AoSoA_t particles( "particles", NPP );
+    Builder builder = make_builder( true );
+    Partitioner partitioner( MPI_COMM_WORLD, REPL_DEPTH );
+    build_and_partition( builder, partitioner, particles );
+
+    const Plan legacy = make_plan( builder, partitioner,
+                                   EmptyLeafPairs::NearOccupied, false );
+    Plan indexed = make_plan( builder, partitioner,
+                              EmptyLeafPairs::NearOccupied, true );
+    ASSERT_FALSE( legacy.indexed_build() );
+    ASSERT_TRUE( indexed.indexed_build() );
+    EXPECT_GT( legacy.num_pruned_leaves(), 0 );
+    EXPECT_GT( legacy.m2l_plan().interaction_lists.size(), 0u );
+    EXPECT_GT( legacy.p2p_plan().neighbor_lists.size(), 0u );
+    if ( nprocs > 1 )
+    {
+        long long local = static_cast<long long>(
+            legacy.m2l_plan().receives.size() +
+            legacy.p2p_plan().ghost_leaf_keys.size() );
+        long long global = 0;
+        MPI_Allreduce( &local, &global, 1, MPI_LONG_LONG, MPI_SUM,
+                       MPI_COMM_WORLD );
+        EXPECT_GT( global, 0 ) << "no cross-rank traffic to compare";
+    }
+
+    EXPECT_EQ( legacy.live_cells(), indexed.live_cells() );
+    EXPECT_EQ( legacy.num_pruned_leaves(), indexed.num_pruned_leaves() );
+    CommunicationPlanTest::expectSamePlan( legacy, indexed );
+
+    indexed.build( builder.cells(), partitioner.ownership(),
+                   partitioner.cell_owner_map(),
+                   partitioner.replication_depth() );
+    EXPECT_EQ( legacy.live_cells(), indexed.live_cells() );
+    CommunicationPlanTest::expectSamePlan( legacy, indexed );
+}
+
+/**
+ * occupied_leaves_outside_live: 0 on the unmoved particles; 1 after rank 0
+ * moves one particle to the centre of a pruned leaf and rebin() recounts the
+ * leaves (the failure direction); 0 for the same move under All, whose live
+ * set is every cell. A cell list of another size throws std::logic_error.
+ */
+void testOccupiedOutsideLive()
+{
+    using namespace LiveSetTest;
+    int rank;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+
+    AoSoA_t particles( "particles", NPP );
+    Builder builder = make_builder( true );
+    Partitioner partitioner( MPI_COMM_WORLD, REPL_DEPTH );
+    build_and_partition( builder, partitioner, particles );
+    const Plan near = make_plan( builder, partitioner,
+                                 EmptyLeafPairs::NearOccupied );
+    const Plan all = make_plan( builder, partitioner, EmptyLeafPairs::All );
+
+    EXPECT_EQ( near.occupied_leaves_outside_live( builder.cells() ), 0 );
+    EXPECT_EQ( all.occupied_leaves_outside_live( builder.cells() ), 0 );
+
+    const int leaf = first_pruned_leaf( builder.cells(), near );
+    ASSERT_GE( leaf, 0 ) << "no pruned leaf";
+    const CellInfo target = builder.cells()[leaf];
+
+    const int n_local = partitioner.num_local_particles();
+    int has_local = rank == 0 ? n_local > 0 : 1;
+    MPI_Bcast( &has_local, 1, MPI_INT, 0, MPI_COMM_WORLD );
+    ASSERT_TRUE( has_local ) << "rank 0 holds no particle to move";
+    if ( rank == 0 )
+    {
+        auto h = Cabana::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                      particles );
+        auto hp = Cabana::slice<Position>( h );
+        for ( int d = 0; d < 3; ++d )
+            hp( 0, d ) = target.center[d];
+        Cabana::deep_copy( particles, h );
+    }
+    Kokkos::fence();
+    auto positions = Cabana::slice<Position>( particles );
+    const RebinResult rr = builder.rebin( positions, n_local );
+    EXPECT_EQ( rr.strays, 0 );
+    EXPECT_EQ( builder.cells()[leaf].global_count, 1 );
+
+    EXPECT_EQ( near.occupied_leaves_outside_live( builder.cells() ), 1 );
+    EXPECT_EQ( all.occupied_leaves_outside_live( builder.cells() ), 0 );
+
+    std::vector<CellInfo> shorter( builder.cells().begin(),
+                                   builder.cells().end() - 1 );
+    EXPECT_THROW( near.occupied_leaves_outside_live( shorter ),
+                  std::logic_error );
 }
 
 //---------------------------------------------------------------------------//
@@ -800,6 +1233,20 @@ TEST( CommunicationPlan, testIndexedMatchesLegacyBasic )
 {
     testIndexedMatchesLegacy( 10000, 128, 15, 0.1, 3, 0.5, 0.0 );
 }
+
+TEST( CommunicationPlan, liveSetHalo ) { testLiveSetHalo(); }
+
+TEST( CommunicationPlan, liveSetKeepsOccupiedPairs )
+{
+    testLiveSetKeepsOccupiedPairs();
+}
+
+TEST( CommunicationPlan, liveSetIndexedMatchesLegacy )
+{
+    testLiveSetIndexedMatchesLegacy();
+}
+
+TEST( CommunicationPlan, occupiedOutsideLive ) { testOccupiedOutsideLive(); }
 
 //---------------------------------------------------------------------------//
 

@@ -14,3 +14,4 @@
 add_subdirectory(02_full_fmm)
 add_subdirectory(03_gravity_solve)
 add_subdirectory(05_scaling_breakdown)
+add_subdirectory(06_maintain_replay)

@@ -30,10 +30,30 @@
 #include <cstddef>
 #include <cstdio>
 #include <memory>
+#include <stdexcept>
 #include <unordered_set>
 
 namespace Canopy
 {
+
+// ============================================================================
+// MaintainPolicy — how Solver::auto_maintain decides whether the current tree
+// can be kept.
+//
+//   ExactTopology       Rebuild the tree from the current positions and keep
+//                       the topology only if the cell-key set is unchanged.
+//   AdmissibleTopology  Keep the existing tree while it is admissible: every
+//                       particle re-bins into an existing leaf, no leaf holds
+//                       more than max_leaf_occupancy_factor * ncrit, and the
+//                       per-rank imbalance after redistribution is within
+//                       rebalance_imbalance_tolerance. Requires
+//                       complete_octants.
+// ============================================================================
+enum class MaintainPolicy
+{
+    ExactTopology,
+    AdmissibleTopology
+};
 
 // ============================================================================
 // FmmConfig
@@ -102,9 +122,8 @@ struct FmmConfig
     // a column and fall back to the per-pair M2L translation exactly as a
     // byte-budget overflow does.
     //
-    // The default is the sweep's M2L_OP_COUNT_CAP, the cap that has always
-    // been in force, so every configuration that leaves this alone keeps
-    // today's overflow set bit for bit. Raise it for a level-keyed basis on a
+    // The default is the sweep's M2L_OP_COUNT_CAP, so a configuration that
+    // leaves this alone gets the sweep's own overflow set. Raise it for a level-keyed basis on a
     // deep tree: such a basis's keys carry the absolute level, so every
     // occupied depth multiplies the COUNT while the per-key byte cost is
     // unchanged, and at the CartesianTaylor basis's 3200 B per key the 2 GB
@@ -152,10 +171,37 @@ struct FmmConfig
     // than this many levels shallower than a leaf it touches (by a face, an
     // edge or a corner), to a fixed point. In levels, >= 1; 1 is the 2:1
     // balance. Refinement creates only occupied children, so every cell
-    // stays occupied. A value below 1 is rejected by TreeBuilder's
-    // constructor. The default, TREE_BALANCE_OFF, never refines and keeps
-    // today's tree bit for bit. Not applied by TreeBuilder::update().
+    // stays occupied, unless complete_octants is set, in which case a refined
+    // leaf gets all eight children. A value below 1 is rejected by
+    // TreeBuilder's constructor. The default, TREE_BALANCE_OFF, never
+    // refines. Not applied by TreeBuilder::update().
     int tree_balance_max_level_delta = TREE_BALANCE_OFF;
+
+    // Emit all eight children of every split cell at every tree build: an
+    // empty child is a leaf with zero particles (zero multipole), never split
+    // further. A particle that moves anywhere inside the root box then still
+    // lands in an existing leaf. Empty leaves add M2L and P2P pairs (work,
+    // not accuracy). Off by default, which keeps the tree without empty
+    // leaves. The balancing pass above keeps complete octants.
+    bool complete_octants = false;
+
+    // auto_maintain's decision rule; see MaintainPolicy. AdmissibleTopology
+    // without complete_octants is rejected by the Solver constructor.
+    MaintainPolicy maintain_policy = MaintainPolicy::ExactTopology;
+
+    // AdmissibleTopology: a kept tree is rebalanced once its largest leaf
+    // holds more than this many times ncrit particles. Dimensionless, > 1.
+    double max_leaf_occupancy_factor = 2.0;
+
+    // AdmissibleTopology: a kept tree is rebalanced once, after particles
+    // are redistributed to the current owners, max over ranks of (local
+    // particle count / mean) - 1 exceeds this. Dimensionless, >= 0.
+    double rebalance_imbalance_tolerance = 0.10;
+
+    // Which pairs naming an empty leaf the communication plan keeps; see
+    // EmptyLeafPairs. NearOccupied drops every pair that names an empty leaf
+    // touching no occupied leaf, and requires complete_octants.
+    EmptyLeafPairs empty_leaf_pairs = EmptyLeafPairs::All;
 };
 
 // ============================================================================
@@ -213,6 +259,54 @@ class Solver
         Rebuild
     };
 
+    // What the last setup() or maintenance call did and why, and the tree it
+    // left. Filled by setup(), migrate(), rebalance(), rebuild() and
+    // auto_maintain(); read through last_maintenance().
+    struct MaintenanceReport
+    {
+        // Why `action` was taken. None: the caller asked for it (setup,
+        // migrate, rebalance, rebuild), or auto_maintain found nothing that
+        // forces more than a Migrate. KeysChanged comes from ExactTopology;
+        // Strays, LeafOccupancy and RankImbalance from AdmissibleTopology,
+        // naming the admissibility check the kept tree failed.
+        // OutsideLiveSet: an occupied leaf is outside the live set of the
+        // communication plan that would be reused (EmptyLeafPairs), from
+        // migrate() and either policy of auto_maintain.
+        enum class Reason
+        {
+            None,
+            KeysChanged,
+            Escaped,
+            Strays,
+            LeafOccupancy,
+            RankImbalance,
+            OutsideLiveSet
+        };
+
+        MaintenanceAction action = MaintenanceAction::Rebuild;
+        Reason reason = Reason::None;
+        // Size of the symmetric difference between the cell-key sets before
+        // and after a fresh build; -1 when the path compares no key sets
+        // (always under AdmissibleTopology).
+        long long keys_changed = -1;
+        // Particles that reach no existing leaf of the kept tree, from
+        // TreeBuilder::rebin under AdmissibleTopology; -1 when not computed.
+        long long strays = -1;
+        // Largest leaf global particle count in the final tree.
+        int max_leaf_count = 0;
+        // max over ranks of (local particle count / mean) - 1, after the call.
+        double rank_imbalance = 0.0;
+        int num_cells = 0;
+        int num_leaves = 0;
+        int num_empty_leaves = 0;
+        // Occupied leaves outside the live set of the communication plan the
+        // call would reuse; -1 when the call checked no plan for reuse.
+        long long occupied_outside_live = -1;
+        // Leaves outside the live set of the communication plan in force
+        // after the call; 0 under EmptyLeafPairs::All.
+        int num_pruned_leaves = 0;
+    };
+
     // -----------------------------------------------------------------------
     // Constructor
     // -----------------------------------------------------------------------
@@ -238,7 +332,7 @@ class Solver
                                            cfg.ymin_tol, cfg.ymax_tol,
                                            cfg.zmin_tol, cfg.zmax_tol },
                     cfg.ncrit_tol, cfg.quantize_root_half_width,
-                    cfg.tree_balance_max_level_delta )
+                    cfg.tree_balance_max_level_delta, cfg.complete_octants )
         , _partitioner( comm, cfg.replication_depth, cfg.imbalance_tolerance )
         , _comm_plan( comm, cfg.mac_theta )
         , _upward( comm )
@@ -248,7 +342,35 @@ class Solver
         , _softening_input( cfg.softening )
         , _near_softening_factor( cfg.near_softening_factor )
         , _softening_initialized( false )
+        , _ncrit( cfg.ncrit )
+        , _maintain_policy( cfg.maintain_policy )
+        , _max_leaf_occupancy_factor( cfg.max_leaf_occupancy_factor )
+        , _rebalance_imbalance_tolerance( cfg.rebalance_imbalance_tolerance )
     {
+        // Without complete octants a kept tree strays on about the first
+        // evaluation, and the policy would silently rebalance every time.
+        if ( cfg.maintain_policy == MaintainPolicy::AdmissibleTopology &&
+             !cfg.complete_octants )
+            throw std::invalid_argument(
+                "Canopy::Solver: FmmConfig::maintain_policy "
+                "AdmissibleTopology requires FmmConfig::complete_octants" );
+        if ( !( cfg.max_leaf_occupancy_factor > 1.0 ) )
+            throw std::invalid_argument(
+                "Canopy::Solver: FmmConfig::max_leaf_occupancy_factor must be "
+                "> 1, got " +
+                std::to_string( cfg.max_leaf_occupancy_factor ) );
+        if ( !( cfg.rebalance_imbalance_tolerance >= 0.0 ) )
+            throw std::invalid_argument(
+                "Canopy::Solver: FmmConfig::rebalance_imbalance_tolerance "
+                "must be >= 0, got " +
+                std::to_string( cfg.rebalance_imbalance_tolerance ) );
+        // Without empty leaves there is nothing to prune.
+        if ( cfg.empty_leaf_pairs == EmptyLeafPairs::NearOccupied &&
+             !cfg.complete_octants )
+            throw std::invalid_argument(
+                "Canopy::Solver: FmmConfig::empty_leaf_pairs NearOccupied "
+                "requires FmmConfig::complete_octants" );
+
         // Memory budget for the M2L operator table. Routed to the downward
         // sweep here rather than through setup(), beside the other two config
         // knobs a subsystem has to be told about; the sweep's own default
@@ -264,6 +386,7 @@ class Solver
 
         // How the communication plan is built; routed the same way.
         _comm_plan.set_indexed_build( cfg.indexed_comm_plan );
+        _comm_plan.set_empty_leaf_pairs( cfg.empty_leaf_pairs );
 
         // How stage 3 of the interaction-list build de-duplicates M2L keys.
         _downward.set_dense_key_classify( cfg.dense_key_classify );
@@ -304,6 +427,8 @@ class Solver
     {
         _full_setup<PositionIdx, ChargeIdx>( particles,
                                              num_local_particles_before );
+        _fill_report( MaintenanceAction::Rebuild,
+                      MaintenanceReport::Reason::None, -1 );
     }
 
     // -----------------------------------------------------------------------
@@ -383,23 +508,22 @@ class Solver
 
             // If the topology changed the existing comm_plan is invalid.
             // Fall back to the full topology-change path so it is rebuilt.
-            bool topology_changed = ( _builder.cells().size() != old_keys.size() );
-            if ( !topology_changed )
-            {
-                for ( const auto& c : _builder.cells() )
-                {
-                    if ( old_keys.find( c.key ) == old_keys.end() )
-                    {
-                        topology_changed = true;
-                        break;
-                    }
-                }
-            }
+            // So it is too when an occupied leaf is outside its live set.
+            const long long k_changed = _count_key_changes( old_keys );
+            const long long outside =
+                k_changed > 0
+                    ? -1
+                    : _comm_plan.occupied_leaves_outside_live( _builder.cells() );
 
-            if ( topology_changed )
+            if ( k_changed > 0 || outside > 0 )
             {
                 _finish_topology_change<PositionIdx>( particles );
                 result = RedistributeResult{ 0, 0, _num_local };
+                _fill_report( MaintenanceAction::Rebalance,
+                              k_changed > 0
+                                  ? MaintenanceReport::Reason::KeysChanged
+                                  : MaintenanceReport::Reason::OutsideLiveSet,
+                              k_changed, -1, outside );
             }
             else
             {
@@ -408,6 +532,9 @@ class Solver
                                                       _num_local ); }
                 _num_local = _partitioner.num_local_particles();
                 _finish_topology_stable<PositionIdx>( particles );
+                _fill_report( MaintenanceAction::Migrate,
+                              MaintenanceReport::Reason::None, 0, -1,
+                              outside );
             }
         } // TIMER_MIGRATE_TOTAL destructs here
         CANOPY_PRINT_MIGRATE_TIMERS( _comm );
@@ -438,6 +565,8 @@ class Solver
               _builder.build( positions, _num_local ); }
             _finish_topology_change<PositionIdx>( particles );
         } // TIMER_REBALANCE_TOTAL destructs here
+        _fill_report( MaintenanceAction::Rebalance,
+                      MaintenanceReport::Reason::None, -1 );
         CANOPY_PRINT_REBALANCE_TIMERS( _comm );
         CANOPY_PRINT_COMMPLAN_TIMERS( _comm );
     }
@@ -453,22 +582,44 @@ class Solver
     void rebuild( AoSoA& particles )
     {
         _full_setup<PositionIdx, ChargeIdx>( particles, _num_local );
+        _fill_report( MaintenanceAction::Rebuild,
+                      MaintenanceReport::Reason::None, -1 );
     }
 
     // -----------------------------------------------------------------------
     // auto_maintain(): pick the cheapest valid maintenance flow based on
     // the current particle state, and run it.
     //
-    // Decision logic (each step's check is globally consistent across ranks):
-    //   1. needs_rebuild (any particle escaped the bounding box)  → rebuild()
-    //   2. tree topology changed (set of cell keys differs after a fresh
-    //      build of the global tree)                              → rebalance()
-    //   3. otherwise                                              → migrate()
+    // Both policies first check for escape: any particle outside the
+    // bounding box → Rebuild (full setup).
     //
-    // The topology check works because TreeBuilder owns a globally-replicated
-    // cell list — every rank computes the same set of Morton keys after
-    // build(), so every rank reaches the same MaintenanceAction without an
-    // additional collective.
+    // MaintainPolicy::ExactTopology:
+    //   - the cell-key set of a fresh build differs from the current one
+    //     → Rebalance (repartition, communication plan, setups);
+    //   - an occupied leaf of the fresh build is outside the communication
+    //     plan's live set → Rebalance (OutsideLiveSet);
+    //   - otherwise → Migrate (redistribute, communication plan and device
+    //     interaction list reused).
+    //
+    // MaintainPolicy::AdmissibleTopology keeps the current tree and does no
+    // build() unless it rebalances:
+    //   - TreeBuilder::rebin bins the particles into the current cells;
+    //     strays > 0 → Rebalance (Strays), or a leaf holding more than
+    //     max_leaf_occupancy_factor * ncrit → Rebalance (LeafOccupancy), or
+    //     an occupied leaf outside the communication plan's live set
+    //     → Rebalance (OutsideLiveSet);
+    //   - redistribute to the current owners and rebin again; a per-rank
+    //     imbalance above rebalance_imbalance_tolerance → Rebalance
+    //     (RankImbalance);
+    //   - otherwise → Migrate: sort by leaf and the sweep setups, with the
+    //     communication plan and the device interaction list kept.
+    //   A Rebalance here is a fresh build() followed by the same path as
+    //   ExactTopology's Rebalance.
+    //
+    // Every decision is made from replicated or all-reduced values (the cell
+    // list is identical on every rank; rebin's results and the imbalance are
+    // all-reduced), so every rank takes the same branch and makes the same
+    // collectives.
     // -----------------------------------------------------------------------
     template <int PositionIdx, int ChargeIdx, class AoSoA>
     MaintenanceAction auto_maintain( AoSoA& particles )
@@ -491,6 +642,8 @@ class Solver
             if ( escaped )
             {
                 _full_setup<PositionIdx, ChargeIdx>( particles, _num_local );
+                _fill_report( MaintenanceAction::Rebuild,
+                              MaintenanceReport::Reason::Escaped, -1 );
 #if defined( CANOPY_ENABLE_PROFILING )
                 {
                     int _diag_rank = 0;
@@ -507,6 +660,9 @@ class Solver
                 return MaintenanceAction::Rebuild;
             }
         }
+
+        if ( _maintain_policy == MaintainPolicy::AdmissibleTopology )
+            return _auto_maintain_admissible<PositionIdx>( particles );
 
         // Snapshot the current global cell-key set, then rebuild the tree
         // from current positions and compare. The cell list is identical on
@@ -525,33 +681,37 @@ class Solver
             _builder.build( positions, _num_local );
         }
 
-        // Counting variant of the topology comparison: walk all new cells (no
-        // early break) and tally cells present in new but missing from old.
-        // Derive the symmetric difference and N_total for the diagnostic
-        // [[canopy-auto-maintain-investigation]]. Same big-O as the previous
-        // early-exit loop (one hash lookup per new cell); only the early-out
-        // is removed.
-        const size_t n_new = _builder.cells().size();
-        const size_t n_old = old_keys.size();
-        size_t k_in_new_not_old = 0;
+        // Size of the symmetric difference of the two key sets; N_total, the
+        // larger set's size, is for the diagnostic line.
+        long long k_changed_ll = 0;
         {
             CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_MAINT_KEY_DIFF );
-            for ( const auto& c : _builder.cells() )
-                if ( old_keys.find( c.key ) == old_keys.end() )
-                    ++k_in_new_not_old;
+            k_changed_ll = _count_key_changes( old_keys );
         }
-        const size_t matched = n_new - k_in_new_not_old;
-        const size_t k_changed = ( n_new - matched ) + ( n_old - matched );
+        const size_t k_changed = static_cast<size_t>( k_changed_ll );
         const bool topology_changed = ( k_changed > 0 );
+        // The reused plan must keep every occupied leaf's pairs.
+        const long long outside =
+            topology_changed
+                ? -1
+                : _comm_plan.occupied_leaves_outside_live( _builder.cells() );
 #if defined( CANOPY_ENABLE_PROFILING )
+        const size_t n_new = _builder.cells().size();
+        const size_t n_old = old_keys.size();
         const size_t N_total = ( n_new > n_old ) ? n_new : n_old;
 #endif
 
-        if ( topology_changed )
+        if ( topology_changed || outside > 0 )
         {
-            // 2) Topology changed ⇒ full rebalance (repartition + comm_plan
-            //    rebuild + setups). _builder.build() already happened above.
+            // 2) Topology changed, or the plan has no pairs for an occupied
+            //    leaf ⇒ full rebalance (repartition + comm_plan rebuild +
+            //    setups). _builder.build() already happened above.
             _finish_topology_change<PositionIdx>( particles );
+            _fill_report( MaintenanceAction::Rebalance,
+                          topology_changed
+                              ? MaintenanceReport::Reason::KeysChanged
+                              : MaintenanceReport::Reason::OutsideLiveSet,
+                          k_changed_ll, -1, outside );
 #if defined( CANOPY_ENABLE_PROFILING )
             {
                 int _diag_rank = 0;
@@ -577,6 +737,8 @@ class Solver
         }
         _num_local = _partitioner.num_local_particles();
         _finish_topology_stable<PositionIdx>( particles );
+        _fill_report( MaintenanceAction::Migrate,
+                      MaintenanceReport::Reason::None, 0, -1, outside );
 #if defined( CANOPY_ENABLE_PROFILING )
         {
             int _diag_rank = 0;
@@ -598,6 +760,10 @@ class Solver
     // -----------------------------------------------------------------------
     int num_local_particles() const { return _num_local; }
 
+    // Report of the last setup(), migrate(), rebalance(), rebuild() or
+    // auto_maintain(). Identical on every rank.
+    const MaintenanceReport& last_maintenance() const { return _report; }
+
     const potential_view_type& potential() const { return _potential; }
     const gradient_view_type& gradient() const { return _gradient; }
 
@@ -611,6 +777,155 @@ class Solver
     const comm_plan_type& comm_plan() const { return _comm_plan; }
 
   private:
+    // Size of the symmetric difference between `old_keys` and the current
+    // cell-key set. One hash lookup per current cell.
+    long long
+    _count_key_changes( const std::unordered_set<MortonKey>& old_keys ) const
+    {
+        const long long n_new =
+            static_cast<long long>( _builder.cells().size() );
+        const long long n_old = static_cast<long long>( old_keys.size() );
+        long long in_new_not_old = 0;
+        for ( const auto& c : _builder.cells() )
+            if ( old_keys.find( c.key ) == old_keys.end() )
+                ++in_new_not_old;
+        const long long matched = n_new - in_new_not_old;
+        return ( n_new - matched ) + ( n_old - matched );
+    }
+
+    // max over ranks of (local particle count / mean) - 1, the global count
+    // being the sum of the leaves' global_count. Collective: one
+    // MPI_Allreduce of the local particle count.
+    double _rank_imbalance() const
+    {
+        long long n_global = 0;
+        for ( const auto& c : _builder.cells() )
+            if ( c.is_leaf )
+                n_global += c.global_count;
+        int nprocs = 1;
+        MPI_Comm_size( _comm, &nprocs );
+        int max_local = 0;
+        MPI_Allreduce( &_num_local, &max_local, 1, MPI_INT, MPI_MAX, _comm );
+        return n_global > 0 ? static_cast<double>( max_local ) * nprocs /
+                                      static_cast<double>( n_global ) -
+                                  1.0
+                            : 0.0;
+    }
+
+    // Fill _report from the current tree, communication plan and particle
+    // counts. Collective: one MPI_Allreduce of the local particle count.
+    void _fill_report( MaintenanceAction action,
+                       typename MaintenanceReport::Reason reason,
+                       long long keys_changed, long long strays = -1,
+                       long long occupied_outside_live = -1 )
+    {
+        MaintenanceReport r;
+        r.action = action;
+        r.reason = reason;
+        r.keys_changed = keys_changed;
+        r.strays = strays;
+        r.occupied_outside_live = occupied_outside_live;
+        r.num_pruned_leaves = _comm_plan.num_pruned_leaves();
+        for ( const auto& c : _builder.cells() )
+        {
+            ++r.num_cells;
+            if ( !c.is_leaf )
+                continue;
+            ++r.num_leaves;
+            if ( c.global_count == 0 )
+                ++r.num_empty_leaves;
+            if ( c.global_count > r.max_leaf_count )
+                r.max_leaf_count = c.global_count;
+        }
+        r.rank_imbalance = _rank_imbalance();
+        _report = r;
+    }
+
+    // TreeBuilder::rebin of the local particles into the current cells.
+    // Collective.
+    template <int PositionIdx, class AoSoA>
+    RebinResult _rebin( AoSoA& particles )
+    {
+        CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_MAINT_REBIN );
+        auto positions = Cabana::slice<PositionIdx>( particles );
+        return _builder.rebin( positions, _num_local );
+    }
+
+    // -----------------------------------------------------------------------
+    // _auto_maintain_admissible: auto_maintain under
+    // MaintainPolicy::AdmissibleTopology, after the escape check. See
+    // auto_maintain's comment for the decision rule.
+    // -----------------------------------------------------------------------
+    template <int PositionIdx, class AoSoA>
+    MaintenanceAction _auto_maintain_admissible( AoSoA& particles )
+    {
+        using Reason = typename MaintenanceReport::Reason;
+        Reason reason = Reason::None;
+        RebinResult rebinned{};
+        double imbalance = 0.0;
+        long long outside = -1;
+        {
+            CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_MAINT_ADMISSIBILITY );
+            rebinned = _rebin<PositionIdx>( particles );
+            if ( rebinned.strays > 0 )
+                reason = Reason::Strays;
+            else if ( rebinned.max_leaf_count >
+                      _max_leaf_occupancy_factor * _ncrit )
+                reason = Reason::LeafOccupancy;
+            else if ( ( outside = _comm_plan.occupied_leaves_outside_live(
+                            _builder.cells() ) ) > 0 )
+                reason = Reason::OutsideLiveSet;
+            else
+            {
+                { CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_REDISTRIBUTE );
+                  _partitioner.redistribute( _builder, particles,
+                                             _num_local ); }
+                _num_local = _partitioner.num_local_particles();
+                // Positions are unchanged, so this re-bin finds what the
+                // first did; it re-keys the redistributed local particles.
+                _rebin<PositionIdx>( particles );
+                imbalance = _rank_imbalance();
+                if ( imbalance > _rebalance_imbalance_tolerance )
+                    reason = Reason::RankImbalance;
+            }
+        }
+
+        const MaintenanceAction action = reason == Reason::None
+                                             ? MaintenanceAction::Migrate
+                                             : MaintenanceAction::Rebalance;
+        if ( action == MaintenanceAction::Rebalance )
+        {
+            // rebin has overwritten global_count and particle_keys(), so the
+            // rejected tree is replaced before anything reads it.
+            { CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_BUILDER_BUILD );
+              auto positions = Cabana::slice<PositionIdx>( particles );
+              _builder.build( positions, _num_local ); }
+            _finish_topology_change<PositionIdx>( particles );
+        }
+        else
+        {
+            _sort_and_setup_kept<PositionIdx>( particles );
+        }
+        _fill_report( action, reason, -1, rebinned.strays, outside );
+#if defined( CANOPY_ENABLE_PROFILING )
+        {
+            int _diag_rank = 0;
+            MPI_Comm_rank( _comm, &_diag_rank );
+            if ( _diag_rank == 0 && Profiling::reporting_enabled() )
+                std::fprintf(
+                    stderr,
+                    "[Canopy diag] auto_maintain policy=Admissible "
+                    "strays=%lld max_leaf=%d outside_live=%lld imbalance=%g "
+                    "action=%s\n",
+                    rebinned.strays, rebinned.max_leaf_count, outside,
+                    imbalance,
+                    action == MaintenanceAction::Migrate ? "Migrate"
+                                                         : "Rebalance" );
+        }
+#endif
+        return action;
+    }
+
     // -----------------------------------------------------------------------
     // _full_setup: shared body for setup() and rebuild()
     // -----------------------------------------------------------------------
@@ -694,7 +1009,7 @@ class Solver
             _upward.setup( _builder.cells(), _partitioner.cell_owner_map(),
                            _builder.particle_keys(), _num_local );
             _push_root_half_width();
-            _downward.setup( _upward, _num_local );
+            _downward.setup( _upward, _num_local, TopologyChange::Changed );
             _p2p.setup( _builder, _partitioner, _comm_plan );
 
         } // TIMER_SETUP_TOTAL destructs here
@@ -742,7 +1057,7 @@ class Solver
             _upward.setup( _builder.cells(), _partitioner.cell_owner_map(),
                            _builder.particle_keys(), _num_local );
             _push_root_half_width();
-            _downward.setup( _upward, _num_local );
+            _downward.setup( _upward, _num_local, TopologyChange::Changed );
             _p2p.setup( _builder, _partitioner, _comm_plan );
         }
         CANOPY_PRINT_COMMPLAN_TIMERS( _comm );
@@ -750,8 +1065,9 @@ class Solver
 
     // -----------------------------------------------------------------------
     // _finish_topology_stable: complete a migrate flow. Tree topology is
-    // assumed unchanged so comm_plan is reused. _num_local must already
-    // reflect the post-migration particle count.
+    // assumed unchanged so comm_plan and the device interaction list are
+    // reused; callers first check occupied_leaves_outside_live. _num_local
+    // must already reflect the post-migration particle count.
     // -----------------------------------------------------------------------
     template <int PositionIdx, class AoSoA>
     void _finish_topology_stable( AoSoA& particles )
@@ -761,6 +1077,18 @@ class Solver
           auto positions = Cabana::slice<PositionIdx>( particles );
           _builder.build( positions, _num_local ); }
 
+        _sort_and_setup_kept<PositionIdx>( particles );
+    }
+
+    // -----------------------------------------------------------------------
+    // _sort_and_setup_kept: sort by leaf and set up the sweeps and P2P on a
+    // cell list, ownership and communication plan that are those the device
+    // interaction list was built against; the list is kept. The particle
+    // keys must match the current cells (from build() or rebin()).
+    // -----------------------------------------------------------------------
+    template <int PositionIdx, class AoSoA>
+    void _sort_and_setup_kept( AoSoA& particles )
+    {
         // sort_particles_by_leaf permutes builder.particle_keys() in place,
         // so a follow-up _builder.build() is unnecessary here.
         { CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_SORT_BY_LEAF );
@@ -769,11 +1097,11 @@ class Solver
         // Reuse existing comm_plan (topology unchanged).
         {
             CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_MAINT_SWEEP_SETUP );
-            Kokkos::fence( "_finish_topology_stable: pre-setup" );
+            Kokkos::fence( "_sort_and_setup_kept: pre-setup" );
             _upward.setup( _builder.cells(), _partitioner.cell_owner_map(),
                            _builder.particle_keys(), _num_local );
             _push_root_half_width();
-            _downward.setup( _upward, _num_local );
+            _downward.setup( _upward, _num_local, TopologyChange::None );
             _p2p.setup( _builder, _partitioner, _comm_plan );
         }
         CANOPY_PRINT_COMMPLAN_TIMERS( _comm );
@@ -794,6 +1122,8 @@ class Solver
 
     int _num_local;
 
+    MaintenanceReport _report;
+
     // Softening configuration. _softening_input < 0 selects distribution-based
     // auto-softening (computed once in _full_setup); >= 0 is an explicit value.
     // _softening_initialized guards the one-shot auto computation so it is
@@ -803,6 +1133,12 @@ class Solver
     // instead of the unsoftened multipole M2L. From FmmConfig.
     double _near_softening_factor;
     bool _softening_initialized;
+
+    // auto_maintain policy and its AdmissibleTopology thresholds; FmmConfig.
+    int _ncrit;
+    MaintainPolicy _maintain_policy;
+    double _max_leaf_occupancy_factor;
+    double _rebalance_imbalance_tolerance;
     // Fraction of the mean inter-particle spacing used as the auto-softening
     // length. 0.1 is a standard collisionless-N-body choice and matches the
     // smallest softening empirically observed to keep the clustering test

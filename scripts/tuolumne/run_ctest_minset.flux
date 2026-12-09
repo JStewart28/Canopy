@@ -22,7 +22,7 @@
 source /usr/workspace/stewartj/spack/share/spack/setup-env.sh
 spack env activate ${HOME}/spack_envs/tuolumne_trilinos
 
-CANOPY_BUILD=/g/g20/stewartj/research-bridges/Canopy/build-tuolumne
+CANOPY_BUILD=/g/g20/stewartj/research-bridges/canopy-dev/Canopy/build-tuolumne
 
 export OMP_PROC_BIND=close
 export OMP_PLACES=cores

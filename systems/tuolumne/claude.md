@@ -133,7 +133,7 @@ filled-in scripts under [scripts/tuolumne/](../../scripts/tuolumne/).
 source /usr/workspace/stewartj/spack/share/spack/setup-env.sh
 spack env activate ${HOME}/spack_envs/tuolumne_trilinos
 
-CANOPY_BUILD=/g/g20/stewartj/research-bridges/Canopy/build-tuolumne
+CANOPY_BUILD=/g/g20/stewartj/research-bridges/canopy-dev/Canopy/build-tuolumne
 
 export MPICH_GPU_SUPPORT_ENABLED=1
 export GTL_HSA_VSMSG_CUTOFF_SIZE=4096

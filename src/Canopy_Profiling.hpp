@@ -129,6 +129,7 @@ static constexpr const char* TIMER_COMMPLAN_CELL_MAP_FILL      = "commplan_cell_
 static constexpr const char* TIMER_COMMPLAN_VERTICAL_PLANS     = "commplan_vertical_plans";
 static constexpr const char* TIMER_COMMPLAN_SUBTREE_RELEVANCE  = "commplan_subtree_relevance";
 static constexpr const char* TIMER_COMMPLAN_DTT_TRAVERSAL      = "commplan_dtt_traversal";
+static constexpr const char* TIMER_COMMPLAN_LIVE_SET          = "commplan_live_set";
 static constexpr const char* TIMER_COMMPLAN_FINALIZE_M2L       = "commplan_finalize_m2l";
 static constexpr const char* TIMER_COMMPLAN_FINALIZE_P2P       = "commplan_finalize_p2p";
 
@@ -183,6 +184,10 @@ static constexpr const char* TIMER_MAINT_KEY_SNAPSHOT  = "maint_key_snapshot";
 static constexpr const char* TIMER_MAINT_COMPARE_BUILD = "maint_compare_build";
 static constexpr const char* TIMER_MAINT_KEY_DIFF      = "maint_key_diff";
 static constexpr const char* TIMER_MAINT_SWEEP_SETUP   = "maint_sweep_setup";
+// MaintainPolicy::AdmissibleTopology: each TreeBuilder::rebin call, and the
+// whole admissibility check (rebin, redistribute, rebin, imbalance).
+static constexpr const char* TIMER_MAINT_REBIN         = "maint_rebin";
+static constexpr const char* TIMER_MAINT_ADMISSIBILITY = "maint_admissibility";
 
 // ---------------------------------------------------------------------------
 // Timer registry — process-local accumulator map, key -> elapsed seconds.
@@ -332,6 +337,7 @@ inline std::vector<PhaseEntry> commplan_phase_entries()
     return {
         { "Comm plan build (total)",  TIMER_COMM_PLAN_BUILD,           0 },
         { "Cell-map fill",            TIMER_COMMPLAN_CELL_MAP_FILL,    1 },
+        { "Live set",                 TIMER_COMMPLAN_LIVE_SET,         1 },
         { "Vertical plans (M2M/L2L)", TIMER_COMMPLAN_VERTICAL_PLANS,   1 },
         { "Subtree relevance",        TIMER_COMMPLAN_SUBTREE_RELEVANCE,1 },
         { "DTT traversal",            TIMER_COMMPLAN_DTT_TRAVERSAL,    1 },

@@ -27,6 +27,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace Test
@@ -612,6 +613,801 @@ void testMortonDepthLimit()
 }
 
 //---------------------------------------------------------------------------//
+// T2 of tasks/cheap-maintain.md: complete octants.
+//---------------------------------------------------------------------------//
+namespace CompleteOctantsTest
+{
+using builder_type = TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE>;
+using TreeBuilderTest::AoSoA_t;
+
+// The two draws both tests build on: the clustered uniform draw at 2000 per
+// rank, ncrit 32, and T1's two-scale draw (1200 in total), ncrit 8. Each
+// returns the local particle count.
+int draw( int which, AoSoA_t& particles, int rank, int nprocs )
+{
+    using namespace TreeBuilderTest;
+    if ( which == 0 )
+    {
+        generate_test_particles( particles, 2000, rank );
+        return 2000;
+    }
+    return generate_two_scale_positions( particles, rank, nprocs );
+}
+int draw_ncrit( int which ) { return which == 0 ? 32 : 8; }
+const std::array<double, 6> draw_tol{ 0.1, 0.1, 0.1, 0.1, 0.1, 0.1 };
+} // namespace CompleteOctantsTest
+
+// With complete_octants: every internal cell has exactly its 8 children,
+// every non-root cell's parent is internal, the leaves' cubes tile the root
+// cube (volumes sum to it, and a root descent reaches a containing leaf for
+// 1e4 random points in the root cube), leaf counts sum to the global
+// particle count, every particle sits in a leaf, and empty leaves exist.
+void testCompleteOctantsTile()
+{
+    using namespace TreeBuilderTest;
+    using namespace CompleteOctantsTest;
+
+    int rank, nprocs;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+
+    for ( int which = 0; which < 2; ++which )
+    {
+        AoSoA_t particles( "particles", 0 );
+        const int n = draw( which, particles, rank, nprocs );
+        auto positions = Cabana::slice<Position>( particles );
+
+        builder_type builder( MPI_COMM_WORLD, draw_ncrit( which ), 10,
+                              draw_tol, 0.1, false, TREE_BALANCE_OFF, true );
+        EXPECT_TRUE( builder.complete_octants() );
+        builder.build( positions, n );
+        const auto& cells = builder.cells();
+
+        std::unordered_map<MortonKey, int> lookup;
+        for ( int i = 0; i < static_cast<int>( cells.size() ); ++i )
+            lookup[cells[i].key] = i;
+        ASSERT_EQ( lookup.size(), cells.size() ) << "draw " << which;
+        ASSERT_EQ( lookup.count( ROOT_KEY ), 1u ) << "draw " << which;
+
+        int max_d = 0;
+        for ( const auto& c : cells )
+            max_d = std::max( max_d, c.depth );
+
+        long long n_global = 0;
+        int n_empty = 0, n_internal = 0, bad_children = 0, bad_parent = 0;
+        uint64_t vol_units = 0; // leaf volumes in units of a depth-max_d cube
+        double vol = 0.0;
+        for ( const auto& c : cells )
+        {
+            if ( c.key != ROOT_KEY )
+            {
+                auto p = lookup.find( parent_key( c.key ) );
+                if ( p == lookup.end() || cells[p->second].is_leaf )
+                    ++bad_parent;
+            }
+            if ( c.is_leaf )
+            {
+                n_global += c.global_count;
+                n_empty += ( c.global_count == 0 );
+                vol_units += uint64_t( 1 ) << ( 3 * ( max_d - c.depth ) );
+                vol += 8.0 * c.half_width * c.half_width * c.half_width;
+            }
+            else
+            {
+                ++n_internal;
+                int nchild = 0;
+                for ( int oct = 0; oct < 8; ++oct )
+                    nchild += static_cast<int>(
+                        lookup.count( child_key( c.key, oct ) ) );
+                bad_children += ( nchild != 8 );
+            }
+        }
+        const double root_hw = builder.root_half_width();
+        const double root_vol = 8.0 * root_hw * root_hw * root_hw;
+
+        long long n_local = n, n_expect = 0;
+        MPI_Allreduce( &n_local, &n_expect, 1, MPI_LONG_LONG, MPI_SUM,
+                       MPI_COMM_WORLD );
+
+        EXPECT_GT( n_internal, 0 ) << "draw " << which;
+        EXPECT_EQ( bad_children, 0 ) << "draw " << which;
+        EXPECT_EQ( bad_parent, 0 ) << "draw " << which;
+        EXPECT_EQ( vol_units, uint64_t( 1 ) << ( 3 * max_d ) )
+            << "draw " << which;
+        EXPECT_NEAR( vol / root_vol, 1.0, 1e-12 ) << "draw " << which;
+        EXPECT_EQ( n_global, n_expect ) << "draw " << which;
+        EXPECT_GT( n_empty, 0 ) << "draw " << which;
+
+        auto h_keys = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace(), builder.particle_keys() );
+        EXPECT_EQ( count_particles_in_leaves( cells, h_keys, n ), 0 )
+            << "draw " << which;
+
+        // Descent from the root, by build()'s octant rule, for points drawn
+        // the same on every rank.
+        const auto& root = cells[lookup.at( ROOT_KEY )];
+        std::mt19937 gen( 2024 + which );
+        std::uniform_real_distribution<double> u( -1.0, 1.0 );
+        int missing = 0, outside = 0;
+        for ( int s = 0; s < 10000; ++s )
+        {
+            double p[3];
+            for ( int d = 0; d < 3; ++d )
+                p[d] = root.center[d] + u( gen ) * root_hw;
+            int idx = lookup.at( ROOT_KEY );
+            while ( !cells[idx].is_leaf )
+            {
+                const auto& c = cells[idx];
+                const int oct = builder_type::which_octant(
+                    p[0], p[1], p[2], c.center[0], c.center[1], c.center[2] );
+                auto it = lookup.find( child_key( c.key, oct ) );
+                if ( it == lookup.end() )
+                {
+                    idx = -1;
+                    break;
+                }
+                idx = it->second;
+            }
+            if ( idx < 0 )
+            {
+                ++missing;
+                continue;
+            }
+            const auto& leaf = cells[idx];
+            for ( int d = 0; d < 3; ++d )
+                if ( std::abs( p[d] - leaf.center[d] ) > leaf.half_width )
+                {
+                    ++outside;
+                    break;
+                }
+        }
+        EXPECT_EQ( missing, 0 ) << "draw " << which;
+        EXPECT_EQ( outside, 0 ) << "draw " << which;
+
+        if ( rank == 0 )
+            std::printf( "[t2-tile] draw %d np %d: cells %zu internal %d "
+                         "leaves %d empty %d max_depth %d\n",
+                         which, nprocs, cells.size(), n_internal,
+                         static_cast<int>( cells.size() ) - n_internal,
+                         n_empty, max_d );
+    }
+    std::fflush( stdout );
+}
+
+// The off direction. Without complete_octants the cell list has no empty
+// cell: a builder with the parameter omitted gives a list identical (key, order,
+// every field) to one with explicit false, and the same particle keys. The
+// complete tree's occupied cells are the incomplete tree's cells key for
+// key with identical fields; each of its other cells is an empty leaf whose
+// parent is internal in the incomplete tree. Particles sit in the same
+// leaves in both.
+void testCompleteOctantsOffDirection()
+{
+    using namespace TreeBuilderTest;
+    using namespace CompleteOctantsTest;
+
+    int rank, nprocs;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+
+    const auto same_cell = []( const CellInfo& a, const CellInfo& b )
+    {
+        return a.key == b.key && a.depth == b.depth &&
+               a.is_leaf == b.is_leaf && a.global_count == b.global_count &&
+               a.half_width == b.half_width && a.center[0] == b.center[0] &&
+               a.center[1] == b.center[1] && a.center[2] == b.center[2];
+    };
+
+    for ( int which = 0; which < 2; ++which )
+    {
+        AoSoA_t particles( "particles", 0 );
+        const int n = draw( which, particles, rank, nprocs );
+        auto positions = Cabana::slice<Position>( particles );
+        const int ncrit = draw_ncrit( which );
+
+        builder_type omitted( MPI_COMM_WORLD, ncrit, 10, draw_tol, 0.1 );
+        builder_type off( MPI_COMM_WORLD, ncrit, 10, draw_tol, 0.1, false,
+                          TREE_BALANCE_OFF, false );
+        builder_type on( MPI_COMM_WORLD, ncrit, 10, draw_tol, 0.1, false,
+                         TREE_BALANCE_OFF, true );
+        EXPECT_FALSE( omitted.complete_octants() );
+        omitted.build( positions, n );
+        off.build( positions, n );
+        on.build( positions, n );
+
+        const auto& co = omitted.cells();
+        const auto& cf = off.cells();
+        const auto& cn = on.cells();
+
+        ASSERT_EQ( co.size(), cf.size() ) << "draw " << which;
+        int differ = 0;
+        for ( std::size_t i = 0; i < co.size(); ++i )
+            differ += !same_cell( co[i], cf[i] );
+        EXPECT_EQ( differ, 0 ) << "draw " << which;
+
+        std::unordered_map<MortonKey, int> off_lookup;
+        for ( int i = 0; i < static_cast<int>( cf.size() ); ++i )
+        {
+            off_lookup[cf[i].key] = i;
+            EXPECT_GT( cf[i].global_count, 0 )
+                << "draw " << which << ": empty cell without complete_octants";
+        }
+
+        int occupied = 0, occupied_differ = 0, bad_empty = 0;
+        for ( const auto& c : cn )
+        {
+            if ( c.global_count > 0 )
+            {
+                ++occupied;
+                auto it = off_lookup.find( c.key );
+                if ( it == off_lookup.end() || !same_cell( c, cf[it->second] ) )
+                    ++occupied_differ;
+                continue;
+            }
+            auto p = off_lookup.find( parent_key( c.key ) );
+            if ( !c.is_leaf || c.key == ROOT_KEY || p == off_lookup.end() ||
+                 cf[p->second].is_leaf || off_lookup.count( c.key ) )
+                ++bad_empty;
+        }
+        EXPECT_EQ( occupied, static_cast<int>( cf.size() ) ) << "draw " << which;
+        EXPECT_EQ( occupied_differ, 0 ) << "draw " << which;
+        EXPECT_EQ( bad_empty, 0 ) << "draw " << which;
+        EXPECT_GT( cn.size(), cf.size() ) << "draw " << which;
+
+        auto k_omitted = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace(), omitted.particle_keys() );
+        auto k_off = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace(), off.particle_keys() );
+        auto k_on = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace(), on.particle_keys() );
+        int key_differ_off = 0, key_differ_on = 0;
+        for ( int i = 0; i < n; ++i )
+        {
+            key_differ_off += ( k_omitted( i ) != k_off( i ) );
+            key_differ_on += ( k_off( i ) != k_on( i ) );
+        }
+        EXPECT_EQ( key_differ_off, 0 ) << "draw " << which;
+        EXPECT_EQ( key_differ_on, 0 ) << "draw " << which;
+
+        if ( rank == 0 )
+            std::printf( "[t2-off] draw %d np %d: cells off %zu on %zu "
+                         "(occupied %d)\n",
+                         which, nprocs, cf.size(), cn.size(), occupied );
+    }
+    std::fflush( stdout );
+}
+
+// Balancing with complete octants, tree_balance_max_level_delta 1, on both
+// draws (draw 1 at max_depth 8, where the balance is known to refine).
+// On: the balance refines at least one leaf on draw 1, leaves none stuck,
+// every internal cell has exactly its 8 children, every non-root cell's
+// parent is internal, the leaves tile the root cube (volumes in units of
+// the deepest cube, and a root descent for 1e4 random points), leaf counts
+// sum to the global particle count, every particle sits in a leaf, and an
+// unmoved rebin finds no stray. Off: a builder with complete_octants
+// omitted and one with explicit false give the same balanced list (key,
+// order, every field) and particle keys, and no cell of it is empty.
+void testCompleteOctantsBalance()
+{
+    using namespace TreeBuilderTest;
+    using namespace CompleteOctantsTest;
+
+    int rank, nprocs;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+
+    const auto same_cell = []( const CellInfo& a, const CellInfo& b )
+    {
+        return a.key == b.key && a.depth == b.depth &&
+               a.is_leaf == b.is_leaf && a.global_count == b.global_count &&
+               a.half_width == b.half_width && a.center[0] == b.center[0] &&
+               a.center[1] == b.center[1] && a.center[2] == b.center[2];
+    };
+
+    for ( int which = 0; which < 2; ++which )
+    {
+        AoSoA_t particles( "particles", 0 );
+        const int n = draw( which, particles, rank, nprocs );
+        auto positions = Cabana::slice<Position>( particles );
+        const int ncrit = draw_ncrit( which );
+        const int max_depth = which == 0 ? 10 : 8;
+
+        // ---- On ----
+        builder_type on( MPI_COMM_WORLD, ncrit, max_depth, draw_tol, 0.1,
+                         false, 1, true );
+        on.build( positions, n );
+        const TreeBalanceStats st = on.balance_stats();
+        if ( which == 1 )
+            EXPECT_GT( st.cells_added, 0 ) << "draw 1: balance refined nothing";
+        EXPECT_EQ( st.stuck, 0 ) << "draw " << which;
+        const auto& cells = on.cells();
+
+        std::unordered_map<MortonKey, int> lookup;
+        for ( int i = 0; i < static_cast<int>( cells.size() ); ++i )
+            lookup[cells[i].key] = i;
+        ASSERT_EQ( lookup.size(), cells.size() ) << "draw " << which;
+        ASSERT_EQ( lookup.count( ROOT_KEY ), 1u ) << "draw " << which;
+
+        int max_d = 0;
+        for ( const auto& c : cells )
+            max_d = std::max( max_d, c.depth );
+
+        long long n_global = 0;
+        int n_empty = 0, n_internal = 0, bad_children = 0, bad_parent = 0;
+        uint64_t vol_units = 0;
+        for ( const auto& c : cells )
+        {
+            if ( c.key != ROOT_KEY )
+            {
+                auto p = lookup.find( parent_key( c.key ) );
+                if ( p == lookup.end() || cells[p->second].is_leaf )
+                    ++bad_parent;
+            }
+            if ( c.is_leaf )
+            {
+                n_global += c.global_count;
+                n_empty += ( c.global_count == 0 );
+                vol_units += uint64_t( 1 ) << ( 3 * ( max_d - c.depth ) );
+            }
+            else
+            {
+                ++n_internal;
+                int nchild = 0;
+                for ( int oct = 0; oct < 8; ++oct )
+                    nchild += static_cast<int>(
+                        lookup.count( child_key( c.key, oct ) ) );
+                bad_children += ( nchild != 8 );
+            }
+        }
+        long long n_local = n, n_expect = 0;
+        MPI_Allreduce( &n_local, &n_expect, 1, MPI_LONG_LONG, MPI_SUM,
+                       MPI_COMM_WORLD );
+        EXPECT_EQ( bad_children, 0 ) << "draw " << which;
+        EXPECT_EQ( bad_parent, 0 ) << "draw " << which;
+        EXPECT_EQ( vol_units, uint64_t( 1 ) << ( 3 * max_d ) )
+            << "draw " << which;
+        EXPECT_EQ( n_global, n_expect ) << "draw " << which;
+        {
+            auto h_keys = Kokkos::create_mirror_view_and_copy(
+                Kokkos::HostSpace(), on.particle_keys() );
+            EXPECT_EQ( count_particles_in_leaves( cells, h_keys, n ), 0 )
+                << "draw " << which;
+        }
+
+        const double root_hw = on.root_half_width();
+        const auto& root = cells[lookup.at( ROOT_KEY )];
+        std::mt19937 gen( 2024 + which );
+        std::uniform_real_distribution<double> u( -1.0, 1.0 );
+        int missing = 0, outside = 0;
+        for ( int s = 0; s < 10000; ++s )
+        {
+            double p[3];
+            for ( int d = 0; d < 3; ++d )
+                p[d] = root.center[d] + u( gen ) * root_hw;
+            int idx = lookup.at( ROOT_KEY );
+            while ( idx >= 0 && !cells[idx].is_leaf )
+            {
+                const auto& c = cells[idx];
+                const int oct = builder_type::which_octant(
+                    p[0], p[1], p[2], c.center[0], c.center[1], c.center[2] );
+                auto it = lookup.find( child_key( c.key, oct ) );
+                idx = it == lookup.end() ? -1 : it->second;
+            }
+            if ( idx < 0 )
+            {
+                ++missing;
+                continue;
+            }
+            for ( int d = 0; d < 3; ++d )
+                if ( std::abs( p[d] - cells[idx].center[d] ) >
+                     cells[idx].half_width )
+                {
+                    ++outside;
+                    break;
+                }
+        }
+        EXPECT_EQ( missing, 0 ) << "draw " << which;
+        EXPECT_EQ( outside, 0 ) << "draw " << which;
+
+        const RebinResult rb = on.rebin( positions, n );
+        EXPECT_EQ( rb.strays, 0 ) << "draw " << which;
+
+        // ---- Off ----
+        builder_type omitted( MPI_COMM_WORLD, ncrit, max_depth, draw_tol, 0.1,
+                              false, 1 );
+        builder_type off( MPI_COMM_WORLD, ncrit, max_depth, draw_tol, 0.1,
+                          false, 1, false );
+        omitted.build( positions, n );
+        off.build( positions, n );
+        const auto& co = omitted.cells();
+        const auto& cf = off.cells();
+        ASSERT_EQ( co.size(), cf.size() ) << "draw " << which;
+        int differ = 0, off_empty = 0;
+        for ( std::size_t i = 0; i < co.size(); ++i )
+        {
+            differ += !same_cell( co[i], cf[i] );
+            off_empty += ( cf[i].global_count == 0 );
+        }
+        EXPECT_EQ( differ, 0 ) << "draw " << which;
+        EXPECT_EQ( off_empty, 0 ) << "draw " << which;
+        if ( which == 1 )
+            EXPECT_GT( off.balance_stats().cells_added, 0 )
+                << "draw 1: balance refined nothing without complete_octants";
+        auto k_omitted = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace(), omitted.particle_keys() );
+        auto k_off = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace(), off.particle_keys() );
+        int key_differ = 0;
+        for ( int i = 0; i < n; ++i )
+            key_differ += ( k_omitted( i ) != k_off( i ) );
+        EXPECT_EQ( key_differ, 0 ) << "draw " << which;
+
+        if ( rank == 0 )
+            std::printf( "[t5-balance] draw %d np %d: on cells %zu internal %d "
+                         "empty %d added %lld passes %d max_depth %d | off "
+                         "cells %zu added %lld\n",
+                         which, nprocs, cells.size(), n_internal, n_empty,
+                         st.cells_added, st.passes, max_d, cf.size(),
+                         off.balance_stats().cells_added );
+    }
+    std::fflush( stdout );
+}
+
+//---------------------------------------------------------------------------//
+// T4 of tasks/cheap-maintain.md: TreeBuilder::rebin.
+//---------------------------------------------------------------------------//
+namespace RebinTest
+{
+using CompleteOctantsTest::builder_type;
+using TreeBuilderTest::AoSoA_ht;
+using TreeBuilderTest::AoSoA_t;
+
+// A host descent of every local particle over the cell list by
+// which_octant, independent of rebin()'s device tables. keys holds each
+// particle's leaf key (ROOT_KEY for a stray); counts and strays are
+// all-reduced; max_leaf is the largest leaf count.
+struct BruteForce
+{
+    std::vector<MortonKey> keys;
+    std::vector<int> counts;
+    long long strays = 0;
+    int max_leaf = 0;
+};
+
+BruteForce brute_force( const std::vector<CellInfo>& cells,
+                        const AoSoA_t& particles, int n )
+{
+    std::unordered_map<MortonKey, int> lookup;
+    for ( int i = 0; i < static_cast<int>( cells.size() ); ++i )
+        lookup[cells[i].key] = i;
+    AoSoA_ht h( "h_particles", n );
+    Cabana::deep_copy( h, particles );
+    auto p = Cabana::slice<TreeBuilderTest::Position>( h );
+
+    BruteForce bf;
+    bf.keys.assign( n, ROOT_KEY );
+    std::vector<int> local( cells.size(), 0 );
+    long long local_strays = 0;
+    const auto root_it = lookup.find( ROOT_KEY );
+    for ( int i = 0; i < n; ++i )
+    {
+        const double x[3] = { p( i, 0 ), p( i, 1 ), p( i, 2 ) };
+        int idx = root_it == lookup.end() ? -1 : root_it->second;
+        if ( idx >= 0 )
+        {
+            const auto& r = cells[idx];
+            for ( int d = 0; d < 3; ++d )
+                if ( x[d] < r.center[d] - r.half_width ||
+                     x[d] > r.center[d] + r.half_width )
+                    idx = -1;
+        }
+        while ( idx >= 0 && !cells[idx].is_leaf )
+        {
+            const auto& c = cells[idx];
+            const int oct = builder_type::which_octant(
+                x[0], x[1], x[2], c.center[0], c.center[1], c.center[2] );
+            auto it = lookup.find( child_key( c.key, oct ) );
+            idx = it == lookup.end() ? -1 : it->second;
+        }
+        if ( idx < 0 )
+        {
+            ++local_strays;
+            continue;
+        }
+        bf.keys[i] = cells[idx].key;
+        ++local[idx];
+    }
+    bf.counts.resize( cells.size() );
+    MPI_Allreduce( local.data(), bf.counts.data(),
+                   static_cast<int>( cells.size() ), MPI_INT, MPI_SUM,
+                   MPI_COMM_WORLD );
+    MPI_Allreduce( &local_strays, &bf.strays, 1, MPI_LONG_LONG, MPI_SUM,
+                   MPI_COMM_WORLD );
+    for ( std::size_t c = 0; c < cells.size(); ++c )
+        if ( cells[c].is_leaf )
+            bf.max_leaf = std::max( bf.max_leaf, bf.counts[c] );
+    return bf;
+}
+
+// Leaves whose global_count differs from the brute-force count, and local
+// particles whose key differs from the brute-force key.
+void compare_to_brute_force( const builder_type& b, const BruteForce& bf,
+                             int n, int& count_differ, int& key_differ )
+{
+    const auto& cells = b.cells();
+    count_differ = 0;
+    for ( std::size_t c = 0; c < cells.size(); ++c )
+        if ( cells[c].is_leaf )
+            count_differ += ( cells[c].global_count != bf.counts[c] );
+    Kokkos::View<MortonKey*, Kokkos::HostSpace> keys( "rebin_keys", n );
+    Kokkos::deep_copy( keys, b.particle_keys() );
+    key_differ = 0;
+    for ( int i = 0; i < n; ++i )
+        key_differ += ( keys( i ) != bf.keys[i] );
+}
+
+// Move every local particle by dist in a direction drawn per particle.
+void displace_by( AoSoA_t& particles, int n, double dist, unsigned seed )
+{
+    AoSoA_ht h( "h_particles", n );
+    Cabana::deep_copy( h, particles );
+    auto p = Cabana::slice<TreeBuilderTest::Position>( h );
+    std::mt19937 gen( seed );
+    std::normal_distribution<double> g( 0.0, 1.0 );
+    for ( int i = 0; i < n; ++i )
+    {
+        double v[3] = { g( gen ), g( gen ), g( gen ) };
+        const double norm =
+            std::sqrt( v[0] * v[0] + v[1] * v[1] + v[2] * v[2] );
+        for ( int d = 0; d < 3; ++d )
+            p( i, d ) += dist * v[d] / norm;
+    }
+    Cabana::deep_copy( particles, h );
+}
+
+int sum_over_ranks( int v )
+{
+    int s = 0;
+    MPI_Allreduce( &v, &s, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD );
+    return s;
+}
+} // namespace RebinTest
+
+// Unmoved: rebin() on the positions build() saw reproduces build()'s
+// particle keys element for element and every cell's global_count, with no
+// strays and build()'s largest leaf count, with and without complete octants.
+void testRebinUnmoved()
+{
+    using namespace TreeBuilderTest;
+    using namespace CompleteOctantsTest;
+    using namespace RebinTest;
+
+    int rank, nprocs;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+
+    for ( int which = 0; which < 2; ++which )
+        for ( int complete = 0; complete < 2; ++complete )
+        {
+            AoSoA_t particles( "particles", 0 );
+            const int n = draw( which, particles, rank, nprocs );
+            auto positions = Cabana::slice<Position>( particles );
+
+            builder_type b( MPI_COMM_WORLD, draw_ncrit( which ), 10, draw_tol,
+                            0.1, false, TREE_BALANCE_OFF, complete == 1 );
+            b.build( positions, n );
+            const std::vector<CellInfo> built = b.cells();
+            Kokkos::View<MortonKey*, Kokkos::HostSpace> built_keys(
+                "built_keys", n );
+            Kokkos::deep_copy( built_keys, b.particle_keys() );
+            int build_max = 0;
+            for ( const auto& c : built )
+                if ( c.is_leaf )
+                    build_max = std::max( build_max, c.global_count );
+
+            const RebinResult r = b.rebin( positions, n );
+
+            const auto& cells = b.cells();
+            ASSERT_EQ( cells.size(), built.size() );
+            int cell_differ = 0;
+            for ( std::size_t c = 0; c < cells.size(); ++c )
+                cell_differ += cells[c].key != built[c].key ||
+                               cells[c].global_count != built[c].global_count;
+            ASSERT_EQ( static_cast<int>( b.particle_keys().extent( 0 ) ), n );
+            Kokkos::View<MortonKey*, Kokkos::HostSpace> keys( "keys", n );
+            Kokkos::deep_copy( keys, b.particle_keys() );
+            int key_differ = 0;
+            for ( int i = 0; i < n; ++i )
+                key_differ += ( keys( i ) != built_keys( i ) );
+
+            const BruteForce bf = brute_force( cells, particles, n );
+
+            EXPECT_EQ( key_differ, 0 ) << "draw " << which << " complete "
+                                       << complete;
+            EXPECT_EQ( cell_differ, 0 ) << "draw " << which << " complete "
+                                        << complete;
+            EXPECT_EQ( r.strays, 0 ) << "draw " << which << " complete "
+                                     << complete;
+            EXPECT_EQ( r.max_leaf_count, build_max )
+                << "draw " << which << " complete " << complete;
+            EXPECT_EQ( r.max_leaf_count, bf.max_leaf )
+                << "draw " << which << " complete " << complete;
+
+            const int key_differ_g = sum_over_ranks( key_differ );
+            const int cell_differ_g = sum_over_ranks( cell_differ );
+            if ( rank == 0 )
+                std::printf( "[t4-rebin] unmoved draw %d complete %d np %d: "
+                             "cells %zu strays %lld max_leaf_count %d "
+                             "build_max %d brute_max %d key_differ %d "
+                             "cell_differ %d\n",
+                             which, complete, nprocs, cells.size(), r.strays,
+                             r.max_leaf_count, build_max, bf.max_leaf,
+                             key_differ_g, cell_differ_g );
+        }
+    std::fflush( stdout );
+}
+
+// Displaced, with complete octants: every particle moves by 0.1 of the
+// finest leaf's width in a per-particle direction. No particle strays, and
+// rebin() agrees with a host brute-force descent on every key, every leaf
+// count and the largest leaf count.
+void testRebinDisplaced()
+{
+    using namespace TreeBuilderTest;
+    using namespace CompleteOctantsTest;
+    using namespace RebinTest;
+
+    int rank, nprocs;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+
+    for ( int which = 0; which < 2; ++which )
+    {
+        AoSoA_t particles( "particles", 0 );
+        const int n = draw( which, particles, rank, nprocs );
+        auto positions = Cabana::slice<Position>( particles );
+
+        builder_type b( MPI_COMM_WORLD, draw_ncrit( which ), 10, draw_tol, 0.1,
+                        false, TREE_BALANCE_OFF, true );
+        b.build( positions, n );
+        Kokkos::View<MortonKey*, Kokkos::HostSpace> built_keys( "built_keys",
+                                                                n );
+        Kokkos::deep_copy( built_keys, b.particle_keys() );
+        double finest = b.root_half_width() * 2.0;
+        for ( const auto& c : b.cells() )
+            if ( c.is_leaf )
+                finest = std::min( finest, 2.0 * c.half_width );
+
+        displace_by( particles, n, 0.1 * finest,
+                     4242u + 7919u * static_cast<unsigned>( rank ) +
+                         static_cast<unsigned>( which ) );
+        positions = Cabana::slice<Position>( particles );
+
+        const RebinResult r = b.rebin( positions, n );
+        const BruteForce bf = brute_force( b.cells(), particles, n );
+        int count_differ = 0, key_differ = 0;
+        compare_to_brute_force( b, bf, n, count_differ, key_differ );
+
+        Kokkos::View<MortonKey*, Kokkos::HostSpace> keys( "keys", n );
+        Kokkos::deep_copy( keys, b.particle_keys() );
+        int changed_leaf = 0;
+        for ( int i = 0; i < n; ++i )
+            changed_leaf += ( keys( i ) != built_keys( i ) );
+
+        long long n_local = n, n_global = 0;
+        MPI_Allreduce( &n_local, &n_global, 1, MPI_LONG_LONG, MPI_SUM,
+                       MPI_COMM_WORLD );
+        const auto& root = b.cells().front();
+
+        EXPECT_EQ( r.strays, 0 ) << "draw " << which;
+        EXPECT_EQ( bf.strays, 0 ) << "draw " << which;
+        EXPECT_EQ( r.max_leaf_count, bf.max_leaf ) << "draw " << which;
+        EXPECT_EQ( count_differ, 0 ) << "draw " << which;
+        EXPECT_EQ( key_differ, 0 ) << "draw " << which;
+        EXPECT_EQ( root.key, ROOT_KEY );
+        EXPECT_EQ( static_cast<long long>( root.global_count ), n_global )
+            << "draw " << which;
+
+        const int changed_leaf_g = sum_over_ranks( changed_leaf );
+        if ( rank == 0 )
+            std::printf( "[t4-rebin] displaced draw %d complete 1 np %d: "
+                         "dist %.3e changed_leaf %d strays %lld "
+                         "max_leaf_count %d brute_max %d\n",
+                         which, nprocs, 0.1 * finest, changed_leaf_g, r.strays,
+                         r.max_leaf_count, bf.max_leaf );
+    }
+    std::fflush( stdout );
+}
+
+// The failure direction, without complete octants: every rank moves its
+// local particle 0 to the centre of the missing child of the first internal
+// cell (in key order) that has one. Exactly those nprocs particles stray,
+// their keys are ROOT_KEY, and the rest match the brute-force descent.
+void testRebinStrays()
+{
+    using namespace TreeBuilderTest;
+    using namespace CompleteOctantsTest;
+    using namespace RebinTest;
+
+    int rank, nprocs;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+
+    for ( int which = 0; which < 2; ++which )
+    {
+        AoSoA_t particles( "particles", 0 );
+        const int n = draw( which, particles, rank, nprocs );
+        ASSERT_GT( n, 0 );
+        auto positions = Cabana::slice<Position>( particles );
+
+        builder_type b( MPI_COMM_WORLD, draw_ncrit( which ), 10, draw_tol, 0.1,
+                        false, TREE_BALANCE_OFF, false );
+        b.build( positions, n );
+        const auto& cells = b.cells();
+
+        std::unordered_map<MortonKey, int> lookup;
+        for ( int i = 0; i < static_cast<int>( cells.size() ); ++i )
+            lookup[cells[i].key] = i;
+        int parent = -1, missing_oct = -1;
+        for ( int i = 0; i < static_cast<int>( cells.size() ) && parent < 0;
+              ++i )
+        {
+            if ( cells[i].is_leaf )
+                continue;
+            for ( int oct = 0; oct < 8; ++oct )
+                if ( !lookup.count( child_key( cells[i].key, oct ) ) )
+                {
+                    parent = i;
+                    missing_oct = oct;
+                    break;
+                }
+        }
+        ASSERT_GE( parent, 0 ) << "draw " << which << ": no pruned octant";
+
+        double target[3];
+        const auto& pc = cells[parent];
+        builder_type::child_center( pc.center[0], pc.center[1], pc.center[2],
+                                    pc.half_width, missing_oct, target[0],
+                                    target[1], target[2] );
+        {
+            AoSoA_ht h( "h_particles", n );
+            Cabana::deep_copy( h, particles );
+            auto p = Cabana::slice<Position>( h );
+            for ( int d = 0; d < 3; ++d )
+                p( 0, d ) = target[d];
+            Cabana::deep_copy( particles, h );
+        }
+        positions = Cabana::slice<Position>( particles );
+
+        const RebinResult r = b.rebin( positions, n );
+        const BruteForce bf = brute_force( b.cells(), particles, n );
+        int count_differ = 0, key_differ = 0;
+        compare_to_brute_force( b, bf, n, count_differ, key_differ );
+        Kokkos::View<MortonKey*, Kokkos::HostSpace> keys( "keys", n );
+        Kokkos::deep_copy( keys, b.particle_keys() );
+
+        EXPECT_EQ( r.strays, static_cast<long long>( nprocs ) )
+            << "draw " << which;
+        EXPECT_EQ( bf.strays, static_cast<long long>( nprocs ) )
+            << "draw " << which;
+        EXPECT_EQ( keys( 0 ), ROOT_KEY ) << "draw " << which;
+        EXPECT_EQ( r.max_leaf_count, bf.max_leaf ) << "draw " << which;
+        EXPECT_EQ( count_differ, 0 ) << "draw " << which;
+        EXPECT_EQ( key_differ, 0 ) << "draw " << which;
+
+        if ( rank == 0 )
+            std::printf( "[t4-rebin] strays draw %d complete 0 np %d: "
+                         "pruned child %llu strays %lld max_leaf_count %d "
+                         "brute_max %d\n",
+                         which, nprocs,
+                         static_cast<unsigned long long>(
+                             child_key( pc.key, missing_oct ) ),
+                         r.strays, r.max_leaf_count, bf.max_leaf );
+    }
+    std::fflush( stdout );
+}
+
+//---------------------------------------------------------------------------//
 // RUN TESTS
 //---------------------------------------------------------------------------//
 
@@ -631,6 +1427,18 @@ TEST( TreeBuilder, balancePassBoundAndDepthReport ) { testBalancePassBoundAndDep
 TEST( TreeBuilder, depthHeadroom ) { testDepthHeadroom(); }
 
 TEST( TreeBuilder, mortonDepthLimit ) { testMortonDepthLimit(); }
+
+TEST( TreeBuilder, completeOctantsTile ) { testCompleteOctantsTile(); }
+
+TEST( TreeBuilder, completeOctantsOffDirection ) { testCompleteOctantsOffDirection(); }
+
+TEST( TreeBuilder, completeOctantsBalance ) { testCompleteOctantsBalance(); }
+
+TEST( TreeBuilder, rebinUnmoved ) { testRebinUnmoved(); }
+
+TEST( TreeBuilder, rebinDisplaced ) { testRebinDisplaced(); }
+
+TEST( TreeBuilder, rebinStrays ) { testRebinStrays(); }
 
 //---------------------------------------------------------------------------//
 

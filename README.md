@@ -51,7 +51,7 @@ Canopy::Solver<...> solver( MPI_Comm comm, const Canopy::FmmConfig& cfg );
 | `xmin_tol`, `xmax_tol` | Padding fractions on the low / high `x` face of the root bounding box | `0.0` |
 | `ymin_tol`, `ymax_tol` | Padding fractions on the low / high `y` face | `0.0` |
 | `zmin_tol`, `zmax_tol` | Padding fractions on the low / high `z` face | `0.0` |
-| `ncrit_tol` | Admissibility tolerance on `ncrit` during tree adaptation | `0.1` |
+| `ncrit_tol` | Coarsening hysteresis of `TreeBuilder::update()`; not read by `Solver` | `0.1` |
 | `replication_depth` | Depth to which ghost cells are replicated | `1` |
 | `imbalance_tolerance` | Load-balance threshold | `0.05` |
 | `mac_theta` | Multipole acceptance criterion | `0.5` |
@@ -60,9 +60,14 @@ Canopy::Solver<...> solver( MPI_Comm comm, const Canopy::FmmConfig& cfg );
 | `m2l_op_table_byte_budget` | Per-rank memory budget, in bytes, for the hashed M2L operator table. Pairs beyond the cap it implies fall back to the per-pair M2L translation | `2 GB` |
 | `quantize_root_half_width` | Round the root cell's half-width up to the next power of two at every tree build, keeping its centre. A rebuild whose bounding box drifts within one octave then keeps the M2L operator cache of a level-keyed basis (`CartesianTaylorBasis`) instead of rebuilding it. Moves the cell set for every basis: the root cell is up to 2x wider than the bounding box, which can add one level at the top of the tree. | `false` |
 | `device_op_table_assembly` | Assemble each tree's M2L operator table on the device: the operator cache keeps a device copy, only newly built columns are uploaded, and the table is gathered by column index. Off copies every column into a host mirror and uploads the whole table at every interaction-list build. The table is bit-identical either way, so this selects cost only. On a host backend "on" gathers straight from the host cache. | `true` |
-| `indexed_comm_plan` | Build the communication plan through per-cell index arrays (children, owner, subtree relevance) instead of a hash lookup at every step of its dual-tree traversal, and group and de-duplicate the traversal's emissions once afterwards instead of inserting each send, receive and ghost into a `std::set`. The plan is identical either way, so this selects cost only. The plan is rebuilt at every rebalance, which `auto_maintain` chooses whenever any cell key changed. | `true` |
+| `indexed_comm_plan` | Build the communication plan through per-cell index arrays (children, owner, subtree relevance) instead of a hash lookup at every step of its dual-tree traversal, and group and de-duplicate the traversal's emissions once afterwards instead of inserting each send, receive and ghost into a `std::set`. The plan is identical either way, so this selects cost only. The plan is rebuilt at every rebalance, which `auto_maintain` under `ExactTopology` chooses whenever any cell key changed. | `true` |
 | `dense_key_classify` | De-duplicate the interaction list's canonical M2L keys (stage 3 of `build_interaction_list_device`) through one dense table with a slot per key the range guards admit, claimed by each pair in first-occurrence order, instead of a `std::unordered_map` per host thread merged afterwards. Both admit keys in the same order, so the operator columns, every pair's `op_idx` and the fallback pairs are identical either way; this selects cost only. The table has $(L \cdot D) \cdot 65^3$ four-byte slots, where $L$ is `max_depth + 1` if the basis keeps the level (`key_needs_level`) and 1 otherwise, and $D$ is $2 \cdot$ `m2l_key_dd_max` $+ 1$ if it keeps `dd` and 1 otherwise: 3.0 M slots for `CartesianTaylorBasis` at `max_depth` 10, 3.6 M for `LaplaceKernel`. | `true` |
-| `tree_balance_max_level_delta` | Balance the tree at the end of every tree build: refine any leaf more than this many levels shallower than a leaf it touches (by a face, an edge or a corner), to a fixed point. In levels, `>= 1`; `1` is the 2:1 balance, and a value below `1` throws. Refinement creates only occupied children, so every cell stays occupied. Moves the cell set for every basis, at a cost in cells that depends on the distribution (1.10-1.28x on the two-scale test fixture at `1`). Off by default because it does not pay there: at `1` it also raises the M2L pairs refused to the per-pair fallback 1.6-3.5x (362-556 more per run), each about 12x a table pair's cost on SERIAL and 52-109x on HIP. `TreeBuilder::update()` does not balance. | `TREE_BALANCE_OFF` (off) |
+| `tree_balance_max_level_delta` | Balance the tree at the end of every tree build: refine any leaf more than this many levels shallower than a leaf it touches (by a face, an edge or a corner), to a fixed point. In levels, `>= 1`; `1` is the 2:1 balance, and a value below `1` throws. Refinement creates only occupied children, so every cell stays occupied, unless `complete_octants` is set; balancing then keeps complete octants, and every leaf it refines gets all eight children, an empty one as a leaf with zero particles. Moves the cell set for every basis, at a cost in cells that depends on the distribution (1.10-1.28x on the two-scale test fixture at `1`). Off by default because it does not pay there: at `1` it also raises the M2L pairs refused to the per-pair fallback 1.6-3.5x (362-556 more per run), each about 12x a table pair's cost on SERIAL and 52-109x on HIP. `TreeBuilder::update()` does not balance. | `TREE_BALANCE_OFF` (off) |
+| `complete_octants` | Emit all eight children of every split cell at every tree build. An empty child is a leaf with zero particles, and is never split further. A particle that moves anywhere inside the root box then still lands in an existing leaf. Empty leaves have zero multipoles, so they change no field value; they only add M2L and P2P pairs (1.75x the leaves on the recorded deforming-sheet trajectory); `empty_leaf_pairs` drops most of those pairs. Required by `maintain_policy = AdmissibleTopology` and by `empty_leaf_pairs = NearOccupied`. | `false` |
+| `maintain_policy` | How `auto_maintain()` decides whether the current tree can be kept: `MaintainPolicy::ExactTopology` (keep it only if a fresh build gives the same cell keys) or `MaintainPolicy::AdmissibleTopology` (keep it while it is admissible; see "Between timesteps" under Typical Usage Pattern). `AdmissibleTopology` without `complete_octants` throws `std::invalid_argument` from the `Solver` constructor. | `ExactTopology` |
+| `max_leaf_occupancy_factor` | `AdmissibleTopology`: a kept tree is rebalanced once its largest leaf holds more than this times `ncrit` particles. Dimensionless, `> 1`; otherwise the `Solver` constructor throws `std::invalid_argument`. | `2.0` |
+| `rebalance_imbalance_tolerance` | `AdmissibleTopology`: a kept tree is rebalanced once, after particles are redistributed to the current owners, max over ranks of local particle count ÷ mean − 1 exceeds this. Dimensionless, `>= 0`; a negative value throws `std::invalid_argument` from the `Solver` constructor. | `0.10` |
+| `empty_leaf_pairs` | Which pairs naming an empty leaf the communication plan keeps. `EmptyLeafPairs::All` keeps every pair. `EmptyLeafPairs::NearOccupied` computes a live set at each plan build: the occupied leaves, the empty leaves touching an occupied leaf (by a face, an edge or a corner), and every internal cell with a live child. No M2L or P2P pair names a cell outside it, so those pairs are never classified, evaluated or exchanged; the field is unchanged, since an empty leaf contributes zero. The plan then depends on which leaves were occupied at its build: every path that reuses it (`migrate()` and `auto_maintain`'s Migrate under either policy) first checks that no occupied leaf is outside the live set, and otherwise rebalances with reason `OutsideLiveSet`. `NearOccupied` without `complete_octants` throws `std::invalid_argument` from the `Solver` constructor. | `All` |
 
 The multipole far-field is built from the **unsoftened** `1/r` Laplace kernel, so
 it is only accurate where the Plummer `softening` is negligible (separation
@@ -134,6 +139,60 @@ If you are unsure which applies, use `auto_maintain()`, which selects the cheape
 auto action = solver.auto_maintain<0, 1>(particles);
 // action is one of: MaintenanceAction::Migrate, Rebalance, or Rebuild
 ```
+
+Under either `FmmConfig::maintain_policy`, a particle outside the bounding box
+gives `Rebuild`. Then:
+
+- `MaintainPolicy::ExactTopology` (default) builds a fresh tree from the
+  current positions. If its cell-key set differs from the current one, or an
+  occupied leaf is outside the communication plan's live set
+  (`empty_leaf_pairs`), the result is `Rebalance` (repartition, communication
+  plan, sweep setups); otherwise `Migrate` (redistribute; the communication plan and the device
+  interaction list are reused).
+- `MaintainPolicy::AdmissibleTopology` keeps the current tree and builds
+  nothing while the tree stays admissible. It bins every particle into the
+  existing cells on the device (`TreeBuilder::rebin`). A particle that
+  reaches no leaf (a stray), or a leaf holding more than
+  `max_leaf_occupancy_factor × ncrit` particles, gives `Rebalance`, as does
+  an occupied leaf outside the communication plan's live set
+  (`empty_leaf_pairs`). Otherwise it redistributes the particles to the leaves' current owners; a per-rank
+  imbalance above `rebalance_imbalance_tolerance` gives `Rebalance`.
+  Otherwise the result is `Migrate`: sort by leaf and the sweep setups, with
+  the communication plan and the device interaction list kept. A `Rebalance`
+  here is a fresh build followed by ExactTopology's `Rebalance` path. With
+  `complete_octants`, which this policy requires, a particle inside the root
+  box always reaches a leaf, so `ncrit` is a build-time target: a kept leaf
+  may hold up to `max_leaf_occupancy_factor × ncrit` particles.
+
+The defaults are `ExactTopology`, `complete_octants = false` and
+`EmptyLeafPairs::All`, chosen by measurement on a recorded deforming-sheet
+trajectory (483,074 particles, 12 evaluations, `examples/06_maintain_replay`).
+There, `AdmissibleTopology` with `complete_octants` and `NearOccupied` keeps
+the tree at all 12 evaluations, where `ExactTopology` rebalances at every
+one, and its gradient is within 6.0e-3 of `ExactTopology`'s (largest
+per-particle difference over largest per-particle magnitude). But the empty
+leaves of the complete tree add M2L and P2P pairs and sweep-setup work to
+every evaluation. The median evaluation (maintain + solve) is 1735 ms
+against 1578 ms on one rank, and 689 ms against 706 ms on four ranks of one
+node. Admissible maintenance therefore pays off only at the higher rank
+count, so it is opt-in.
+
+`solver.last_maintenance()` returns a `MaintenanceReport` describing the last
+`setup()`, `migrate()`, `rebalance()`, `rebuild()` or `auto_maintain()`. It is
+identical on every rank. Building it costs one `MPI_Allreduce` of the local
+particle count per call.
+
+| Field | Meaning |
+|---|---|
+| `action` | The path taken (`setup()` and `rebuild()` report `Rebuild`) |
+| `reason` | `MaintenanceReport::Reason`: `KeysChanged` (a fresh build's cell keys differ; `ExactTopology`), `Escaped` (a particle left the root box), `Strays`, `LeafOccupancy` or `RankImbalance` (the admissibility check a kept tree failed; `AdmissibleTopology`), `OutsideLiveSet` (an occupied leaf is outside the live set of the communication plan the call would reuse; `migrate()` and either policy, with `empty_leaf_pairs = NearOccupied`), or `None` (the caller chose the path, or `auto_maintain` took Migrate) |
+| `keys_changed` | Size of the symmetric difference of the cell-key sets before and after a fresh build, from `auto_maintain` under `ExactTopology` and from `migrate()`; −1 from paths that compare no key sets, including every `AdmissibleTopology` path |
+| `strays` | Particles that reached no leaf of the kept tree, from `auto_maintain` under `AdmissibleTopology` (except on `Rebuild`); −1 elsewhere (not computed) |
+| `max_leaf_count` | Largest leaf global particle count in the resulting tree |
+| `rank_imbalance` | max over ranks of local particle count ÷ mean − 1, after the call |
+| `num_cells`, `num_leaves`, `num_empty_leaves` | Cell and leaf counts of the resulting tree; `num_empty_leaves` is 0 unless `complete_octants` is set |
+| `occupied_outside_live` | Occupied leaves outside the live set of the communication plan the call would reuse, from `migrate()` and `auto_maintain` when they check a plan for reuse; −1 when the call checked none. 0 under `EmptyLeafPairs::All` |
+| `num_pruned_leaves` | Leaves outside the live set of the communication plan in force after the call; 0 under `EmptyLeafPairs::All` |
 
 ### Minimal End-to-End Example
 
@@ -310,6 +369,61 @@ scaling_breakdown[_ct] -N n_total [-l label] [-s steps=5] [-r reps=3] [-w warmup
 warm-ups only). Job scripts and the log parser are in
 [scripts/tuolumne/scaling/](scripts/tuolumne/scaling/); the plotting scripts and
 the phase-breakdown figures are in [figures/](figures/README.md).
+
+[examples/06_maintain_replay](examples/06_maintain_replay/maintain_replay.cpp)
+(built only in a profiling build) replays a recorded particle trajectory, a
+directory of `positions_<level>.f64` files (little-endian float64, row-major
+N × 3, row i the same particle in every file), through `auto_maintain()` +
+`solve()`. The first level is `setup()` + `solve()`; each later level sets the
+positions from its file by global row and runs one `auto_maintain()` + `solve()`.
+The basis is `CartesianTaylorBasis`, order 3 (a compile-time constant), three
+charge components fixed by row from `mt19937(1234)`, U[−1, 1]. Per evaluation
+rank 0 prints a `REPLAY level=… action=… reason=… keys_changed=… strays=…
+max_leaf=… imbalance=… cells=… leaves=… empty_leaves=… ilist_builds=…
+m2l_pairs=… p2p_pairs=… m2l_fallback=… fb_range=… fb_cap=… outside_live=…
+pruned_leaves=…` line from `last_maintenance()` (the pair counts are the
+communication plan's directed M2L interaction-list and P2P neighbour-list
+entries, self pairs included, summed over ranks; `m2l_fallback` is the M2L
+pairs the last interaction-list build sent to the per-pair fallback, split by
+reason into `fb_range` (range guard) and `fb_cap` (count cap), summed over
+ranks; `outside_live` and `pruned_leaves` are the report's
+`occupied_outside_live` and `num_pruned_leaves`), and `CANOPY_TIMER` lines as `scaling_breakdown` does;
+at the end, `REPLAY_MEDIAN` lines give each key's median over the evaluations.
+The defaults are the configuration the recorded deforming-sheet trajectory
+was measured with:
+
+```
+maintain_replay [--ncrit 64] [--max-depth 10] [--mac-theta 0.3] [--bbox-tol 0.1]
+                [--quantize-root 0|1 (1)] [--complete-octants 0|1 (0)]
+                [--maintain-policy exact|admissible (exact)]
+                [--max-leaf-occupancy-factor 2.0]
+                [--rebalance-imbalance-tolerance 0.10]
+                [--empty-leaf-pairs all|near-occupied (all)]
+                [--replication-depth 3]
+                [--imbalance-tolerance 0.10] [--softening 0.04]
+                [--near-softening-factor 0] [--m2l-op-count-cap 262144]
+                [--label run]
+                [--gradient-out-level L [--gradient-out FILE]
+                                        [--gradient-ref FILE]] <dir>
+```
+
+`--bbox-tol` sets all six bounding-box tolerances. Tree balancing is off.
+`--gradient-out-level L` names a level; after its solve, outside the timed
+calls, rank 0 gathers `gradient()` by row. `--gradient-out FILE` writes it to
+`FILE`: N rows, each the particle's 9 (component, dimension) entries as
+float64, rows in file-row order, and prints `REPLAY_GRADIENT_OUT`.
+`--gradient-ref FILE` compares it with such a file and prints `REPLAY_FIELD
+level=… max_abs_diff=… field_scale=… rel=…`: `field_scale` is the largest
+per-particle 2-norm of `FILE`'s entries, `max_abs_diff` the largest
+per-particle 2-norm of the difference, and `rel` their ratio. The job script is
+[scripts/tuolumne/run_maintain_replay.flux](scripts/tuolumne/run_maintain_replay.flux);
+[scripts/tuolumne/run_maintain_replay_live.flux](scripts/tuolumne/run_maintain_replay_live.flux)
+runs `dense/` with and without `--empty-leaf-pairs near-occupied`;
+[scripts/tuolumne/run_maintain_replay_t6.flux](scripts/tuolumne/run_maintain_replay_t6.flux)
+runs the default and the admissible configuration at np 1 and 4 with the
+level-2013 gradient comparison, and
+[scripts/tuolumne/run_maintain_replay_t6_np16.flux](scripts/tuolumne/run_maintain_replay_t6_np16.flux)
+the admissible one at np 16 on 4 nodes.
 
 ## Algorithm and Design Documentation
 
@@ -669,6 +783,146 @@ communication. Add an `m2m_comm` timer around the coalesced exchange, matching
 `m2l_comm`, so the comm and host parts can be told apart and optimized
 separately.
 
+### Skip empty live cells in the M2L and P2P kernels
+
+With `complete_octants` on, the empty leaves stay in the M2L and P2P pair
+lists unless `empty_leaf_pairs = NearOccupied` drops them, and `NearOccupied`
+keeps every empty leaf touching an occupied one. On the recorded
+deforming-sheet trajectory (`examples/06_maintain_replay`, `dense/`) it drops
+the pairs of only 163 of about 14,180 empty leaves. The rest contribute exact
+zeros but cost kernel time: under `AdmissibleTopology` the median
+`m2l_kernel` is 704 ms against 92 ms on the tree without empty leaves at np 1
+(179 ms against 26 ms at np 4), and `p2p_total` 475 ms against 371 ms
+(`tasks/cheap-maintain-progress-log.md`, `## T6`). Filtering empty sources out
+of the device CSR, or an occupancy mask the kernels test before a pair's work,
+would remove that cost without changing the plan. With the next entry, this
+is what keeps `AdmissibleTopology` slower than `ExactTopology` at np 1 and so
+off by default.
+
+### Cheaper sweep setups on a kept complete-octant tree
+
+On `AdmissibleTopology`'s kept path, the upward, downward and P2P setups
+(`maint_sweep_setup`) run over the complete tree at every evaluation. They are
+the largest maintenance cost there: 537 ms at np 1 and 126 ms at np 4, against
+130 ms and 38 ms under `ExactTopology` on the tree without empty leaves
+(same measurement as above). The kept path keeps the communication plan and
+the device interaction list, so most of what the setups derive from the tree
+is unchanged; only the particle-dependent parts need redoing. Restricting the
+setups to those parts, or skipping work for empty cells, would cut the cost of
+every kept evaluation.
+
+### Build the rebin mirrors only when `rebin` needs them
+
+`TreeBuilder::build()` ends with `build_rebin_mirrors()`
+(`src/Canopy_TreeBuilder.hpp`) under every `maintain_policy`: five device View
+allocations and a host child lookup over all cells. Only `AdmissibleTopology`
+calls `rebin`, yet `ExactTopology` pays it twice per evaluation (the
+comparison build and the rebuild). Building the mirrors on the first `rebin`
+after a `build()` removes the cost from the default path. Not measured. If the
+next entry is done, the default path calls `rebin` too and this one is moot.
+
+### Replace the second tree build of a maintenance call with `rebin`
+
+Every `ExactTopology` maintenance call builds the tree twice: the comparison
+build (`maint_compare_build`), then `_builder.build()` again after
+`repartition` (`Solver::_finish_topology_change`) or `redistribute`
+(`Solver::_finish_topology_stable`), only to recompute the keys of particles
+that changed rank. Moving particles between ranks changes neither the global
+particle set nor the bounding box, so the second build reproduces the cell list
+it already has, at one `MPI_Allreduce` per octree level plus host cell-list
+assembly. `TreeBuilder::rebin` bins particles into the existing cells with one
+count reduction, and `rebinUnmoved` checks that it gives the build's keys.
+`builder_build` is 19.5 / 11.2 / 10.4 / 11.5 / 11.9 ms per evaluation at np
+1 / 4 / 16 / 32 / 64 on the recorded deforming-sheet trajectory
+(`tasks/cheap-maintain.md`, Background), every evaluation a Rebalance.
+
+### Rebuild the communication plan incrementally, or into flat arrays
+
+Under `ExactTopology` any change of cell keys rebuilds the communication plan
+in full, on the host, on every rank (`CommunicationPlan::build`, called from
+`Solver::_finish_topology_change`). It is the largest term of
+`auto_maintain`: on the same trajectory `comm_plan_build` is 483 / 150 / 42 /
+24 / 14 ms per evaluation at np 1 / 4 / 16 / 32 / 64, of 653 ms for the whole
+call at np 1. Its largest part is `commplan_finalize_m2l` (256 ms at np 1),
+which pushes each target's sources into a
+`std::unordered_map<MortonKey, std::vector<…>>` and sorts every list; the
+dual-tree traversal is 126 ms and `commplan_finalize_p2p` 97 ms. Options:
+emit flat index arrays in place of the key-hashed lists, build in parallel or
+on the device, or update the plan for only the cells whose keys changed.
+`AdmissibleTopology` avoids the build on a kept tree, but is off by default.
+
+### Copy only the shared cells' locals around the M2L Allreduce
+
+`DownwardSweep::snapshot_shared_locals_at_depth` and
+`allreduce_shared_locals_at_depth` run at every depth. The snapshot mirrors
+all of `_device_cells` to the host, even when no shared cell sits at that
+depth. Where one does, the snapshot mirrors all of `_locals`, and the
+Allreduce mirrors `_locals` again and copies it back to the device whole, to
+read and write a handful of shared cells. Gathering and scattering the shared
+cells' slices on the device, with the per-depth shared-cell list built once
+per setup, removes $O(n_{cells} \cdot N_t \cdot N_{comps})$ transfers from
+every solve. These are the "Shared-locals snapshot" (`dn_pre_m2l`) and
+"Shared-locals Allreduce host copies" bars that
+[figures/README.md](figures/README.md) finds dominant in weak scaling at
+np 64.
+
+### Recover the M2L kernel time lost behind the basis interface
+
+Moving the fused M2L contraction into `LaplaceKernel::m2l_core` /
+`m2l_post_cell`, with raw-byte team scratch zero-filled byte by byte in
+`DownwardSweep::run_m2l_fused`, made `m2l_kernel` about 18 % slower: summed
+over one np 1 `LaplaceSolve` run, 0.053–0.055 s before against
+0.062–0.068 s after (`tasks/abstract-solver-backend-progress-log.md`, T3,
+"R3"), and 0.070 s at T5. That is about 0.5 % of `solve()`. A word-granular
+zero-fill and raw pointers in place of the unmanaged accumulator views were
+each tried and did not recover it. Finding the cause needs a kernel-level
+profile rather than the 1 ms timers.
+
+### Per-pair launch cost of the HIP M2L kernel
+
+On HIP the fused M2L costs 5.8e-9 s per pair at np 1 and 1.1–1.2e-8 s at
+np 4 (`CartesianTaylorBasis<double, 3>`, θ 0.3, 8640-particle cube, warm
+solve; `tasks/tree-opt-progress-log.md`, C1, `[c1-m2l]`). Each rank's pair
+batch shrinks with np while the fixed cost per launch does not:
+`DownwardSweep::execute()` runs, per depth, a fused launch, the fallback
+launch and a `Kokkos::fence()`, and the warm `m2l_kernel` is only 5.5–12 ms
+per rank. That launch overhead is the cause is inferred, not timed. Fusing
+the depths that need no shared-cell Allreduce between them into one launch,
+or dropping fences between independent launches, would cut it.
+
+### A gradient-only solve
+
+`Solver::solve(particles, bool compute_gradient)` always allocates and zeroes
+the potential, and P2P (`phi[c] += qj * inv_r` in `src/Canopy_P2P.hpp`) and
+both bases' `l2p_evaluate` always accumulate it. A caller that needs only the
+gradient pays for it anyway. Replacing the `bool` with an enum (potential,
+gradient, both) lets each phase skip what is not asked for. This is task C8
+of `tasks/canopy0.md`, not yet implemented. Not measured.
+
+### Per-cell source radius in the MAC
+
+`CommunicationPlan`'s `mac_satisfied` bounds each cell by its cube's
+circumradius, $\sqrt{3}(h_A + h_B)$. On a sheet or another anisotropic
+distribution the particles occupy far less, so pairs that would meet the
+MAC with the true extent $\max_j |y_j - c|$ go to P2P or are refined. A
+per-cell radius computed in the upward sweep accepts more M2L pairs at the
+same accuracy (`tasks/canopy0.md`, F4 and C5 step 5, not yet implemented).
+It interacts with the near-softening floor, should be a `FmmConfig` mode and
+must be measured. A radius that depends on particle positions also makes the
+communication plan depend on them, which works against keeping the plan under
+Migrate and `AdmissibleTopology`.
+
+### Store `m2l_pre_cell`'s result per source cell
+
+`DownwardSweep::run_m2l_fused` calls `KernelType::m2l_pre_cell` once per
+(target, source) pair, inside the target's team, with only team scratch to
+hold the result. The hook exists for a compressed (form $V_\ell^\top M^B$) or
+FFT (forward transform) M2L, whose advantage comes from doing that once per
+source cell. As placed, every target that sees a source redoes it. A
+per-source-cell buffer filled before the pair loop gives such a basis its flop
+advantage. Every shipped basis's `m2l_pre_cell` is a no-op, so nothing pays
+this today (`tasks/abstract-solver-backend-progress-log.md`, T3 and T6).
+
 ## Known Issues
 
 Tracked defects to be addressed in a later session. These are not introduced by
@@ -795,8 +1049,10 @@ f3eL7EPRzEbH). The crash is in
 teardown (`Kokkos::finalize` / `MPI_Finalize`), after all output, so the timing
 data is complete; the job's exit status is not. Not triaged: one suspect is
 GPU-aware MPICH still holding IPC/registration state for device buffers that
-`Kokkos::finalize` has already freed. It was found while adding the driver; it
-is not known whether other multi-node HIP binaries do the same.
+`Kokkos::finalize` has already freed. It was found while adding the driver.
+`examples/06_maintain_replay` at np 16 on 4 nodes does the same: it prints
+`REPLAY_DONE` and then exits with rc 139 (flux job f3po4qi1KLiT, 2026-12-08).
+It is not known whether other multi-node HIP binaries do.
 
 ---
 

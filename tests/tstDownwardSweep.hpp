@@ -171,7 +171,8 @@ void testZeroChargesGiveZeroLocalsAndPotential( int num_particles_per_rank,
 
     DownwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> downward(
         MPI_COMM_WORLD );
-    downward.setup( upward, num_local );
+    downward.setup( upward, num_local,
+        TopologyChange::Changed );
 
     auto potential = downward.allocate_potential( num_local );
     auto gradient = downward.allocate_gradient( num_local );
@@ -262,7 +263,8 @@ void testLocalsAndPotentialNonzeroAfterExecute( int num_particles_per_rank,
 
     DownwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> downward(
         MPI_COMM_WORLD );
-    downward.setup( upward, num_local );
+    downward.setup( upward, num_local,
+        TopologyChange::Changed );
 
     auto potential = downward.allocate_potential( num_local );
     auto gradient = downward.allocate_gradient( num_local );
@@ -362,7 +364,8 @@ void testIdempotentExecution( int num_particles_per_rank, int ncrit,
 
     DownwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> downward(
         MPI_COMM_WORLD );
-    downward.setup( upward, num_local );
+    downward.setup( upward, num_local,
+        TopologyChange::Changed );
 
     // First execute — snapshot locals and potential
     auto potential1 = downward.allocate_potential( num_local );
@@ -502,7 +505,8 @@ void testL2PApproximatesDirectSumSingleRank( int num_sources, int num_targets,
 
     DownwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> downward(
         MPI_COMM_WORLD );
-    downward.setup( upward, num_local );
+    downward.setup( upward, num_local,
+        TopologyChange::Changed );
 
     auto potential = downward.allocate_potential( num_local );
     auto gradient = downward.allocate_gradient( num_local );
@@ -670,7 +674,8 @@ void testL2PApproximatesDirectSumMultiRank( int num_sources, int num_targets,
 
     DownwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> downward(
         MPI_COMM_WORLD );
-    downward.setup( upward, num_local );
+    downward.setup( upward, num_local,
+        TopologyChange::Changed );
 
     auto potential = downward.allocate_potential( num_local );
     auto gradient = downward.allocate_gradient( num_local );
@@ -1021,7 +1026,8 @@ void testL2PApproximatesDirectSumAdaptive( int num_dense_sources,
 
     DownwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> downward(
         MPI_COMM_WORLD );
-    downward.setup( upward, num_local );
+    downward.setup( upward, num_local,
+        TopologyChange::Changed );
 
     auto potential = downward.allocate_potential( num_local );
     auto gradient = downward.allocate_gradient( num_local );
@@ -1238,7 +1244,8 @@ struct CachingFixture
                         Cabana::slice<Position>( particles ), comm_plan );
 
         downward.set_root_half_width( builder.root_half_width() );
-        downward.setup( upward, num_local );
+        downward.setup( upward, num_local,
+            TopologyChange::Changed );
     }
 };
 
@@ -1354,7 +1361,78 @@ void testRebuildsAfterInvalidate()
         EXPECT_NEAR( a, b, 1e-12 * scale );
     }
 }
+
+// setup( ..., TopologyChange::None ) on an unchanged tree keeps the device
+// interaction list (no rebuild) and gives the same potential as
+// setup( ..., TopologyChange::Changed ), which rebuilds it. None also keeps a
+// dirty flag that is already set. The potentials are compared bit for bit on
+// Kokkos::Serial and to 1e-12 relative elsewhere, as the caching tests above.
+template <class TEST_MS, class TEST_ES>
+void testSetupTopologyNoneKeepsList()
+{
+    CachingFixture<TEST_MS, TEST_ES> fix;
+    auto positions = Cabana::slice<Position>( fix.particles );
+
+    double rel_tol = 1e-12;
+#ifdef KOKKOS_ENABLE_SERIAL
+    if ( std::is_same<TEST_ES, Kokkos::Serial>::value )
+        rel_tol = 0.0;
+#endif
+
+    auto solve = [&]()
+    {
+        auto pot = fix.downward.allocate_potential( fix.num_local );
+        auto grad = fix.downward.allocate_gradient( fix.num_local );
+        Kokkos::deep_copy( pot, 0.0 );
+        fix.downward.execute( fix.upward.multipoles(), positions, pot, grad,
+                              false, fix.comm_plan );
+        return Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), pot );
+    };
+    auto expect_same = [&]( const auto& ref, const auto& got,
+                            const char* what )
+    {
+        int n_diff = 0;
+        for ( int p = 0; p < fix.num_local; p++ )
+        {
+            const double a = ref( p, 0 );
+            const double b = got( p, 0 );
+            const double tol = rel_tol * std::max( 1.0, std::abs( a ) );
+            if ( !( std::abs( a - b ) <= tol ) )
+                n_diff++;
+        }
+        EXPECT_EQ( n_diff, 0 ) << what << ": potentials differ from the "
+                                          "first solve's";
+    };
+
+    const auto pot_ref = solve();
+    EXPECT_EQ( fix.downward.interaction_list_build_count(), 1 );
+
+    fix.downward.setup( fix.upward, fix.num_local, TopologyChange::None );
+    const auto pot_none = solve();
+    EXPECT_EQ( fix.downward.interaction_list_build_count(), 1 )
+        << "setup( None ) rebuilt the interaction list";
+    expect_same( pot_ref, pot_none, "None" );
+
+    fix.downward.setup( fix.upward, fix.num_local, TopologyChange::Changed );
+    const auto pot_changed = solve();
+    EXPECT_EQ( fix.downward.interaction_list_build_count(), 2 )
+        << "setup( Changed ) did not rebuild the interaction list";
+    expect_same( pot_ref, pot_changed, "Changed" );
+
+    fix.downward.invalidate_interaction_list();
+    fix.downward.setup( fix.upward, fix.num_local, TopologyChange::None );
+    const auto pot_dirty = solve();
+    EXPECT_EQ( fix.downward.interaction_list_build_count(), 3 )
+        << "setup( None ) cleared a dirty flag";
+    expect_same( pot_ref, pot_dirty, "None after invalidate" );
+}
 } // namespace DownwardSweepTest
+
+TEST( DownwardSweepCaching, setupTopologyNoneKeepsList )
+{
+    DownwardSweepTest::testSetupTopologyNoneKeepsList<TEST_MEMSPACE,
+                                                      TEST_EXECSPACE>();
+}
 
 TEST( DownwardSweepCaching, skipsRebuildWhenClean )
 {
@@ -1432,7 +1510,8 @@ void testDeviceOpTableAssemblyBitwise()
     EXPECT_TRUE( device_path.device_op_table_assembly() );
 
     DS host_path( MPI_COMM_WORLD );
-    host_path.setup( fix.upward, fix.num_local );
+    host_path.setup( fix.upward, fix.num_local,
+        TopologyChange::Changed );
     host_path.set_device_op_table_assembly( false );
 
     auto set_cap = [&]( int cap )
@@ -1593,7 +1672,8 @@ void testDenseKeyClassify( double softening )
     DS hash_path( MPI_COMM_WORLD );
     hash_path.set_m2l_kernel_params( dense_path.m2l_kernel_params() );
     hash_path.set_root_half_width( dense_path.root_half_width() );
-    hash_path.setup( fix.upward, fix.num_local );
+    hash_path.setup( fix.upward, fix.num_local,
+        TopologyChange::Changed );
     hash_path.set_dense_key_classify( false );
 
     auto build_and_compare = [&]( const char* stage )
@@ -1960,7 +2040,8 @@ struct TwoScaleFixture
                         Cabana::slice<Position>( particles ), comm_plan );
 
         downward.invalidate_interaction_list();
-        downward.setup( upward, num_local );
+        downward.setup( upward, num_local,
+            TopologyChange::Changed );
     }
 
     // Run one solve, which is what populates every counter below: the
