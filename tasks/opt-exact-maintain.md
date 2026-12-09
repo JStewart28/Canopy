@@ -112,7 +112,7 @@ calling `rebin`. After O1 every `ExactTopology` maintenance call that reaches
 `_finish_topology_*` reads the mirrors its comparison build made, so on the
 `auto_maintain` path there is nothing left to defer. The one unread set left
 is the first build of `_full_setup` (`Solver.hpp:940-944`), once per
-`setup()`, `rebuild()` or escape. Task V rewrites that entry to that residual
+`setup()`, `rebuild()` or escape. Task V1 rewrites that entry to that residual
 if O1 is kept, and leaves it as it is if O1 is reverted.
 
 ### O2 — presorted, parallel finalize of the indexed plan
@@ -183,9 +183,9 @@ of 5 % (risk R5).
 
 O1, O2 and O3 touch different files (`Canopy_Solver.hpp` plus tests;
 `Canopy_CommunicationPlan.hpp`; `Canopy_TreePartitioner.hpp` and
-`Canopy_Profiling.hpp`) and depend on nothing but O0. One suite run (Vj)
+`Canopy_Profiling.hpp`) and depend on nothing but O0. One suite run (V1j)
 measures all three together; each metric isolates its own optimization because
-no other optimization changes the code under that key. V applies the
+no other optimization changes the code under that key. V1 applies the
 acceptance rule per optimization and reverts any rejected one alone.
 
 ### Overlapping work in sibling clones
@@ -205,7 +205,7 @@ acceptance rule per optimization and reverts any rejected one alone.
 
 | Convention | Why | Check |
 |---|---|---|
-| Each optimization lands in its own commits, message prefixed `[O1]`, `[O2]` or `[O3]`; O3's timer commit is prefixed `[O3-timers]`. No commit mixes two. | V reverts a rejected optimization with `git revert` alone. | `git log --oneline 5c0363b..HEAD` |
+| Each optimization lands in its own commits, message prefixed `[O1]`, `[O2]` or `[O3]`; O3's timer commit is prefixed `[O3-timers]`. No commit mixes two. | V1 reverts a rejected optimization with `git revert` alone. | `git log --oneline 5c0363b..HEAD` |
 | Baseline timer keys keep their names and scopes: `builder_build` times the re-key step (rebin, or its fallback build) inside `_finish_topology_*`; `comm_plan_build`, `commplan_*`, `repartition` unchanged. New keys are only added. | `opt_profile.py compare` errors on a metric key missing from either run. | `git diff 5c0363b -- src/Canopy_Profiling.hpp` shows only added lines; `grep -n TIMER_BUILDER_BUILD src/Canopy_Solver.hpp` |
 | No public signature or type changes: `M2LPlan`, `P2PPlan`, `TreeBuilder`, `TreePartitioner`, `Solver` public members are as at `5c0363b`. | Consumers and sibling designs read them. | `git diff 5c0363b -- src` shows no change to a public declaration (by reading) |
 | Plans are bit for bit as before: indexed plan equals hash-driven plan, list by list and in list order. | O2 is a cost change only. | `CommunicationPlan.testIndexedMatchesLegacy*`, `liveSetIndexedMatchesLegacy` |
@@ -217,9 +217,9 @@ acceptance rule per optimization and reverts any rejected one alone.
 | Scratch vectors of the plan and partition builds are members or locals reused per build; no `Kokkos::View` is allocated by O2 or O3. | Matches the existing emission buffers (`CommunicationPlan.hpp:344-360`). | by reading |
 | Changed headers compile warning-free: compile the gate stem's SERIAL test source once with the build's flags plus `-Wall -Wextra` into `/tmp` and compare warnings with the same compile at `5c0363b`. | No new warnings. | the two warning lists |
 | Comments say what the code does now: no "previously", "used to", "no longer", "old". Units and ownership stated on new members. | `CLAUDE.md`. | `git diff 5c0363b \| grep -niE 'previously\|used to\|no longer\|the old'` empty |
-| Build only named targets: `Canopy_Test_<Stem>_MPI_{SERIAL,HIP}` for the task's stems; Vj builds `scaling_breakdown scaling_breakdown_ct maintain_replay`. | `CLAUDE.md`, Builds. | the `make` lines in the log |
+| Build only named targets: `Canopy_Test_<Stem>_MPI_{SERIAL,HIP}` for the task's stems; V1j builds `scaling_breakdown scaling_breakdown_ct maintain_replay`. | `CLAUDE.md`, Builds. | the `make` lines in the log |
 | ctest selection uses anchored regexes, SERIAL np 1-6 and HIP np 1-4, through `scripts/tuolumne/run_ctest_opt_exact_maintain.flux`. | `CLAUDE.md`, Tests; flux refuses HIP np 5-6. | the script's provenance block |
-| `README.md` is edited only by V, only in the four Future Optimizations entries this design names plus "Build the rebin mirrors only when `rebin` needs them". | Siblings edit the same file. | `git diff 5c0363b -- README.md` |
+| `README.md` is edited only by V1, only in the four Future Optimizations entries this design names plus "Build the rebin mirrors only when `rebin` needs them". | Siblings edit the same file. | `git diff 5c0363b -- README.md` |
 
 ### Deliberate deviations
 
@@ -262,12 +262,12 @@ acceptance rule per optimization and reverts any rejected one alone.
   in the suite: `maintain_replay` calls `set_reporting(false)`
   (`maintain_replay.cpp:627`).
 - The baseline for all metrics is `/p/lustre5/stewartj/Canopy/opt_baseline/runs`
-  from commit `5c0363b`; it is being produced, and V cannot start until it has
+  from commit `5c0363b`; it is being produced, and V1 cannot start until it has
   `rep_exact_np01.log`, `rep_exact_np04.log` and a `JOBID` file. The table in
   Problem is from an earlier run and only indicative.
 - `scripts/tuolumne/opt_profile/` exists in the main checkout
   (`/g/g20/stewartj/research-bridges/canopy-dev/Canopy`) and may be absent
-  from the clone's `5c0363b`; Vj uses whichever copy exists, clone first.
+  from the clone's `5c0363b`; V1j uses whichever copy exists, clone first.
 - The work happens in the clone
   `/g/g20/stewartj/research-bridges/canopy-dev/Canopy-opt-exact-maintain`,
   branch `opt/exact-maintain`, build directory `build-tuolumne/` inside it.
@@ -461,7 +461,7 @@ and `TIMER_PARTITION_PARMETIS = "partition_parmetis"` beside `TIMER_PARTITION`
 **Reference:** `partition_cells` as it is; `CANOPY_SCOPED_TIMER_DETAILED`
 (`Canopy_Profiling.hpp:594-597`) as used in `CommunicationPlan::build`.
 **Do:**
-1. Timers, commit `[O3-timers]`, kept whatever V decides: `partition_graph`
+1. Timers, commit `[O3-timers]`, kept whatever V1 decides: `partition_graph`
    from the start of `partition_cells` through the `vwgt` loop (at
    `_comm_size == 1` it ends at the early return), `partition_parmetis` from
    `MPI_Comm_split` through the `MPI_Allgatherv`. Nothing else changes.
@@ -482,7 +482,7 @@ and `TIMER_PARTITION_PARMETIS = "partition_parmetis"` beside `TIMER_PARTITION`
 4's differing line and the `-Wall -Wextra` comparison for `tstTreePartitioner`
 SERIAL.
 
-### Vj — Build, stage and submit the optimization profiling suite — **NOT STARTED**
+### V1j — Build, stage and submit the optimization profiling suite — **NOT STARTED**
 **Depends on:** O1, O2, O3
 **Fill in:** nothing in the repository.
 **Submits:** `run_opt_profile.flux` (from `scripts/tuolumne/opt_profile/` of
@@ -511,8 +511,8 @@ file; `$D/stage_$SHA/COMMIT` equals `git rev-parse HEAD` and
 `$D/stage_$SHA/DIRTY` is empty; `flux batch` printed a job ID, which is on the
 log's `**Jobs:**` line.
 
-### V — Judge each optimization against the baseline and settle README — **NOT STARTED**
-**Depends on:** Vj
+### V1 — Judge each optimization against the baseline and settle README — **NOT STARTED**
+**Depends on:** V1j
 **Fill in:** `README.md` Future Optimizations entries "Replace the second tree
 build of a maintenance call with `rebin`", "Rebuild the communication plan
 incrementally, or into flat arrays", "Partition cost on small trees", "Build
@@ -525,7 +525,7 @@ acceptance rule".
 **Do:**
 1. The job log ends `### suite status=0`; its provenance commit equals the
    staged `COMMIT`. A launch that failed is a defect: find the cause, fix it,
-   resubmit as Vj did, and end the session.
+   resubmit as V1j did, and end the session.
 2. The baseline has `rep_exact_np01.log`, `rep_exact_np04.log` and `JOBID`.
 3. Compare:
    ```bash
@@ -539,7 +539,7 @@ acceptance rule".
 4. `repartition` holds the particle migration and ParMETIS, so it is
    communication-heavy: if O3's improvement is in $[0, 10)$ %, submit a second
    suite run from the same stage to `$D/runs_${SHA}_r2`, log its job, and end
-   the session; the next V session judges O3 on the mean improvement of the two
+   the session; the next V1 session judges O3 on the mean improvement of the two
    runs. O1 and O2 are host or device compute and take one run.
 5. `drv_call_wall`: list every row of `compare_$SHA.csv` with key
    `drv_call_wall` and improvement at or below $-5$ %. For each, state in the
@@ -557,7 +557,7 @@ acceptance rule".
      flux job ID.
 7. If anything was reverted: rebuild the eight O0 stems' targets and run the
    gate with tag `v`, all eight stems.
-8. Commit the README edits as `[V] ...`. Record every metric line, the
+8. Commit the README edits as `[V1] ...`. Record every metric line, the
    `drv_call_wall` rows, the `partition_graph`/`partition_parmetis` medians
    from the new run, and the `[Canopy diag] rekey fallback` count if O1 ran, in
    the log.
@@ -600,7 +600,7 @@ serial pass is what rules out two iterations writing one list.
 and ownership refresh (the graph is not built there), and at np 4 ParMETIS and
 the migration dominate. The `partition_graph` and `partition_parmetis` keys in
 the suite run show the split; a REJECT with a small `partition_graph` is the
-expected outcome, not a defect. The second-run rule (V step 4) covers noise.
+expected outcome, not a defect. The second-run rule (V1 step 4) covers noise.
 
 **R6 — Run-to-run noise on the metrics.** `comm_plan_build` is host compute
 on one rank's lists and steady to a few percent; `builder_build` after O1 is
@@ -613,5 +613,5 @@ assembly) is far above 5 %.
 edits are in different functions (see Approach); a conflict in a flow comment
 is resolved by keeping both changes.
 
-**R8 — The baseline is incomplete when V starts.** V step 2 stops the
+**R8 — The baseline is incomplete when V1 starts.** V1 step 2 stops the
 session; it resumes once `opt_baseline/runs` has the replay logs and `JOBID`.
