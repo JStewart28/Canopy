@@ -400,3 +400,52 @@ members are `_s3_entry_key`, `_s3_entry_depth`, `_s3_entry_offset` and
 `build_interaction_list_device` they have the local aliases `entry_key`,
 `entry_depth`, `entry_pair_offset` and `pair_source_key`, which are host-mirror
 copies. T4's kernels must capture the device Views, not these aliases.
+
+## T3 review
+
+**Verdict:** Passed
+**Reviewed:** `11cb2a8^..11cb2a8` (`src/Canopy_DownwardSweep.hpp` only; the following `7d3c02c` touches `tasks/` and the job script)
+**Evidence:** implementing session's job `f3pzMggtR6dM`, output read —
+`scripts/tuolumne/run_ctest_ilist_T3.flux`, output
+`build-tuolumne/canopy-ctest-ilist-t3.f3pzMggtR6dM.log`; flux `COMPLETED`,
+return code 0, queue wait 7.3 min (submit 15:02:01, start 15:09:19), run time
+13.6 min. Provenance: echoed HEAD `11cb2a8` (code commit; `7d3c02c` after it
+touches no code). `src/Canopy_DownwardSweep.hpp` was last modified 14:38:56;
+nine test objects finished compiling 14:41–14:59 and the DownwardSweep SERIAL
+object at 15:01:52, after the log's recorded rebuild. The LaplaceSolve SERIAL
+object (finished 14:41:35) may have started before the last edit, but that
+edit introduced `PlanSources` as an alias of the plan map's `mapped_type`, a
+type-identical spelling, so generated code is unaffected. SERIAL np 1–6 30/30
+and HIP np 1–4 20/20 passed under the anchored five-stem regexes,
+`rc_serial=0 rc_hip=0`, with the profiling build. Directions: the failure
+direction is `LaplaceSolve.bitForBitArtifacts` (committed CSR / op-index
+hashes, Serial np 1–2) and `DownwardSweepCaching.denseKeyClassify*` (dense vs
+hash-map, both backends); both passed, so pair order, op_idx and fallback
+slices are unchanged. By reading: the fallback table now walks entries then
+each entry's pairs, which visits pairs in the same increasing-`p` order as the
+old per-pair walk, so per-depth slot order is identical; the hash-map and
+dense remaps' per-thread pair ranges equal the old
+`entry_pair_offset[entry_begin[t]]..[t+1]` ranges; the profiling depth test
+reads `entry_depth` with the same bounds. Mechanical checks: one K4 candidate
+(`create_mirror_view` inside the `grow` lambda, `:1779`) runs only on capacity
+growth, by design; S4 hits for the removed names are none in code.
+**Removes:** `git grep` finds no `TargetEntry`, `CsrTargetEntry`,
+`pair_target_depth`, `pair_target_is_shared`, per-pair `pair_target`, or
+`entries`/`e.sources`/`source_keys` in the sweep; the stage-3 offset
+recomputation is gone (`entry_begin` is a `lower_bound` over the stage-1
+offsets). The second `TIMER_ILIST_S1_COLLECT_ENTRIES` scope is a recorded
+departure and keeps the key name. No prompt file `tasks/opt-ilist-build_T3.md`
+remains.
+
+1. [nit] `src/Canopy_DownwardSweep.hpp:869-875` — the member comment says the
+   Views "are filled through their host mirrors", but in this commit nothing
+   copies the mirrors to `memory_space`, so on HIP the device Views hold no
+   data. Rule: comments describe the code as it is. T4 adds the upload;
+   rewrite the sentence then (the mirrors are filled and uploaded once per
+   build).
+2. [nit] `scripts/tuolumne/run_ctest_ilist_T3.flux` landed in the
+   `ilist-build docs:` commit `7d3c02c`, as in T2. Not optimization code, so
+   the revert-unit convention is unaffected; accepted.
+
+**Affects:** T4 — nit 1: when it adds the per-target / `pair_source_key`
+upload, make the member comment at `:869-875` state it.
