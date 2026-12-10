@@ -30,7 +30,6 @@
 #include <climits>
 #include <cstddef>
 #include <cstdio>
-#include <memory>
 #include <stdexcept>
 #include <type_traits>
 #include <unordered_map>
