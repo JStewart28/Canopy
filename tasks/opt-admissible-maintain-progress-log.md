@@ -176,3 +176,47 @@ The diff touches exactly the **Fill in** files. `set_cell_occupancy`, `compact_m
 The diff touches exactly the **Fill in** files. `set_cell_occupancy`, `compact_neighbor_lists`, `active_neighbor_entry_count` and the `setup` additions match the contract. Local entries are cell indices (`build_neighbor_lists_device` stores `cell_key_to_idx` values) and ghost entries are mapped through `_d_ghost_leaf_cell`, so both are tested against the per-cell `global_count`; a ghost leaf's global count includes its owner's particles, so no occupied remote leaf is dropped. The compaction cannot alias the build's storage: `build_neighbor_lists_device` allocates fresh Views through `upload_int` on every `setup` (`src/Canopy_P2P.hpp:745-761`), `setup` reallocates the output buffers, and the R2 `data()` check stands as a guard. Every reader of `_local_nbr_*` and `_ghost_nbr_*` is in `execute` after `compact_neighbor_lists()`; the ghost exchange reads `_ghost_leaf_keys` and the exchange plan, not the neighbour lists. Offsets keep one entry per league plus one, so `_particle_to_league` and `_local_leaf_cells` stay valid. `Solver::solve` hands over occupancy only under `_builder.complete_octants()`, and on other trees `setup` allocates nothing extra and `compact_neighbor_lists` returns at once. Conventions: subject prefix `opt(O2)` only; no `KOKKOS_CLASS_LAMBDA`, `[=]` or `this->` added; kernels live in the free function `detail::compact_nbr_list_by_occupancy` and capture locals; every new View labelled (`"cell_occupied"`, `"p2p_ghost_leaf_cell"`, `"p2p_active_*"`); the one host read of the kept total follows a fence; output buffers are allocated only in `setup`; the `MPI_` calls added are all in the test; `src/Canopy_Profiling.hpp`, `tests/CMakeLists.txt` and `README.md` untouched. The departures from **Do** (ghost-leaf resolution and buffers at the end of `setup` and only on complete-octant trees, the extra `std::logic_error`s, the free kernel helper) are recorded in the T4 log section. `review_checks.py` candidates were dismissed: the K4 hits are the occupancy upload on a flip, the ghost-cell upload in `setup`, the post-fence kept-count read and test-side copies; the two S2 hits are comment prose. **Removes** is nothing; no prompt file `tasks/opt-admissible-maintain_T4.md` remains. The design-doc edits in `be86e50` are line numbers and Current-state descriptions; no criterion or tolerance changed.
 
 **Affects:** none
+
+## T5
+
+**Commits:** `9c38f95` (`scripts(tuolumne): replay check for opt-admissible-maintain (T5)`), and the commit adding this section.
+**Jobs:** `alloc:f3q8tnQ29qkK:fJxDzRfCT`, script `scripts/tuolumne/run_opt_admissible_replay_check.flux` with argument `/p/lustre5/stewartj/Canopy/opt_admissible-maintain/check_9c38f95`; job log `/p/lustre5/stewartj/Canopy/opt_admissible-maintain/logs/canopy-opt-admissible-replay-check.fJxDzRfCT.log`; per-launch logs and reference gradients in `/p/lustre5/stewartj/Canopy/opt_admissible-maintain/check_9c38f95/` (`<letter>_npNN.log`, `ref_{adm,exact}_npNN.f64`). Ran inside the loop allocation (time limit cut to 18 min by the wrapper; it finished in about 5 min), exit 0, `### job status=0`. Directions: d and e pass (branch equals baseline to HIP noise); f is the failure direction and shows the comparison detects a real difference.
+
+Provenance from the job log: host `tuolumne1021`, env `tuolumne_trilinos`, Cray clang 20.0.0, commit `9c38f95f11f6c5164d4281488027c4b61c15d13c`, branch binary md5 `86fa62058871a29c6ee830c382286d07`, baseline binary (`opt_baseline/stage/bin/maintain_replay`) md5 `9ff40b0a46d087af5dc1f0ed64271cdd`. `git status --porcelain -- src examples` was empty when building and staging; `git diff --stat 6374a3f 9c38f95` touches only the new script and `tasks/`.
+
+`REPLAY_FIELD` at level 2013 (`rel` = max per-row diff norm / field scale):
+
+| launch | binary | flags | compares with | np 1 `rel` | np 4 `rel` | verdict |
+|---|---|---|---|---|---|---|
+| a | baseline | admissible | (writes `ref_adm`) | — | — | `REPLAY_DONE` |
+| b | baseline | admissible | `ref_adm` | 1.888103e-15 | 1.880379e-15 | noise floor |
+| c | baseline | defaults | (writes `ref_exact`) | — | — | `REPLAY_DONE` |
+| d | branch | admissible | `ref_adm` | 1.882590e-15 | 2.301293e-15 | pass (≤ 1e-10) |
+| e | branch | defaults | `ref_exact` | 2.187256e-15 | 1.900035e-15 | pass (≤ 1e-10) |
+| f | branch | admissible | `ref_exact` | 6.015325e-03 | 6.015325e-03 | ≥ 1e-4, detects |
+
+b is below $10^{-11}$ at both np, so the "10 × b" reading never applies; d and e pass under either reading of the tolerance. f matches cheap-maintain T6's 6.015e-3.
+
+`REPLAY` sequences: a and d, at np 1 and np 4, each print `REPLAY_SETUP level=2001` and then 12 `REPLAY` lines (levels 2002–2013), all `action=Migrate reason=None strays=0 ilist_builds=1`, matching the baseline suite's `rep_adm_np0{1,4}.log`. So the kept path (`_sort_and_refresh_kept`) ran on every step, and the M2L and P2P compactions ran on every solve, without a rebuild.
+
+Per-launch wall time (from the script, including `flux run` startup and the gradient I/O):
+
+| launch | a | b | c | d | e | f |
+|---|---|---|---|---|---|---|
+| np 1 | 31 s | 29 s | 25 s | 16 s | 25 s | 15 s |
+| np 4 | 21 s | 21 s | 19 s | 15 s | 19 s | 15 s |
+
+The branch's admissible launches (d, f) are 15–16 s against the baseline's 21–31 s for the same configuration; the default-path launches (c, e) take the same time. Evidence for T6, not a measurement: these are whole-launch wall times, and T6 judges by the suite's metrics.
+
+Decisions (made by the prompt, recorded here):
+- The script takes the check directory `$D/check_<sha>` as its first argument and reads `bin/maintain_replay` and `COMMIT` from it; it exits 2 with a usage message if `$1/COMMIT` is missing. Reference gradients go in the same directory.
+- `<sha>` is `git rev-parse --short HEAD` after committing the script (`9c38f95`); `COMMIT` holds the full SHA. Built and staged from a tree with empty `git status --porcelain -- src examples`.
+- `$D/logs` created before submitting.
+- Tolerance reading for d and e: pass if `rel` ≤ $10^{-10}$, or, when b's `rel` exceeds $10^{-11}$, if `rel` ≤ 10 × b's. Not exercised: b was ~1.9e-15.
+- The script judges each launch by `REPLAY_DONE` in its log, records the exit code and the wall time, and exits non-zero if any launch lacks `REPLAY_DONE`; tolerances are applied from the logs.
+
+Own choices: each launch passes `--label <letter>_npNN`, so `REPLAY_DONE run=` names the launch; the script also prints a per-launch wall time. The live-console filter drops `REPLAY_CONFIG`/`REPLAY_SETUP` (both stay in the per-launch logs).
+
+Build: `make -j 16 maintain_replay` in `build-tuolumne`, exit 0, zero lines matching `warning`. No `.clang-tidy`, so clang-tidy was skipped. Bugs only running revealed: none. Every launch printed `WARNING: OMPT initialization failed` and `[CRAYBLAS_WARNING] Application linked against multiple cray-libsci libraries`, both from the environment and present in the baseline binary's launches too.
+
+**Affects:** T6 — if any optimization is reverted, rebuild `maintain_replay`, stage it into a new `$D/check_<sha>/` (`bin/maintain_replay`, `COMMIT`) and rerun this script on it; d, e and f must pass as here.

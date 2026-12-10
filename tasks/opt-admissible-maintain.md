@@ -401,7 +401,7 @@ gate is waited on in the session.
 
 **Met.** `make -j 16` of the eight gate targets with the T4 code exited 0; its only warnings are the 8 HIP `-Wpass-failed` occupancy notes on `run_m2m_at_depth` (3) and `run_m2l_fallback_at_depth` (5) that predate this work. Gate job `alloc:f3q8tnQ29qkK:fBpfP7YbZ` (`scripts/tuolumne/run_ctest_opt_admissible.flux`, echoed HEAD `6374a3f`, clean `src examples tests`) passed SERIAL 24/24 (np 1–6, both ctest `rc=0`) and HIP 16/16 (np 1–4), including `LaplaceSolve` (its `bitForBitArtifacts`). `P2POccupancyCompaction`, `occupancyCompaction` and `AdmissibleKeptRefresh` are OK on every rank at every count (21 SERIAL and 10 HIP rank-level OK lines each). The `P2POccupancyCompaction` line shows global E_occ < E_all at every count (3728 < 3806 at np 1, 49849 < 52768 at np 6), `f_occ_mismatch 0` (F_occ `==` F_all on both backends), and the wrong-occupancy run differing by `f_bad_max_rel` 0.19–2.0. Both refusals (`std::invalid_argument` on a short cell list, `std::logic_error` before `setup`) pass inside the OK test. No `.clang-tidy`, so clang-tidy was skipped.
 
-### T5 — Replay check: the gradient is unchanged on the recorded trajectory — **NOT STARTED**
+### T5 — Replay check: the gradient is unchanged on the recorded trajectory — **DONE**
 **Depends on:** T2, T4
 **Fill in:** new `scripts/tuolumne/run_opt_admissible_replay_check.flux` (1 node, `--time-limit=20m`, `-q pdebug`, `--bank=unm`, SPDX line, output `$D/logs/{{name}}.{{jobid}}.log`).
 **Removes:** nothing.
@@ -419,6 +419,8 @@ gate is waited on in the session.
 3. Submit; it is expected to run about 6 minutes (T6 of cheap-maintain ran six replay launches in 2.7 min), so wait for it.
 
 **Exit criterion:** every launch prints `REPLAY_DONE`; launches d and e give `REPLAY_FIELD rel` ≤ $10^{-10}$ and ≤ 10 × launch b's `rel` when b's exceeds $10^{-11}$; launch f gives `rel` ≥ $10^{-4}$ (T6 measured 6.015e-3), showing the comparison detects a real difference; and the admissible branch launch d's `REPLAY` lines show 12 × Migrate/None with `ilist_builds=1`, as the baseline's launch a. The log records the six `rel` values per np and the job ID.
+
+**Met.** `make -j 16 maintain_replay` exited 0 with no warning at all. Job `alloc:f3q8tnQ29qkK:fJxDzRfCT` (`scripts/tuolumne/run_opt_admissible_replay_check.flux`, committed as `9c38f95`, whose code is `6374a3f`'s; check dir `/p/lustre5/stewartj/Canopy/opt_admissible-maintain/check_9c38f95/`) exited 0, and all twelve launches printed `REPLAY_DONE` with rc 0. `REPLAY_FIELD rel` at np 1 / np 4: b 1.888e-15 / 1.880e-15; d 1.883e-15 / 2.301e-15; e 2.187e-15 / 1.900e-15; f 6.015e-3 / 6.015e-3. b is below $10^{-11}$, so d and e are judged against $10^{-10}$ alone, and pass by five orders of magnitude. f is ≥ $10^{-4}$, so the comparison detects the admissible-vs-exact difference. Launches a and d both show `REPLAY_SETUP` at 2001, then 12 `REPLAY` lines all `action=Migrate reason=None strays=0 ilist_builds=1`, at both np.
 
 ### T6j — Submit the profiling suite on the branch — **NOT STARTED**
 **Depends on:** T5
