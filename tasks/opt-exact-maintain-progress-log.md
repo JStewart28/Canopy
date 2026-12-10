@@ -620,3 +620,27 @@ pending: read by `V1`.
 **Affects:** `V1` reads this job's output: job `f3qAcudUXfZ9`, `SHA` `b7a915f`,
 `/p/lustre5/stewartj/Canopy/opt_exact-maintain/stage_b7a915f` and
 `/p/lustre5/stewartj/Canopy/opt_exact-maintain/runs_b7a915f`.
+
+## V1j review
+
+**Verdict:** Passed
+**Reviewed:** `3f0c45c` (docs only; V1j has no code commits). The staged
+binaries are of `b7a915f`, whose `src`/`examples` equal O3's `56b53aa`; O1-O3
+each have a Passed review.
+**Evidence:** submit task, verified without a verification job. Flux knows
+job `f3qAcudUXfZ9` (`RUN`, submitted and started within 1 s, on
+`tuolumne[1018-1021]`). `stage_b7a915f/COMMIT` is
+`b7a915f3b9860b93a6553b0cb957d0c1a99db9a3` = `git rev-parse b7a915f`, and
+`DIRTY` is empty; every commit after `b7a915f` touches only `tasks/`. The
+staged binaries were written after `56b53aa` was committed. The job log's
+provenance block echoes that `COMMIT`, an empty uncommitted list, the build
+config (`RelWithDebInfo`, profiling on, level 2, as the baseline) and the md5 of
+the three staged binaries. Every launch runs `${STAGE}/bin/*`; the only other
+paths the script reads are the replay dataset and the output directory.
+`build-tuolumne/v1j_make.log` ends `BUILD_RC=0`, names none of the four changed
+headers, and its only warnings are Kokkos HIP `-Wpass-failed` occupancy ones.
+Whether the suite passes is V1's question (step 1).
+
+No findings. No prompt file `tasks/opt-exact-maintain_V1j.md` remains.
+
+**Affects:** none
