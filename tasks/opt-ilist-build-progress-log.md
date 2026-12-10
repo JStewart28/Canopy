@@ -766,3 +766,74 @@ designed transfers and capacity-growth mirrors, the S2 candidate is prose.
 **Affects:** T6: C's metric (`ilist_s4_op_table_build`) is expected to show no
 improvement on the suite, since no width recurs there (**R6**). A REJECT is
 the predicted outcome, not a defect.
+
+## T5 review
+
+**Verdict:** Passed
+**Reviewed:** `802d863^..802d863` (`ilist-build C:`: `src/Canopy_DownwardSweep.hpp`, `src/Canopy_CartesianTaylorBasis.hpp`, `src/Canopy_LaplaceKernel.hpp`, `tests/tstDownwardSweep.hpp`, `tests/tstCartesianTaylorSolve.hpp` (comments only), `README.md`) and `e62800b^..e62800b` (`ilist-build B:`, drops `#include <memory>`, the T4 review's nit 1). The merge `c9c69b6` between them brings in `develop` and touches no `src`, `tests` or `README.md`; `9f4f9f1` after them touches only `tasks/` and the two job scripts.
+**Evidence:** implementing session's job `f3q9a8iZKMGT`, output read —
+`scripts/tuolumne/run_ctest_ilist_T5.flux`, output
+`build-tuolumne/canopy-ctest-ilist-t5.f3q9a8iZKMGT.log`; flux `COMPLETED`,
+return code 0, queue wait 4.5 min (submit 10:34:18, start 10:38:45), run time
+13.6 min. Provenance: echoed HEAD `802d863` (last code commit),
+`git status --porcelain -- src tests` printed nothing. The temporarily broken
+source was restored at 10:10:56.13 (`src/Canopy_DownwardSweep.hpp` mtime),
+after the broken binary was copied aside at 10:10:56.08; the DownwardSweep
+SERIAL object is stamped 10:13:00 and all ten binaries 10:13–10:34, so every
+binary the job ran was built from the committed tree. SERIAL np 1–6 30/30 and
+HIP np 1–4 20/20 passed under the anchored five-stem regexes,
+`rc_serial=0 rc_hip=0`, profiling build. Pass direction: every arm of
+`DownwardSweepTwoScale.rootWidthQuantizationRetainsCache` and
+`CartesianTaylorSolve.operatorCacheAcrossDrift*` passed on both backends.
+Failure direction: job `f3q9PW4SMcQF`
+(`scripts/tuolumne/run_ilist_T5_failure_direction.flux`, output
+`build-tuolumne/canopy-ilist-t5-faildir.f3q9PW4SMcQF.log`, `COMPLETED`, run
+30 s) ran a SERIAL binary whose cache key held `max_d` instead of the width
+and whose eviction was a no-op (the R5 defect). It failed at np 1 and 2 on
+`tests/tstDownwardSweep.hpp:2574` (in-octave knob off, `inc` 14 vs
+`unique2` 46 at np 1), `:2603` (fresh-sweep `memcmp`, 32 mismatched columns at
+np 1, 1 and 2 at np 2) and `:2590` (cross-octave `inc_sum == unique2_sum`,
+158 and 242), as the log says. Using a different failure direction from the
+prompt's is a recorded departure: an eviction-only break cannot fail the
+test, because the width is part of the key.
+By reading: `M2LCacheKey` holds `unit_w[max_d]`'s bits for a
+`key_needs_level` basis and 0 otherwise; 4a's lookup, 4a's insert and both 4b
+gathers go through `_m2l_cache_key`, and `unit_w` is computed once before 4a.
+`_evict_m2l_ops_off_ladder` keeps a column iff the `frexp` mantissas are equal
+and `w <= w_root` (both exact), clears when none survive, does nothing when
+all survive, and otherwise compacts survivors in order into a fresh host View
+and sets `_m2l_op_cache_device_size = 0`. `_sync_m2l_op_cache_device` then
+re-uploads `[0, size)` into the existing allocation (same extents, size 0,
+so its consistency check passes). `set_root_half_width` keeps its early return
+and calls the eviction only for a `key_needs_level` basis. Cache-key
+deduplication in 4a, including the overflow path's re-collect, is a recorded
+departure and is correct for all-zero `unit_w`. The diff adds no `MPI_`,
+`KOKKOS_ENABLE_(HIP|CUDA|SYCL)`, history wording or `\f$`.
+`src/Canopy_Profiling.hpp` timer keys are unchanged since `5c0363b`. README
+changes only the `quantize_root_half_width` row. No kernel was added, so the
+K and M items do not apply.
+**Removes:** `set_root_half_width` calls no `clear_m2l_op_cache()` (only
+`set_m2l_kernel_params`, the eviction's none-survive path and stage 4's
+overflow rule call it); `git grep` over `src tests README.md` finds no
+`invalidates every`, `ENTIRE operator cache`, `empties the entire` or
+`expect_retained`. Nothing in `src/Canopy_DownwardSweep.hpp` uses `<memory>`
+after `e62800b`. `M2LKeyHash` keeps users (the hash-map classify and its set).
+No prompt file `tasks/opt-ilist-build_T5.md` remains. Mechanical checks: the
+K4 candidate (`:1320`) is the eviction's per-run host-to-host `deep_copy`,
+run only on a partial-survival width change. The three S2 candidates are
+prose in the test's header comment.
+
+1. [nit] `src/Canopy_DownwardSweep.hpp:2924`: 4a's `pending` set is a
+   second `std::unordered_set` outside the hash-map branch. So the Conventions
+   row "Profiling-only code ..." loses its literal Check (`grep -n
+   unordered_set` finds the set only in the hash-map branch), even though the
+   convention holds: the set is not profiling code. Fix: the Check column
+   should name the demanded-key set (`std::unordered_set<M2LKey`) rather than
+   any `unordered_set`. Cosmetic, for the next doc touch.
+2. [nit] `tests/tstCartesianTaylorSolve.hpp` is outside T5's **Fill in**.
+   The log records the change, and it rewrites only comments whose claim
+   ("any change empties the cache") the task made stale. Accepted.
+3. [nit] Both job scripts landed in the `ilist-build docs:` commit `9f4f9f1`,
+   as in T2–T4. Accepted.
+
+**Affects:** none
