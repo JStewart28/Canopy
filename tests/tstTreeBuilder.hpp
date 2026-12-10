@@ -1247,6 +1247,56 @@ void testRebinUnmoved()
     std::fflush( stdout );
 }
 
+// Root rounding: with zero bounding-box tolerance, x spanning
+// [lo, hi] = [0.49543508709194095, 0.9449261518806791] gives c - h > lo in
+// bare double, but compute_global_bounding_box pads each face by 1e-10 of the
+// width, so rebin() on the positions build() saw bins both extremes: no
+// strays, and no particle keeps ROOT_KEY.
+void testRebinRootRounding()
+{
+    using namespace TreeBuilderTest;
+    using builder_type = TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE>;
+
+    int rank;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+
+    const double lo = 0.49543508709194095;
+    const double hi = 0.9449261518806791;
+    ASSERT_GT( 0.5 * ( lo + hi ) - 0.5 * ( hi - lo ), lo );
+
+    const int n = rank == 0 ? 64 : 0;
+    AoSoA_ht particles_h( "particles_h", n );
+    auto h_pos = Cabana::slice<Position>( particles_h );
+    for ( int i = 0; i < n; ++i )
+    {
+        const double t = static_cast<double>( i ) / ( n - 1 );
+        h_pos( i, 0 ) = i == n - 1 ? hi : lo + t * ( hi - lo );
+        h_pos( i, 1 ) = 0.6 + 0.2 * t;
+        h_pos( i, 2 ) = 0.8 - 0.2 * t;
+    }
+    AoSoA_t particles( "particles", n );
+    Cabana::deep_copy( particles, particles_h );
+    auto positions = Cabana::slice<Position>( particles );
+
+    const std::array<double, 6> zero_tol{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    builder_type b( MPI_COMM_WORLD, 8, 10, zero_tol );
+    b.build( positions, n );
+    const RebinResult r = b.rebin( positions, n );
+
+    EXPECT_EQ( r.strays, 0 );
+    if ( n > 0 )
+    {
+        Kokkos::View<MortonKey*, Kokkos::HostSpace> keys( "keys", n );
+        Kokkos::deep_copy( keys, b.particle_keys() );
+        EXPECT_NE( keys( 0 ), ROOT_KEY );
+        EXPECT_NE( keys( n - 1 ), ROOT_KEY );
+        int root_keyed = 0;
+        for ( int i = 0; i < n; ++i )
+            root_keyed += keys( i ) == ROOT_KEY;
+        EXPECT_EQ( root_keyed, 0 );
+    }
+}
+
 // Displaced, with complete octants: every particle moves by 0.1 of the
 // finest leaf's width in a per-particle direction. No particle strays, and
 // rebin() agrees with a host brute-force descent on every key, every leaf
@@ -1435,6 +1485,8 @@ TEST( TreeBuilder, completeOctantsOffDirection ) { testCompleteOctantsOffDirecti
 TEST( TreeBuilder, completeOctantsBalance ) { testCompleteOctantsBalance(); }
 
 TEST( TreeBuilder, rebinUnmoved ) { testRebinUnmoved(); }
+
+TEST( TreeBuilder, rebinRootRounding ) { testRebinRootRounding(); }
 
 TEST( TreeBuilder, rebinDisplaced ) { testRebinDisplaced(); }
 

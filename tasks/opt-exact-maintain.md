@@ -1,6 +1,6 @@
 # Cheaper `ExactTopology` maintenance: re-key by `rebin`, presorted comm-plan finalize, hash-free partition graph
 
-**Status:** NOT STARTED
+**Status:** COMPLETE
 
 ## Problem
 
@@ -39,9 +39,11 @@ separately revertable optimization judged by the optimization profiling suite
   without a per-edge hash lookup and sorts its vertex list on precomputed keys.
 
 The end state: the three target metrics below are measured against the fixed
-baseline, each optimization is kept or reverted by the suite's acceptance rule,
-and `README.md`'s Future Optimizations entries for these items are deleted
-(kept) or annotated with the measured result (rejected).
+baseline, each optimization is kept or reverted by this design's acceptance
+rule (V1 step 6: kept on any improvement of its target metric), and `README.md`'s Future Optimizations entries for these items are settled by
+the verdict (V1 step 6): a kept O1's entry is deleted; a kept O2's or O3's
+entry is rewritten to the candidates this design leaves out of scope, with the
+measured result; a rejected optimization's entry gets the measured result.
 
 | Opt | Target metric (`opt_profile.py` form) |
 |---|---|
@@ -84,22 +86,22 @@ particle.
 pass and one `MPI_Allreduce` of per-cell counts, using the device mirrors that
 `build()` already made (`build_rebin_mirrors`, `:1121-1162`). It descends by the
 same `which_octant` rule as `build()`, and `TreeBuilder.rebinUnmoved`
-(`tests/tstTreeBuilder.hpp:1176-1247`) checks it reproduces `build()`'s keys
+(`tests/tstTreeBuilder.hpp:1178-1248`) checks it reproduces `build()`'s keys
 and counts element for element.
 
 One difference: `rebin` first tests each particle against the closed root
-cube $[c - h, c + h]$ with $c = \frac{1}{2}(lo + hi)$ and
-$h = \frac{1}{2}(hi - lo)$ in floating point, while `build()` places every
-particle without a bounds test. With zero bounding-box tolerance the extreme
-particle sits at $lo$ or $hi$ exactly, and $c - h > lo$ or $c + h < hi$ after
-rounding in about a quarter of random boxes (e.g. $lo$ = `0.49543508709194095`,
-$hi$ = `0.9449261518806791` gives $c - h > lo$). Such a particle comes back a
-stray. `FmmConfig`'s tolerances default to 0 (`Solver.hpp:78-83`); the
-profiling drivers use 0.1 (`maintain_replay.cpp:435`,
-`scaling_breakdown.cpp:339-341`), which keeps every particle off the cube's
-faces. So O1 re-keys with `rebin`, and when it reports strays it runs the
-`build()` it replaces. The stray count is all-reduced, so every rank takes the
-same branch.
+cube $[c - h, c + h]$ in floating point, while `build()` places every particle
+without a bounds test. In bare double, $c = \frac{1}{2}(lo + hi)$ and
+$h = \frac{1}{2}(hi - lo)$ give $c - h > lo$ or $c + h < hi$ in about a quarter
+of random boxes (e.g. $lo$ = `0.49543508709194095`,
+$hi$ = `0.9449261518806791` gives $c - h > lo$). `build()` does not see that
+box: `compute_global_bounding_box` (`TreeBuilder.hpp:606-614`) pads each face
+by $10^{-10}$ of the width before any `FmmConfig` tolerance, about $10^6$ ulps,
+so even with zero tolerances (the `FmmConfig` default, `Solver.hpp:78-83`) no
+particle sits on a root-cube face, and `rebin` of the positions `build()` saw
+returns no strays. O1 re-keys with `rebin`; if it ever reports strays it runs
+the `build()` it replaces. The stray count is all-reduced, so every rank takes
+the same branch.
 
 `rebin` also re-derives every cell's `global_count` from the re-keyed
 particles. Their sum over leaves plus the strays must equal the leaf total
@@ -160,13 +162,13 @@ The hash-driven build (`set_indexed_build(false)`) keeps its own finalizers and
 
 ### O3 — partition graph without per-edge hashing
 
-`partition_cells` (`TreePartitioner.hpp:381-726`) sorts the vertex list with a
-comparator that shifts both keys on every comparison (`:401-409`), and
-looks up every parent, child and 26 neighbours of each local vertex in
-`std::unordered_map<MortonKey, int> m_of_key` (`:498-521`, `:522-557`). O3
-precomputes each vertex's shifted key once, sorts on it, and replaces
-`m_of_key` with a vector of `(key, m)` sorted by key and searched with
-`std::lower_bound`. The edges are pushed in the same order with the same
+`partition_cells` (`TreePartitioner.hpp:400-769`) sorted the vertex list with
+a comparator that shifted both keys on every comparison, and looked up every
+parent, child and 26 neighbours of each local vertex in a
+`std::unordered_map<MortonKey, int> m_of_key`. O3 precomputes each vertex's
+shifted key once and sorts on it (`:432-441`), and replaces `m_of_key` with a
+vector of `(key, m)` sorted by key (`:531-534`) and searched with
+`std::lower_bound` by `impl::find_sorted_key` (`:384-398`). The edges are pushed in the same order with the same
 weights, so `xadj`, `adjncy`, `adjwgt` and `vwgt` are identical, ParMETIS
 (fixed seed, `options[2] = 15`) returns the same partition, and every
 ownership hash stays the same.
@@ -176,8 +178,8 @@ sort, bands, suppliers, graph) and `partition_parmetis` (the communicator
 split, ParMETIS, the failure `MPI_Allreduce` and the `MPI_Allgatherv`), in a
 commit of their own that is kept whatever the verdict, so the suite shows
 where `repartition` goes. `repartition` also contains the particle migration
-and the ownership refresh, which O3 does not touch, so O3 may well fall short
-of 5 % (risk R5).
+and the ownership refresh, which O3 does not touch, so O3's improvement on that
+metric is small (risk R5).
 
 ### Ordering and measurement
 
@@ -219,16 +221,16 @@ acceptance rule per optimization and reverts any rejected one alone.
 | Comments say what the code does now: no "previously", "used to", "no longer", "old". Units and ownership stated on new members. | `CLAUDE.md`. | `git diff 5c0363b \| grep -niE 'previously\|used to\|no longer\|the old'` empty |
 | Build only named targets: `Canopy_Test_<Stem>_MPI_{SERIAL,HIP}` for the task's stems; V1j builds `scaling_breakdown scaling_breakdown_ct maintain_replay`. | `CLAUDE.md`, Builds. | the `make` lines in the log |
 | ctest selection uses anchored regexes, SERIAL np 1-6 and HIP np 1-4, through `scripts/tuolumne/run_ctest_opt_exact_maintain.flux`. | `CLAUDE.md`, Tests; flux refuses HIP np 5-6. | the script's provenance block |
-| `README.md` is edited only by V1, only in the four Future Optimizations entries this design names plus "Build the rebin mirrors only when `rebin` needs them". | Siblings edit the same file. | `git diff 5c0363b -- README.md` |
+| `README.md` is edited only by V1, only in the four Future Optimizations entries V1's **Fill in** names. | Siblings edit the same file. | `git diff 5c0363b -- README.md` |
 
 ### Deliberate deviations
 
-- **O1 falls back to `build()` when `rebin` reports strays.** This is not a
-  repair of a defect: `rebin`'s closed-cube test is its admissibility rule,
-  and in floating point it rejects a particle on a face of the root cube that
-  `build()` placed. The fallback is counted in a `[Canopy diag] rekey` line so
-  its frequency is visible. The conservation check, which does indicate a
-  defect, throws.
+- **O1 falls back to `build()` when `rebin` reports strays.** The fallback is
+  defensive: the $10^{-10}$ bounding-box pad keeps every particle off the root
+  cube's faces, so it is not expected to fire, and a `[Canopy diag] rekey`
+  line counts it if it does. Strays conserve the total, so they are not
+  treated as a defect; the conservation check, which does indicate one,
+  throws.
 - **O1 times `rebin` under `builder_build`, not `maint_rebin`.** The key names
   the builder's re-key step of `_finish_topology_*`; renaming it would make the
   baseline comparison impossible. `Solver::_rebin` (which times `maint_rebin`)
@@ -243,35 +245,50 @@ acceptance rule per optimization and reverts any rejected one alone.
 ## Current state
 
 - `_finish_topology_change` and `_finish_topology_stable` each call
-  `_builder.build()` under `TIMER_BUILDER_BUILD` after the migration
-  (`Solver.hpp:1033-1035`, `:1076-1078`). Flow comments naming that build:
-  `Solver.hpp:418`, `:481`, `:549`, `:578`, and `:1075`.
+  `_rekey_migrated` under `TIMER_BUILDER_BUILD` after the migration; it runs
+  `_builder.rebin`, checks the leaf total, and runs `_builder.build()` only if
+  `rebin` reports strays. The flow comments of `migrate()` and `rebalance()`
+  list `rebin` after the migration; those of `setup()` and `rebuild()` list
+  `_full_setup`'s second `build`.
 - `TreeBuilder::build()` always ends with `build_rebin_mirrors()`
   (`TreeBuilder.hpp:1118`); `rebin` throws `std::logic_error` without valid
   mirrors (`:1170-1174`); `update()` invalidates them (`:1660`).
 - `rebin` sets every cell's `global_count` and the particle keys, reallocating
   `_particle_keys` only when its extent differs (`:1180-1181`). A stray's key
   is `ROOT_KEY`; strays count in no cell.
-- The indexed plan build is the default (`FmmConfig::indexed_comm_plan = true`)
-  and its finalizers sort every list after grouping
-  (`CommunicationPlan.hpp:1516`, `:1546`). `impl::for_each_target_group` has no
-  caller outside those two finalizers.
-- `partition_cells` returns early at `_comm_size == 1` after the vertex sort
-  (`TreePartitioner.hpp:444-449`), so at np 1 only the sort is on O3's path.
-  Its profiling block (`:637-724`, rank 0, `reporting_enabled()` only) is off
+- The indexed plan build is the default (`FmmConfig::indexed_comm_plan = true`).
+  Its finalizers group emissions by target with `impl::for_each_target_group`
+  (`CommunicationPlan.hpp:1470`); the M2L finalizer then calls
+  `sort_interaction_lists`, and the P2P finalizer sorts each list as it fills
+  it. O2's presorted, parallel finalize is not applied (V1 REJECT, revert
+  `ee647b8`).
+- `partition_cells` times its vertex list, sort, bands, suppliers and graph
+  under the level-2 key `partition_graph` (`TreePartitioner.hpp:417`), and the
+  communicator split, ParMETIS, failure `MPI_Allreduce` and `MPI_Allgatherv`
+  under `partition_parmetis` (`:599`), each in its own brace block
+  (`[O3-timers]` `b378eb4`). It sorts the vertices on keys shifted once per
+  vertex, and `add_edge` finds a key's Morton position with
+  `impl::find_sorted_key` (`:389`, called at `:550`) in a key-sorted
+  `(key, m)` vector (O3, kept by V1: `56b53aa`, reverted as `8cc17df` and
+  restored as `ecf6a35`). It returns early at `_comm_size == 1` after the
+  vertex sort, inside the `partition_graph` block (`:474`), so at np 1 only the
+  sort is on O3's path.
+  Its profiling block (`:680`, rank 0, `reporting_enabled()` only) is off
   in the suite: `maintain_replay` calls `set_reporting(false)`
   (`maintain_replay.cpp:627`).
 - The baseline for all metrics is `/p/lustre5/stewartj/Canopy/opt_baseline/runs`
-  from commit `5c0363b`; it is being produced, and V1 cannot start until it has
-  `rep_exact_np01.log`, `rep_exact_np04.log` and a `JOBID` file. The table in
-  Problem is from an earlier run and only indicative.
-- `scripts/tuolumne/opt_profile/` exists in the main checkout
-  (`/g/g20/stewartj/research-bridges/canopy-dev/Canopy`) and may be absent
-  from the clone's `5c0363b`; V1j uses whichever copy exists, clone first.
+  from commit `5c0363b`. It is complete: it has `rep_exact_np01.log` and
+  `rep_exact_np04.log`, `opt_baseline/JOBID` is `f3pyUehLtCaK`, and that job's
+  log ends `### suite status=0`. The table in Problem is from an earlier run and
+  only indicative.
+- `scripts/tuolumne/opt_profile/` exists in the clone (`opt_profile.py`,
+  `README.md`, `run_opt_profile.flux`, `stage_opt_profile.sh`); V1j uses the
+  clone's copy.
 - The work happens in the clone
   `/g/g20/stewartj/research-bridges/canopy-dev/Canopy-opt-exact-maintain`,
   branch `opt/exact-maintain`, build directory `build-tuolumne/` inside it.
-  Nothing is implemented yet.
+  O0 added the gate script `scripts/tuolumne/run_ctest_opt_exact_maintain.flux`
+  and configured `build-tuolumne/` with `run_cmake_tuolumne.sh`.
 
 Known pre-existing defects in the gate stems' neighbourhood (README Known
 Issues): HIP results are not bit-reproducible run to run, so the bitwise line
@@ -308,7 +325,7 @@ Shared definitions used by the exit criteria:
   "Tagged lines match O0" means `diff` of this output for the task's log and
   O0's SERIAL log is empty, after removing lines of tests the task added.
 
-### O0 — Configure the clone, add the gate script, record the gate at `5c0363b` — **NOT STARTED**
+### O0 — Configure the clone, add the gate script, record the gate at `5c0363b` — **DONE**
 **Depends on:** none
 **Fill in:** `scripts/tuolumne/run_ctest_opt_exact_maintain.flux` (new).
 **Removes:** nothing
@@ -339,22 +356,34 @@ and gives the path of `ctest-oem-o0-serial.<jobid>.LastTest.log` with a
 non-zero tagged-line count. A failure here is recorded, not fixed: later tasks
 must not add failures beyond this list.
 
-### O1 — Re-key migrated particles with `rebin` instead of a second build — **NOT STARTED**
+**Met.** Gate job `fBeDtas9H` (tag `o0`, all eight stems) logged provenance
+HEAD `38df2dc` (`[O0] gate script`, source identical to `5c0363b`), a clean
+`git status` for `src examples tests`, and both `ctest ... rc=0` lines: SERIAL
+48/48 passed (656 s), HIP 32/32 passed (270 s). No entry failed.
+`build-tuolumne/ctest-oem-o0-serial.fBeDtas9H.LastTest.log` has 2083 tagged
+lines.
+
+### O1 — Re-key migrated particles with `rebin` instead of a second build — **DONE**
 **Depends on:** O0
 **Fill in:** `src/Canopy_Solver.hpp` — new private helper
 `template <int PositionIdx, class AoSoA> void _rekey_migrated( AoSoA& particles )`,
 its calls in `_finish_topology_change` and `_finish_topology_stable`, and the
 flow comments at `:418`, `:481`, `:549`, `:578`, `:1075`;
+`src/Canopy_TreePartitioner.hpp` — `sort_particles_by_leaf` throws
+`std::logic_error` when `particle_keys()` and the AoSoA differ in size (its
+classify kernel reads `particle_keys()` at every AoSoA index);
 `tests/tstTreeBuilder.hpp` — test `TreeBuilder.rebinRootRounding`;
 `tests/tstMultiSolve.hpp` — test `MultiSolve.MigrateRekeyMatchesBuild`.
 **Removes:** the `_builder.build( positions, _num_local )` calls at
 `Solver.hpp:1033-1035` and `:1076-1078` (replaced by `_rekey_migrated`), and
 the comment "Rebuild particle_keys for the (now migrated) particles"
-(`:1075`). The flow comments list `rebin` in place of the post-migration
-`build`.
+(`:1075`). The flow comments of `migrate()` and `rebalance()` list `rebin` in
+place of the post-migration `build`; those of `setup()` and `rebuild()` keep
+`_full_setup`'s post-migration `build` and lose the trailing `→ build` after
+`sort_by_leaf`, which no code runs.
 **Reference:** `TreeBuilder::rebin` (`TreeBuilder.hpp:1164-1265`);
-`TreeBuilder.rebinUnmoved` (`tests/tstTreeBuilder.hpp:1176-1247`) for the
-key/count comparison pattern; `Solver::_rank_imbalance` (`Solver.hpp:320-334`)
+`TreeBuilder.rebinUnmoved` (`tests/tstTreeBuilder.hpp:1178-1248`) for the
+key/count comparison pattern; `Solver::_rank_imbalance` (`Solver.hpp:799-813`)
 for the leaf-total loop; the `[Canopy diag]` print pattern at `:910-925`.
 **Do:**
 1. `_rekey_migrated`, collective, called where the second build was, inside
@@ -377,10 +406,9 @@ for the leaf-total loop; the `[Canopy diag]` print pattern at `:910-925`.
 3. `TreeBuilder.rebinRootRounding`: on rank 0 only, particles spanning
    $x \in$ [`0.49543508709194095`, `0.9449261518806791`] with both
    extremes present and smaller y/z extents; zero tolerances; `build()` then
-   `rebin()` on the same positions: assert `strays == 1` over all ranks, the
-   stray's key is `ROOT_KEY`. Verify the pair still rounds that way
-   (`c - h > lo` in double) before relying on it; pick another pair otherwise
-   and say so in the log.
+   `rebin()` on the same positions: assert the pair gives `c - h > lo` in bare
+   double, `strays == 0` over all ranks, and neither extreme's key is
+   `ROOT_KEY` (the bounding-box pad holds both).
 4. `MultiSolve.MigrateRekeyMatchesBuild`: a `Solver` with zero tolerances on a
    cloud including the step-3 extremes, `setup`, a small displacement that
    keeps every particle inside the root box, `auto_maintain`, then `migrate`.
@@ -389,17 +417,34 @@ for the leaf-total loop; the `[Canopy diag]` print pattern at `:910-925`.
    `is_leaf`, `global_count`, and every local particle key equal
    `solver.builder()`'s.
 5. Gate tag `o1`, stems `TreeBuilder|MultiSolve|LaplaceSolve|CartesianTaylorSolve`.
-6. Failure direction, not committed: with the `strays > 0` fallback disabled,
-   rerun `Canopy_Test_MultiSolve_MPI_SERIAL` at np 1 and record that
-   `MigrateRekeyMatchesBuild` fails on a particle key or `global_count`
-   mismatch. Restore and rebuild.
+6. Failure direction, not committed: with the re-key skipped (no `rebin` in
+   `_rekey_migrated`), run `MultiSolve.MigrateRekeyMatchesBuild` from
+   `Canopy_Test_MultiSolve_MPI_SERIAL` at np 1-4 and record the failure. At
+   np 1-2 no particle changes rank in this cloud, so the stale keys are still
+   correct and the test passes; at np 3-4 `sort_particles_by_leaf` throws its
+   size `std::logic_error`. Restore and rebuild.
 **Exit criterion:** gate `o1` passes every entry that passed in O0, including
 both new tests at every rank count; tagged lines match O0; the progress log
-records step 6's failing assertion text, the count of
+records step 6's failure text, the count of
 `[Canopy diag] rekey fallback` lines in `ctest-oem-o1-serial.*.LastTest.log`,
 and the `-Wall -Wextra` comparison for `tstMultiSolve` SERIAL.
 
-### O2 — Presorted, parallel finalize of the indexed communication plan — **NOT STARTED**
+**Met.** Gate `fKyyveeb1` (tag `o1`, HEAD `7122ffc`, clean `git status` for
+`src examples tests`): SERIAL 24/24 and HIP 16/16 passed. `MigrateRekeyMatchesBuild`
+and `rebinRootRounding` report `OK` on every rank of SERIAL np 1-6 and HIP np 1-4.
+O0's 1686 tagged lines for the four stems all appear in the O1 SERIAL log with
+the same multiplicity, and the only extra lines are the 25 printed by
+`MigrateRekeyMatchesBuild`. `ctest-oem-o1-serial.fKyyveeb1.LastTest.log` has 0
+`[Canopy diag] rekey fallback` lines. Step 6, with the re-key skipped: the test
+passes at np 1-2, where no particle changes rank, and at np 3-4 it fails with
+`sort_particles_by_leaf`'s `std::logic_error` ("builder has 201 particle keys
+for 185 particles; …"); without that check it segfaulted. `-Wall -Wextra`
+for `tstMultiSolve` SERIAL gives the same 8 warnings before and after, none in a
+changed file. No post-migration `build` is left in `_finish_topology_*`
+outside `_rekey_migrated`'s fallback, and the "Rebuild particle_keys" comment
+is gone.
+
+### O2 — Presorted, parallel finalize of the indexed communication plan — **DONE**
 **Depends on:** O0
 **Fill in:** `src/Canopy_CommunicationPlan.hpp` — `build_index_tables`
 (adds `_key_rank`), `finalize_m2l_plan_indexed`, `finalize_p2p_plan_indexed`,
@@ -449,15 +494,32 @@ plan comparison at `:96-150`.
 match O0; step 6 passes at N = 1 and 4; the log records step 7's failure text
 and the `-Wall -Wextra` comparison for `tstCommunicationPlan` SERIAL.
 
-### O3 — Partition graph without per-edge hashing — **NOT STARTED**
+**Met.** Gate `f3q9qEnWxQ9m` (tag `o2`, HEAD `66edec0`, clean `git status` for
+`src examples tests`): SERIAL 30/30 and HIP 20/20 passed, as in O0. Tagged
+lines of the five stems: all 1700 of O0's appear in the O2 SERIAL log with the
+same multiplicity; the 25 extra lines are exactly those O1's
+`MigrateRekeyMatchesBuild` adds (O2's multiset equals O1's on the shared
+stems `MultiSolve|LaplaceSolve`). Step 6 (`f3q9hzr1jUWs`, HIP binary,
+`OMP_NUM_THREADS=8`, one APU per rank): `*IndexedMatchesLegacy*` passes, 3
+tests on every rank, at N = 1 and 4. Step 7 (`f3q9cu1SmdzP`, M2L lists filled
+in descending order): `testIndexedMatchesLegacyBasic` fails on both ranks at
+`tstCommunicationPlan.hpp:135` with "m2l list of <key>" (1476 such failures, no
+"p2p list of"). `-Wall -Wextra` for `tstCommunicationPlan` SERIAL gives the
+same 6 warnings before (`2cd4167`, source equal to `5c0363b`) and after
+(`66edec0`), including the 2 unused-`ownership` ones in
+`CommunicationPlan.hpp`; the build of the ten targets shows no warning from
+that header. `impl::for_each_target_group`, the `sort_interaction_lists()` call
+and the per-list `std::sort` in the indexed finalizers, and "both builds" are
+gone.
+
+### O3 — Partition graph without per-edge hashing — **DONE**
 **Depends on:** O0
 **Fill in:** `src/Canopy_Profiling.hpp` — `TIMER_PARTITION_GRAPH = "partition_graph"`
 and `TIMER_PARTITION_PARMETIS = "partition_parmetis"` beside `TIMER_PARTITION`
 (`:98`); `src/Canopy_TreePartitioner.hpp` — `partition_cells`, and a new
 `impl` (or file-local) sorted-key lookup helper.
-**Removes:** `m_of_key` (`TreePartitioner.hpp:498-501`) and its `find` in
-`add_edge` (`:514-521`); the shifting comparator of the vertex sort
-(`:401-409`).
+**Removes:** `m_of_key` and its `find` in `add_edge`; the shifting comparator
+of the vertex sort.
 **Reference:** `partition_cells` as it is; `CANOPY_SCOPED_TIMER_DETAILED`
 (`Canopy_Profiling.hpp:594-597`) as used in `CommunicationPlan::build`.
 **Do:**
@@ -482,13 +544,25 @@ and `TIMER_PARTITION_PARMETIS = "partition_parmetis"` beside `TIMER_PARTITION`
 4's differing line and the `-Wall -Wextra` comparison for `tstTreePartitioner`
 SERIAL.
 
-### V1j — Build, stage and submit the optimization profiling suite — **NOT STARTED**
+**Met.** Gate `o3` (`f3qAWUDdyRJ7`, HEAD `db36861`, clean `src`): SERIAL 18/18
+and HIP 12/12, `LaplaceSolve.bitForBitArtifacts` OK on both np 2 ranks. Tagged
+lines: O0 vs O3 on `TreePartitioner` 97 = 97, equal; O1 vs O3 on
+`MultiSolve|LaplaceSolve` 1425 = 1425, equal; the 25 lines O3 adds to O0 on the
+three stems are exactly O1's `MigrateRekeyMatchesBuild` lines. Step 4
+(`f3qAPJbtX2By`, neighbour weight 2): 47 of O0's 77 np 3 MultiSolve
+`partition` lines change hash. `-Wall -Wextra` on `tstTreePartitioner` SERIAL:
+the same 4 `TreeBuilder.hpp` warnings at `2cd4167` and `56b53aa`. `grep -n
+m_of_key src/` is empty; `git diff 5c0363b -- src/Canopy_Profiling.hpp` adds
+two lines only.
+
+### V1j — Build, stage and submit the optimization profiling suite — **DONE**
 **Depends on:** O1, O2, O3
 **Fill in:** nothing in the repository.
-**Submits:** `run_opt_profile.flux` (from `scripts/tuolumne/opt_profile/` of
-the clone if present, else of `/g/g20/stewartj/research-bridges/canopy-dev/Canopy`);
+**Submits:** `run_opt_profile.flux` (the clone's
+`scripts/tuolumne/opt_profile/`);
 4 nodes × 60 min, `pdebug`, bank `unm` (the script's own directives);
-expected run time 35-45 min (`scripts/tuolumne/opt_profile/README.md`);
+expected run time about 20 min (baseline job `f3pyUehLtCaK`, same twelve
+launches, ran 17.5 min; `scripts/tuolumne/opt_profile/README.md`);
 staged directory `/p/lustre5/stewartj/Canopy/opt_exact-maintain/stage_<sha>`;
 output `/p/lustre5/stewartj/Canopy/opt_exact-maintain/runs_<sha>`, job log
 `/p/lustre5/stewartj/Canopy/opt_logs/canopy-opt-profile.<jobid>.log`.
@@ -510,22 +584,36 @@ branch"; `stage_opt_profile.sh`.
 file; `$D/stage_$SHA/COMMIT` equals `git rev-parse HEAD` and
 `$D/stage_$SHA/DIRTY` is empty; `flux batch` printed a job ID, which is on the
 log's `**Jobs:**` line.
+**Met.** At HEAD `b7a915f` (O3 `56b53aa` plus `tasks/`/`scripts/` commits only;
+`git status --porcelain -- src examples` empty), `scaling_breakdown`,
+`scaling_breakdown_ct` and `maintain_replay` built in `build-tuolumne/` with
+`BUILD_RC=0` (log `build-tuolumne/v1j_make.log`); the log has no warning naming
+`Canopy_Solver.hpp`, `Canopy_CommunicationPlan.hpp`,
+`Canopy_TreePartitioner.hpp` or `Canopy_Profiling.hpp`, and no warning other
+than Kokkos HIP occupancy ones. `stage_b7a915f/COMMIT` is
+`b7a915f3b9860b93a6553b0cb957d0c1a99db9a3`, equal to `git rev-parse HEAD`, and
+`DIRTY` is empty. The wrapper printed job `f3qAcudUXfZ9`, which was running
+(`R`, `tuolumne[1018-1021]`) at the confirming query.
 
-### V1 — Judge each optimization against the baseline and settle README — **NOT STARTED**
+### V1 — Judge each optimization against the baseline and settle README — **DONE**
 **Depends on:** V1j
 **Fill in:** `README.md` Future Optimizations entries "Replace the second tree
 build of a maintenance call with `rebin`", "Rebuild the communication plan
 incrementally, or into flat arrays", "Partition cost on small trees", "Build
 the rebin mirrors only when `rebin` needs them"; `git revert` of rejected
 optimizations.
-**Removes:** per verdict: a kept optimization's README entry; a rejected
-optimization's commits (by `git revert`, never history rewriting).
+**Removes:** per verdict: a kept O1's README entry; from a kept O2's or O3's
+entry, the candidate that optimization implemented; a rejected optimization's
+code commits (by `git revert`, never history rewriting).
 **Reference:** `scripts/tuolumne/opt_profile/README.md`, "Comparing" and "The
 acceptance rule".
 **Do:**
 1. The job log ends `### suite status=0`; its provenance commit equals the
-   staged `COMMIT`. A launch that failed is a defect: find the cause, fix it,
-   resubmit as V1j did, and end the session.
+   staged `COMMIT`. A launch without its done marker is a defect: find the
+   cause, fix it, resubmit as V1j did, and end the session. `rc=139` on the
+   multi-node `lap_*16`/`ct_*16` launches is the exit segfault of README Known
+   Issues ("Multi-node HIP runs of `scaling_breakdown` segfault at exit"),
+   present in the baseline job too, not a failed launch.
 2. The baseline has `rep_exact_np01.log`, `rep_exact_np04.log` and `JOBID`.
 3. Compare:
    ```bash
@@ -537,7 +625,7 @@ acceptance rule".
        --metric 'rep_exact_*:maintain:repartition'
    ```
 4. `repartition` holds the particle migration and ParMETIS, so it is
-   communication-heavy: if O3's improvement is in $[0, 10)$ %, submit a second
+   communication-heavy: if O3's improvement is in $(-10, 10)$ %, submit a second
    suite run from the same stage to `$D/runs_${SHA}_r2`, log its job, and end
    the session; the next V1 session judges O3 on the mean improvement of the two
    runs. O1 and O2 are host or device compute and take one run.
@@ -546,16 +634,45 @@ acceptance rule".
    log whether the regressed config and state run code a kept optimization
    changed; such a regression rejects that optimization.
 6. Per optimization:
-   - **KEEP** (≥ 5 %, no attributable regression): delete its README entry.
-     If O1 is kept, rewrite "Build the rebin mirrors only when `rebin` needs
-     them" to the residual: the first build of `Solver::_full_setup` builds
-     mirrors that no `rebin` reads under `ExactTopology`, once per `setup()`,
-     `rebuild()` or escape; not measured.
-   - **REJECT**: `git revert` its `[O<k>]` commits (never `[O0]` or
-     `[O3-timers]`), newest first, one revert commit each; append to its README
-     entry one sentence: the metric, base and new seconds, improvement, and the
-     flux job ID.
-7. If anything was reverted: rebuild the eight O0 stems' targets and run the
+   An optimization is kept on **any** improvement of its target metric
+   (> 0 %), as `scripts/tuolumne/opt_profile/README.md`, "The acceptance
+   rule", states; the 5 % `drv_call_wall` regression rule of step 5 is
+   unchanged. `opt_profile.py compare` (threshold default 0) marks it so. The
+   `compare` output of the V1 session that ran before this rule (5 %
+   threshold) is re-read with it. O3 is judged on the mean of its two runs.
+   - **KEEP** (> 0 %, no attributable regression). The measured sentence
+     below is: the metric, base and new seconds, improvement, and the flux job
+     ID(s).
+     - O1: delete "Replace the second tree build of a maintenance call with
+       `rebin`", and rewrite "Build the rebin mirrors only when `rebin` needs
+       them" to the residual: the first build of `Solver::_full_setup` builds
+       mirrors that no `rebin` reads under `ExactTopology`, once per
+       `setup()`, `rebuild()` or escape; not measured.
+     - O2: rewrite "Rebuild the communication plan incrementally, or into flat
+       arrays" to what remains: flat index arrays in place of the key-hashed
+       lists and a device-side build, both deferred because their main
+       consumer, `DownwardSweep::build_interaction_list_device`, is rewritten
+       by opt-ilist-build; an incremental plan, rejected because every
+       `Rebalance` repartitions and `ParMETIS_V3_AdaptiveRepart` can move cell
+       ownership anywhere in the tree. Its figures and the claim that the
+       finalizer sorts every list describe the code before O2: replace them
+       with one sentence saying the indexed finalizers group presorted and
+       fill in parallel, plus the measured sentence.
+     - O3: rewrite "Partition cost on small trees" to the serial-METIS
+       candidate alone (one rank partitions serially below a size threshold;
+       the vertex list is already replicated), noting that it changes the
+       partition and with it the committed np 2 references of
+       `LaplaceSolve.bitForBitArtifacts`; drop the sorted-key-lookup candidate
+       and the `unordered_map` description; add one sentence saying the graph
+       uses a sorted-key lookup, plus the measured sentence. O3's code is
+       reverted at `HEAD` (`8cc17df`, made under the 5 % threshold): restore
+       it with `git revert 8cc17df`, commit prefixed `[O3]`.
+   - **REJECT** (≤ 0 %, or an attributable regression): `git revert` its
+     code commits, newest first, one revert commit each — O1: `7122ffc`, `f316097`; O2: `66edec0`; O3: `56b53aa`.
+     Never `[O0]`, `[O3-timers]` (`b378eb4`), or the `[O<k>]` commits that
+     touch only `tasks/` or `scripts/`. Append to its README entry the
+     measured sentence.
+7. If anything was reverted or restored: rebuild the eight O0 stems' targets and run the
    gate with tag `v`, all eight stems.
 8. Commit the README edits as `[V1] ...`. Record every metric line, the
    `drv_call_wall` rows, the `partition_graph`/`partition_parmetis` medians
@@ -564,18 +681,41 @@ acceptance rule".
 **Exit criterion:** `compare` was run with exactly the three metrics above
 against `opt_baseline/runs` and its output is in the log; for each of O1, O2,
 O3 the log states KEEP or REJECT with the number, and `git log` and
-`README.md` agree with it (kept: entry absent, commits present; rejected:
-revert commits present, entry ends with the measured sentence and job ID); no
+`README.md` agree with it (kept O1: commits present, its entry absent, the rebin-mirrors
+entry rewritten to the residual; kept O2 or O3: commits present, entry holds
+only the out-of-scope candidates of step 6 and the measured sentence;
+rejected: revert commits present, entry ends with the measured sentence and
+job ID); no
 kept optimization has an attributable `drv_call_wall` regression of 5 % or
 more; if step 7 ran, gate `v` passes every entry that passed in O0.
 
+**Met.** Both suite runs (`f3qAcudUXfZ9`, `f3qAsWEVeaeK`, stage
+`stage_b7a915f`) end `### suite status=0` with provenance commit equal to
+`stage_b7a915f/COMMIT`; only the four 16-rank launches exit `rc=139` (Known
+Issues). `compare` with exactly the three metrics against `opt_baseline/runs`
+(threshold 0 %): `builder_build` +96.3 % / +96.1 %, `comm_plan_build` +8.2 % /
++8.7 %, `repartition` +5.0 % / +2.2 % (mean +3.6 %); output in the log. O1
+KEEP: `f316097`, `7122ffc` present, its README entry deleted, rebin-mirrors
+entry rewritten to the residual. O2 REJECT on its attributable
+`rep_exact_np04 maintain` `drv_call_wall` regression (−10.2 % / −11.5 %, from
+`commplan_finalize_p2p`): reverted `ee647b8`, entry ends with the measured
+sentence and job ID. O3 KEEP: `56b53aa` present (revert `8cc17df` undone by
+`ecf6a35`), entry holds the serial-METIS candidate, the sorted-lookup sentence
+and the measured sentence. The other `drv_call_wall` rows at or below −5 %
+(`lap_w16` warmA, `lap_np01` warmB, `lap_np04` cold, each in one run only) are
+solves that run no changed code. The 16-target rebuild (`v1_make.log`,
+`BUILD_RC=0`) has no warning naming the three changed headers. Gate `v`
+`f3qBJZHwmsKd` at `e1353c8`: SERIAL 48/48, HIP 32/32, both `rc=0`.
+`git diff 5c0363b -- README.md` touches only the four entries plus the
+`:425` pointer from the earlier commit `5902fb6`.
+
 ## Known risks
 
-**R1 — O1's fallback fires often on zero-tolerance configurations.** Presents
-as `[Canopy diag] rekey fallback` lines and, there, a `builder_build` larger
-than before (rebin plus build). The suite uses tolerance 0.1 and should show
-none; tests use 0 and will. If the suite shows fallbacks, a particle sits on a
-root-cube face despite padding: print the stray's coordinates against
+**R1 — O1's fallback fires.** Presents as `[Canopy diag] rekey fallback`
+lines and, there, a `builder_build` larger than before (rebin plus build). The
+$10^{-10}$ bounding-box pad should keep every run, tests and suite, at none.
+If one shows fallbacks, a particle sits on a root-cube face or reaches a
+missing child despite the pad: print the stray's coordinates against
 $c \pm h$ before changing anything.
 
 **R2 — O1's conservation check throws.** Means `repartition` or
@@ -596,11 +736,12 @@ thread, which ctest never uses; presents as step 6 failing intermittently, or
 as a suite-run crash in `commplan_finalize_*`. The duplicate-key throw in the
 serial pass is what rules out two iterations writing one list.
 
-**R5 — O3 falls short of 5 %.** `repartition` at np 1 is mostly migration
+**R5 — O3's improvement is small.** `repartition` at np 1 is mostly migration
 and ownership refresh (the graph is not built there), and at np 4 ParMETIS and
 the migration dominate. The `partition_graph` and `partition_parmetis` keys in
-the suite run show the split; a REJECT with a small `partition_graph` is the
-expected outcome, not a defect. The second-run rule (V1 step 4) covers noise.
+the suite run show the split; a small improvement with a small
+`partition_graph` is the expected outcome, not a defect. The second-run rule
+(V1 step 4) covers noise.
 
 **R6 — Run-to-run noise on the metrics.** `comm_plan_build` is host compute
 on one rank's lists and steady to a few percent; `builder_build` after O1 is
