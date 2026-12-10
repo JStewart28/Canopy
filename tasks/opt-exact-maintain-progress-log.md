@@ -435,3 +435,97 @@ is about profiling builds, unrelated. Convention greps against `5c0363b`: no
    session can.
 
 **Affects:** none
+
+## O3
+
+**Commits:** `b378eb4` `[O3-timers] partition_graph and partition_parmetis timers in partition_cells`;
+`56b53aa` `[O3] partition graph without per-edge hashing`; `db36861`
+`[O3] scripts: step 4 failure-direction run`; the `[O3] docs(tasks)` commit
+that follows (design doc DONE + this section).
+**Jobs:** gate `f3qAWUDdyRJ7`,
+`scripts/tuolumne/run_ctest_opt_exact_maintain.flux o3 'TreePartitioner|MultiSolve|LaplaceSolve'`;
+log `build-tuolumne/canopy-ctest-opt-exact-maintain.f3qAWUDdyRJ7.log`,
+`build-tuolumne/ctest-oem-o3-{serial,hip}.f3qAWUDdyRJ7.LastTest.log`. Passing
+direction: HEAD `db36861` (src equal to `56b53aa`), empty
+`git status --porcelain -- src examples tests`, SERIAL 18/18 (195 s), HIP
+12/12 (108 s), both `rc=0`, job exit 0. Step 4 `f3qAPJbtX2By`,
+`scripts/tuolumne/run_oem_o3_fail.flux` (no arguments); log
+`build-tuolumne/canopy-oem-o3-fail.f3qAPJbtX2By.log`. Failing direction, as
+intended: provenance shows the one-line diff
+`add_edge( lattice_to_key( nbu, c.depth ), 1 )` → `…, 2 )`; the binary still
+passes its 19 tests (`np=3 rc=0`, the weight is not checked by any test), and
+its `partition` hashes differ from O0's.
+
+- **Decisions (from the task prompt).** Each timed region is its own brace
+  block holding a `CANOPY_SCOPED_TIMER_DETAILED` guard (the macro's guard name
+  pastes `__LINE__` unexpanded, so two in one scope would collide). The
+  locals later code reads (`vtx`, `n`, `band_cells`, `num_bands`, `ncon`,
+  `result`, `vtxdist`, `gid_of_m`, `m_of_gid`, `n_local`, `xadj`, `adjncy`,
+  `adjwgt`, `vwgt`) are declared before the `partition_graph` block and
+  assigned inside it; `n_keep` and `all_parts` before the `partition_parmetis`
+  block. `deepest` and `g_lo` are read only inside the graph block and stay
+  there. No lambda, no `std::optional<ScopedTimer>`. The `_comm_size == 1`
+  early return is inside the `partition_graph` block. The part-range check,
+  the `result` fill and the profiling block are outside both blocks.
+  `[O3-timers]` is the same statements in the same order (declarations with
+  constructor arguments became `assign` calls) plus two keys in
+  `Canopy_Profiling.hpp`; no `PhaseEntry` table changes.
+- **Sorted lookup.** `inline int impl::find_sorted_key( const std::vector<std::pair<MortonKey,int>>&, MortonKey )`
+  next to `partition_cells`: `std::lower_bound` on `.first` and an equality
+  test, `-1` when absent. `partition_cells` builds `m_by_key` (`(cells[vtx[m]].key, m)`
+  for every `m`, `std::sort`); keys are distinct (sentinel bit,
+  `ROOT_KEY = 1`), so the lookup equals `m_of_key.find`. `add_edge` pushes
+  nothing on `-1`. `<utility>` added to the includes. The returned `result`
+  map is unchanged.
+- **Shifted-key sort.** After the vertex loop, `std::vector<MortonKey> shifted( cells.size() )`
+  holds `cells[i].key << 3*(deepest - depth)` for each vertex `i`; the sort
+  compares `shifted`, then depth, as the comparator did.
+- **Step 4 differing line.** np 3 MultiSolve `[Canopy diag] partition`
+  lines: O0 (`ctest-oem-o0-serial.fBeDtas9H.LastTest.log`) 77, fail run 79 (O1's
+  test adds 2); 47 of O0's 77 are absent from the fail run (47 of O1's 79 as
+  well). First O0 line missing:
+  `[Canopy diag] partition method=AdaptiveRepart np=3 nverts=122 B=3 bands=3-4,5-5,6-6 band_cells=48,24,24 imbalance=2.1050,1.3750,1.7500,1.0000 pc_pairs=72 pc_cut=0.0417 pc_cut_vote=0.0833 ranks_without_leaf=0 hash=0x73725a869ce547bc`;
+  first fail-run line absent from O0:
+  `[Canopy diag] partition method=AdaptiveRepart np=3 nverts=122 B=3 bands=3-4,5-5,6-6 band_cells=48,24,24 imbalance=2.1050,1.1250,1.0000,1.0000 pc_pairs=72 pc_cut=0.0139 pc_cut_vote=0.0139 ranks_without_leaf=0 hash=0x3ea6d8b73859d83c`.
+  Source restored (`git status --porcelain -- src` empty) and the six targets
+  rebuilt before the gate.
+- **Tagged lines** (`build-tuolumne/oem_tagged_compare.sh`). O0 vs O3, three
+  stems: 1497 vs 1522, no O0 line missing, and the 25 extra lines are
+  identical to the 25 O0 vs O1 gives on `MultiSolve|LaplaceSolve`
+  (`MigrateRekeyMatchesBuild`). O1 (`ctest-oem-o1-serial.fKyyveeb1.LastTest.log`)
+  vs O3 on `MultiSolve|LaplaceSolve`: 1425 = 1425, multisets equal. O0 vs O3
+  on `TreePartitioner`: 97 = 97, equal.
+- **`-Wall -Wextra`, `tstTreePartitioner` SERIAL.** Helper
+  `build-tuolumne/wextra_partitioner.sh <tag> [srcroot]` (from
+  `wextra_commplan.sh`). Before `git archive 2cd4167`, after
+  `git archive 56b53aa`: the same 4 warnings (`TreeBuilder.hpp` unused
+  `inf` ×2, `-Wreorder-ctor` ×2). Lists
+  `build-tuolumne/oem_o3_wextra_{before,after}.txt`.
+- **Build.** Only the six `Canopy_Test_{TreePartitioner,MultiSolve,LaplaceSolve}_MPI_{SERIAL,HIP}`
+  targets. `timeout 90 make` never got past the MultiSolve SERIAL TU (one
+  compile exceeds 90 s; four cut passes), so each build ran detached through
+  `build-tuolumne/oem_o3_make.sh <log> <targets>` and was polled to
+  `BUILD_RC=0`: `oem_o3_timers_build.log`, `oem_o3_build.log`,
+  `oem_o3_fail_build.log` (MultiSolve SERIAL only), `oem_o3_rebuild.log`. No
+  warning names `Canopy_TreePartitioner.hpp` or `Canopy_Profiling.hpp` (only
+  Kokkos HIP occupancy warnings). No `.clang-tidy` or `compile_commands.json`,
+  so clang-tidy was not run.
+- **Removes, checked.** `grep -rn m_of_key src/` empty; the vertex sort
+  comparator reads `shifted[]` only. Convention greps: no
+  `KOKKOS_ENABLE_`/`MPI_COMM_WORLD`/`Kokkos::View`/history words in the O3
+  diffs; `git diff 5c0363b -- src/Canopy_Profiling.hpp` is two added lines.
+- **Design doc.** O3 entry, Approach O3 and "Current state" re-cited to the
+  code as it is (`partition_cells` `:400-769`, sort `:432-441`, `m_by_key`
+  `:531-534`, helper `:384-398`, early return `:474-479`, profiling block
+  `:679-766`); Removes lists the removed items without line numbers.
+- **Optimization opportunity.** `partition_graph` still builds `m_by_key` by
+  an $O(n \log n)$ sort each call; `vtx` is already in shifted-key order, and
+  for vertices of one depth that is key order, so a per-depth merge (or
+  key-sorted `cells` input, if `TreeBuilder` guarantees it) would make it
+  $O(n)$. The `std::unordered_map` `result` fill and `_cell_owner_map` lookups
+  in the supplier loop remain hash-driven. Not added to `Optimizations.md`
+  (outside this loop's writable paths).
+
+**Affects:** V1 — `partition_graph` and `partition_parmetis` (level 2) exist
+under `partition`/`repartition`, from `[O3-timers]` (`b378eb4`); a REJECT
+reverts `[O3]` (`56b53aa`) alone and must leave `[O3-timers]` in place.

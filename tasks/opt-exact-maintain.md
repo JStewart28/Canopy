@@ -160,13 +160,13 @@ The hash-driven build (`set_indexed_build(false)`) keeps its own finalizers and
 
 ### O3 — partition graph without per-edge hashing
 
-`partition_cells` (`TreePartitioner.hpp:381-726`) sorts the vertex list with a
-comparator that shifts both keys on every comparison (`:401-409`), and
-looks up every parent, child and 26 neighbours of each local vertex in
-`std::unordered_map<MortonKey, int> m_of_key` (`:498-521`, `:522-557`). O3
-precomputes each vertex's shifted key once, sorts on it, and replaces
-`m_of_key` with a vector of `(key, m)` sorted by key and searched with
-`std::lower_bound`. The edges are pushed in the same order with the same
+`partition_cells` (`TreePartitioner.hpp:400-769`) sorted the vertex list with
+a comparator that shifted both keys on every comparison, and looked up every
+parent, child and 26 neighbours of each local vertex in a
+`std::unordered_map<MortonKey, int> m_of_key`. O3 precomputes each vertex's
+shifted key once and sorts on it (`:432-441`), and replaces `m_of_key` with a
+vector of `(key, m)` sorted by key (`:531-534`) and searched with
+`std::lower_bound` by `impl::find_sorted_key` (`:384-398`). The edges are pushed in the same order with the same
 weights, so `xadj`, `adjncy`, `adjwgt` and `vwgt` are identical, ParMETIS
 (fixed seed, `options[2] = 15`) returns the same partition, and every
 ownership hash stays the same.
@@ -258,9 +258,16 @@ acceptance rule per optimization and reverts any rejected one alone.
   Its finalizers group emissions with `impl::group_by_target_ranked` (by
   `_key_rank`, then by target), create map entries serially and fill the lists
   in a host `parallel_for`, with no per-list sort (O2).
-- `partition_cells` returns early at `_comm_size == 1` after the vertex sort
-  (`TreePartitioner.hpp:444-449`), so at np 1 only the sort is on O3's path.
-  Its profiling block (`:637-724`, rank 0, `reporting_enabled()` only) is off
+- `partition_cells` times its vertex list, sort, bands, suppliers and graph
+  under the level-2 key `partition_graph`, and the communicator split,
+  ParMETIS, failure `MPI_Allreduce` and `MPI_Allgatherv` under
+  `partition_parmetis`, each in its own brace block. It sorts the vertices on
+  keys shifted once per vertex, and `add_edge` finds a key's Morton position
+  with `impl::find_sorted_key` in a key-sorted `(key, m)` vector. It returns
+  early at `_comm_size == 1` after the vertex sort, inside the
+  `partition_graph` block (`TreePartitioner.hpp:474-479`), so at np 1 only the
+  sort is on O3's path.
+  Its profiling block (`:679-766`, rank 0, `reporting_enabled()` only) is off
   in the suite: `maintain_replay` calls `set_reporting(false)`
   (`maintain_replay.cpp:627`).
 - The baseline for all metrics is `/p/lustre5/stewartj/Canopy/opt_baseline/runs`
@@ -498,15 +505,14 @@ that header. `impl::for_each_target_group`, the `sort_interaction_lists()` call
 and the per-list `std::sort` in the indexed finalizers, and "both builds" are
 gone.
 
-### O3 — Partition graph without per-edge hashing — **NOT STARTED**
+### O3 — Partition graph without per-edge hashing — **DONE**
 **Depends on:** O0
 **Fill in:** `src/Canopy_Profiling.hpp` — `TIMER_PARTITION_GRAPH = "partition_graph"`
 and `TIMER_PARTITION_PARMETIS = "partition_parmetis"` beside `TIMER_PARTITION`
 (`:98`); `src/Canopy_TreePartitioner.hpp` — `partition_cells`, and a new
 `impl` (or file-local) sorted-key lookup helper.
-**Removes:** `m_of_key` (`TreePartitioner.hpp:498-501`) and its `find` in
-`add_edge` (`:514-521`); the shifting comparator of the vertex sort
-(`:401-409`).
+**Removes:** `m_of_key` and its `find` in `add_edge`; the shifting comparator
+of the vertex sort.
 **Reference:** `partition_cells` as it is; `CANOPY_SCOPED_TIMER_DETAILED`
 (`Canopy_Profiling.hpp:594-597`) as used in `CommunicationPlan::build`.
 **Do:**
@@ -530,6 +536,17 @@ and `TIMER_PARTITION_PARMETIS = "partition_parmetis"` beside `TIMER_PARTITION`
 `partition` and `refresh_ownership` hash is unchanged); the log records step
 4's differing line and the `-Wall -Wextra` comparison for `tstTreePartitioner`
 SERIAL.
+
+**Met.** Gate `o3` (`f3qAWUDdyRJ7`, HEAD `db36861`, clean `src`): SERIAL 18/18
+and HIP 12/12, `LaplaceSolve.bitForBitArtifacts` OK on both np 2 ranks. Tagged
+lines: O0 vs O3 on `TreePartitioner` 97 = 97, equal; O1 vs O3 on
+`MultiSolve|LaplaceSolve` 1425 = 1425, equal; the 25 lines O3 adds to O0 on the
+three stems are exactly O1's `MigrateRekeyMatchesBuild` lines. Step 4
+(`f3qAPJbtX2By`, neighbour weight 2): 47 of O0's 77 np 3 MultiSolve
+`partition` lines change hash. `-Wall -Wextra` on `tstTreePartitioner` SERIAL:
+the same 4 `TreeBuilder.hpp` warnings at `2cd4167` and `56b53aa`. `grep -n
+m_of_key src/` is empty; `git diff 5c0363b -- src/Canopy_Profiling.hpp` adds
+two lines only.
 
 ### V1j — Build, stage and submit the optimization profiling suite — **NOT STARTED**
 **Depends on:** O1, O2, O3
