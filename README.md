@@ -1007,6 +1007,13 @@ GPU-aware MPICH still holding IPC/registration state for device buffers that
 `examples/06_maintain_replay` at np 16 on 4 nodes does the same: it prints
 `REPLAY_DONE` and then exits with rc 139 (flux job f3po4qi1KLiT, 2026-12-08).
 It is not known whether other multi-node HIP binaries do.
+The optimization profiling suite
+(`scripts/tuolumne/opt_profile/run_opt_profile.flux`) hits it in its four
+16-rank configs, `lap_np16`, `lap_w16`, `ct_np16` and `ct_w16`: each ends
+rc 139 after `### CANOPY_SCALING done` and leaves one `*.core` file per rank
+in the run directory, while its 1- and 4-rank configs exit cleanly. The
+suite's baseline job f3pyUehLtCaK (commit `5c0363b`) shows it, so it predates
+the opt-ilist-build work (`tasks/opt-ilist-build-progress-log.md`, T1).
 
 ---
 
