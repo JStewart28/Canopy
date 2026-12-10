@@ -1,6 +1,6 @@
 # Cheaper kept-tree maintenance and empty-cell skipping under `AdmissibleTopology`
 
-**Status:** DONE (T1–T6; review and sweep pending)
+**Status:** COMPLETE
 
 ## Problem
 
@@ -258,8 +258,9 @@ named in each task's **Fill in**:
   `_downward.set_cell_occupancy` and `_p2p.set_cell_occupancy` when
   `_builder.complete_octants()` (`:461-465`). `TreeBuilder::complete_octants()`
   exists (`src/Canopy_TreeBuilder.hpp:353`).
-- Measurements on the replay, T6 job `f3po4pck1zF1`, median per evaluation of
-  the mean over ranks (`build-tuolumne/maintain_replay/replay_t6_L2_dense_np01.f3po4pck1zF1.log`,
+- Measurements on the replay without O1 and O2 (cheap-maintain's T6 job
+  `f3po4pck1zF1`; the suite's results with both kept are in the progress log's
+  `## T6`), median per evaluation of the mean over ranks (`build-tuolumne/maintain_replay/replay_t6_L2_dense_np01.f3po4pck1zF1.log`,
   `replay_t6_L4_dense_np04.f3po4pck1zF1.log` in the main checkout):
 
   | key | np 1 | np 4 |
