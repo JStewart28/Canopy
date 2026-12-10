@@ -919,7 +919,7 @@ suite passes is T6's question.
 
 ## T6
 
-**Commits:** `0171eb7` (`Revert "ilist-build C: key the M2L operator cache on the physical width"`, reverts `802d863`); README, design doc, `scripts/tuolumne/run_ctest_ilist_T6.flux` and this section in the following `ilist-build docs:` commit.
+**Commits:** `0171eb7` (`Revert "ilist-build C: key the M2L operator cache on the physical width"`, reverts `802d863`); `fd7dc6d` (`ilist-build docs:`: README, design doc, `scripts/tuolumne/run_ctest_ilist_T6.flux` and this section).
 **Jobs:**
 - `f3q9okMa8qDZ` (T6j's suite job), job log
   `/p/lustre5/stewartj/Canopy/opt_logs/canopy-opt-profile.f3q9okMa8qDZ.log`,
