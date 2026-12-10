@@ -215,3 +215,50 @@ predicts 0 in the suite as well; `builder_build` after O1 times `rebin` alone.
 O3 — `Canopy_TreePartitioner.hpp` gains a size check in
 `sort_particles_by_leaf` (`[O1]` commit `7122ffc`), not in `partition_cells`;
 a V1 revert of O1 also reverts it.
+
+## O1 review
+
+**Verdict:** Passed
+**Reviewed:** `f316097^..b88cffc` (code: `f316097`, `7122ffc`; `c1c54d1`,
+`93d087d`, `b88cffc` are docs only)
+**Evidence:** implementing session's job `fKyyveeb1`, output read in full —
+`scripts/tuolumne/run_ctest_opt_exact_maintain.flux o1 'TreeBuilder|MultiSolve|LaplaceSolve|CartesianTaylorSolve'`,
+log `build-tuolumne/canopy-ctest-opt-exact-maintain.fKyyveeb1.log`. Flux:
+COMPLETED, returncode 0, queue wait under 1 s (inside allocation
+`f3q8u4ArSfdh`), run time 11.1 min. Provenance: HEAD `7122ffc` (every later
+commit touches only `tasks/`), empty `git status --porcelain -- src examples
+tests`, md5 of all 8 binaries. SERIAL `0 tests failed out of 24` (4 stems ×
+np 1-6), `rc=0`; HIP `0 tests failed out of 16` (4 × np 1-4), `rc=0`, so every
+entry that passed in O0 for these stems passes. Failure direction read from
+`build-tuolumne/o1_step6/step6b_np{1..4}.log`: with the re-key skipped,
+`MigrateRekeyMatchesBuild` is `OK` on the 3 ranks of np 1-2 and `FAILED` on all
+7 ranks of np 3-4, each with `sort_particles_by_leaf`'s "builder has N particle
+keys for M particles" `std::logic_error`, as **Met.** states. Tagged-line
+multiset comparison, fallback count (0) and `-Wall -Wextra` lists taken from
+the O1 section; not recomputed.
+
+Diff: four files, all in **Fill in** (the `sort_particles_by_leaf` check was
+added to **Fill in** by user decision, `93d087d`). `_rekey_migrated` follows
+**Do** 1: leaf totals read before and after `_builder.rebin` (not `_rebin`),
+throw naming both totals and the strays, fallback `build()` and the rank-0
+`[Canopy diag] rekey fallback` line on `_comm` under profiling. Both branches
+depend only on global values (`global_count`, `RebinResult::strays`). Both
+calls sit inside the existing `TIMER_BUILDER_BUILD` scopes; every caller of
+`_finish_topology_*` (`migrate`, `rebalance`, `auto_maintain`,
+`_auto_maintain_admissible`) runs `_builder.build()` just before the
+migration, so `rebin`'s mirrors are valid. **Removes** checked: no
+post-migration `build` outside the fallback; `git grep 'Rebuild particle_keys'`
+hits only `tasks/`. Flow comments match the log's account. Convention greps:
+no `KOKKOS_ENABLE`/`MPI_COMM_WORLD` added in `src/`, no history words,
+`Canopy_Profiling.hpp` unchanged, `README.md` untouched by O1, all code commits
+`[O1]`-prefixed. `review_checks.py` candidates (5 K4 deep_copies) are all in
+test setup and were dismissed. No prompt file `tasks/opt-exact-maintain_O1.md`
+remains.
+
+1. [follow-up] `src/Canopy_TreePartitioner.hpp:1292` — the size check throws
+   on the ranks whose counts differ only; a rank whose key count happens to
+   match would go on into later collectives and hang rather than fail. It
+   fires only on a precondition violation (in step 6 every rank threw), and it
+   replaces a segfault, so it is not charged to O1.
+
+**Affects:** none
