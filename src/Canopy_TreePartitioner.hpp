@@ -357,8 +357,10 @@ class TreePartitioner
     //
     // Preconditions:
     //   - partition() or repartition() has been called.
-    //   - builder.build() has been called (so particle_keys reflect the
-    //     current AoSoA order).
+    //   - builder.build() or builder.rebin() has been called on the current
+    //     particles (so particle_keys reflect the current AoSoA order).
+    //     Throws std::logic_error if particle_keys() and the AoSoA differ in
+    //     size.
     //
     // Postconditions:
     //   - The AoSoA has been permuted. Particles are grouped by leaf cell.
@@ -1287,6 +1289,12 @@ void TreePartitioner<MemorySpace, ExecutionSpace>::sort_particles_by_leaf(
     }
 
     auto particle_keys = tree_builder.particle_keys();
+    if ( static_cast<int>( particle_keys.extent( 0 ) ) != N )
+        throw std::logic_error(
+            "Canopy::TreePartitioner::sort_particles_by_leaf: builder has " +
+            std::to_string( particle_keys.extent( 0 ) ) +
+            " particle keys for " + std::to_string( N ) +
+            " particles; build() or rebin() the current particles first" );
     Kokkos::View<int*, memory_space> cell_of_d(
         Kokkos::view_alloc( Kokkos::WithoutInitializing, "cell_of" ),
         static_cast<size_t>( N ) );
