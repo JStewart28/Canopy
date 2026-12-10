@@ -67,13 +67,13 @@ produce, only these depend on the particles:
 | Component | Particle-dependent state | Source on the kept path |
 |---|---|---|
 | `UpwardSweep` | `_particle_cell_idx`, `_num_local_particles` | `TreePartitioner::particle_leaf_cell_idx()`, built on the device by `sort_particles_by_leaf` (`src/Canopy_TreePartitioner.hpp:1402-1420`) |
-| `DownwardSweep` | `_particle_cell_idx`, `_num_local_particles` | borrowed from the `UpwardSweep`, as `setup` does (`src/Canopy_DownwardSweep.hpp:1651`) |
+| `DownwardSweep` | `_particle_cell_idx`, `_num_local_particles` | borrowed from the `UpwardSweep`, as `setup` does (`src/Canopy_DownwardSweep.hpp:1850`) |
 | `P2P` | `_leaf_particle_offsets`, `_particle_to_league` | `TreePartitioner::leaf_particle_offsets()`, and a device fill from it over `_local_leaf_cells` |
 
 Everything else is a function of the cell list, ownership, the plan or the
 kernel parameters and is kept as is. `_multipoles` and `_locals` are kept
 too: `UpwardSweep::execute` and `DownwardSweep::execute` zero them on entry
-(`src/Canopy_UpwardSweep.hpp:734`, `src/Canopy_DownwardSweep.hpp:3688`).
+(`src/Canopy_UpwardSweep.hpp:734`, `src/Canopy_DownwardSweep.hpp:4090`).
 
 `particle_leaf_cell_idx()` equals what `UpwardSweep::build_particle_cell_idx`
 computes (`src/Canopy_UpwardSweep.hpp:448-468`) whenever every particle key
@@ -206,27 +206,36 @@ named in each task's **Fill in**:
   the per-depth lists and `_d_cell_children`, then `build_particle_cell_idx`
   (`:448-468`) mirrors the keys to the host and looks each up in the hash map.
   P2M skips a particle whose index is −1 (`:486-487`).
-- `DownwardSweep::setup` (`src/Canopy_DownwardSweep.hpp:1550-1684`) borrows
+- `DownwardSweep::setup` (`src/Canopy_DownwardSweep.hpp:1749-1900`) borrows
   the upward sweep's cells, reallocates `_locals`, rebuilds three per-depth
   list families on the host and borrows `particle_cell_idx()`; with
   `TopologyChange::None` it returns before dropping the interaction list
-  (`:1656-1657`).
+  (`:1855-1856`); with `Changed` it also drops `compact_m2l_lists`'s built copy
+  and output buffers.
 - `P2P::setup` (`src/Canopy_P2P.hpp:278-332`) builds a host key map, the
   exchange plan (`build_exchange_plan`, `:327-357`), the neighbour lists
   (`build_neighbor_lists_device`, `:371-447`, one hash lookup per neighbour
   entry) and `_particle_to_league` by a host loop over particles.
 - The M2L lists are members `_m2l_ns_csr_*`, `_m2l_sh_csr_*` with the host
   `_m2l_sh_csr_depth_offsets`, and `_m2l_fallback_targets/_sources` with the
-  host `_m2l_fallback_offsets_host` (`src/Canopy_DownwardSweep.hpp:945-984`).
-  `run_m2l_all` (`:3211-3227`), `run_m2l_at_depth` (`:3233-3248`) and
-  `run_m2l_fallback_at_depth` (`:3258-3299`) read them. `execute`
-  (`:3648-3730`) calls `build_interaction_list_device` inside the
-  `TIMER_DN_BUILD_ILIST` scope (`:3683-3687`); the build early-returns when
-  clean and increments `_interaction_list_build_count` (`:1016`) when it
-  rebuilds. `m2l_interaction_list()` (`:1268-1297`) and
-  `total_m2l_pair_count()` (`:1230-1235`) read the members; tests call
+  host `_m2l_fallback_offsets_host` (`src/Canopy_DownwardSweep.hpp:969-1008`).
+  `run_m2l_all` (`:3636-3650`), `run_m2l_at_depth` (`:3658-3675`) and
+  `run_m2l_fallback_at_depth` (`:3685-3725`) read them. `execute`
+  (`:4074-4157`) calls `build_interaction_list_device` and then
+  `compact_m2l_lists` (T3, `:3276-3460`) inside the `TIMER_DN_BUILD_ILIST`
+  scope (`:4109-4114`); the build early-returns when clean and increments
+  `_interaction_list_build_count` (`:1040`) when it rebuilds. With no
+  `set_cell_occupancy` (`:1350`) the compaction returns at once and the
+  members are the built lists. Once occupancy is set, it keeps a handle copy
+  of the built lists in `_m2l_built` and points the members at compacted
+  subviews of its `"m2l_active_*"` buffers, redoing this only when the build
+  count or the occupancy changes. `m2l_interaction_list()` (`:1324-1336`) and
+  `total_m2l_pair_count()` (`:1255-1260`) return the built copy when it is
+  current for this build and the members otherwise; `active_m2l_pair_count()`
+  (`:1264-1269`) counts the members. Tests call
   `build_interaction_list_device` directly and then read
-  `m2l_interaction_list()` (`tests/tstDownwardSweep.hpp:1526-1600`).
+  `m2l_interaction_list()` (`expectSameInteractionList`,
+  `tests/tstDownwardSweep.hpp:1805-1870`).
 - The P2P kernels (`src/Canopy_P2P.hpp:820-1059`) are particle-centric: each
   particle loops over its leaf's local and ghost neighbour entries in order,
   reading two offsets per entry. An empty neighbour costs those two reads and
@@ -326,20 +335,20 @@ gate is waited on in the session.
 
 **Met.** `make -j 16` of the eight gate targets at `b443276` exited 0; its only warnings are HIP `-Wpass-failed` occupancy notes on `run_m2m_at_depth` and `run_m2l_fallback_at_depth`, kernels T2 does not touch, so none in the touched headers. Gate job `f3pzNmRh6Lsy` (`scripts/tuolumne/run_ctest_opt_admissible.flux`, HEAD `b443276`, clean `src examples tests`) passed SERIAL 24/24 (np 1–6) and HIP 16/16 (np 1–4). `AdmissibleKeptRefresh` is OK at every rank count and prints action Migrate, reason None, Check A 0 mismatches and Check B changed counts of 57/136/234/370/529/610 (SERIAL np 1–6) and 54/131/245/364 (HIP np 1–4); G1 `==` G2 on SERIAL, and HIP max relative difference ≤ 2.4e-16. Both refusal `EXPECT_THROW`s (`std::logic_error`, `std::invalid_argument`) pass within the OK test. `_sort_and_setup_kept` still exists, called by `_finish_topology_stable` (`src/Canopy_Solver.hpp:1082`). No `.clang-tidy`, so clang-tidy was skipped.
 
-### T3 — O2, M2L: compact the kept interaction list to occupied cells — **NOT STARTED**
+### T3 — O2, M2L: compact the kept interaction list to occupied cells — **DONE**
 **Depends on:** T1
 **Fill in:**
 - `src/Canopy_DownwardSweep.hpp`:
   - new public `void set_cell_occupancy( const std::vector<CellInfo>& cells );` — reads only `global_count`. Throws `std::invalid_argument` if `cells.size()` differs from `_device_cells.extent( 0 )`. Builds a host `std::vector<char>` of `global_count > 0`; if it equals the stored one, returns; otherwise stores it, uploads it to `_d_cell_occupied` (`View<int*, memory_space>`, label `"cell_occupied"`, reallocated only when the size changes), records the number of empty cells, and marks the active lists stale.
   - new public `void compact_m2l_lists();` (public for the CUDA lambda rule) and the members it needs: `_has_cell_occupancy`, the stored host occupancy, `_num_empty_cells`, `_m2l_built` of the existing type `m2l_interaction_list_type`, `_m2l_compacted_build_count` (−1 initially), and the output buffers.
-  - `execute`: call `compact_m2l_lists()` right after `build_interaction_list_device( comm_plan )`, inside the same `TIMER_DN_BUILD_ILIST` scope (`:3683-3687`).
+  - `execute`: call `compact_m2l_lists()` right after `build_interaction_list_device( comm_plan )`, inside the same `TIMER_DN_BUILD_ILIST` scope (`:4109-4114`).
   - `m2l_interaction_list()` and `total_m2l_pair_count()`: return the built lists — `_m2l_built` when `_m2l_compacted_build_count == _interaction_list_build_count`, the members otherwise (a test that calls the build directly and sets no occupancy still reads the members). `total_m2l_pair_count()` is computed from `m2l_interaction_list()`.
   - new `long long active_m2l_pair_count() const`: the members' `ns_sources` + `sh_sources` extents.
-- `src/Canopy_Solver.hpp`, `solve` (`:439-474`): before `_upward.execute`, `if ( _builder.complete_octants() ) _downward.set_cell_occupancy( _builder.cells() );`.
+- `src/Canopy_Solver.hpp`, `solve` (`:439-479`): before `_upward.execute`, `if ( _builder.complete_octants() ) _downward.set_cell_occupancy( _builder.cells() );`.
 - `tests/tstDownwardSweep.hpp`: new `TEST( DownwardSweepCaching, occupancyCompaction )`.
 
 **Removes:** nothing.
-**Reference:** the CSR layout comment (`src/Canopy_DownwardSweep.hpp:945-984`); how the build forms `_m2l_sh_csr_depth_offsets` (`:2902-2911`) and `_m2l_fallback_offsets_host` (`:2938-2996`); `testSetupTopologyNoneKeepsList` (`tests/tstDownwardSweep.hpp:1364-1428`) for the test's solve-and-compare shape.
+**Reference:** the CSR layout comment (`src/Canopy_DownwardSweep.hpp:969-1008`); how the build forms `_m2l_sh_csr_depth_offsets` (`:3141-3151`) and `_m2l_fallback_offsets_host` (`:3154-3238`); `testSetupTopologyNoneKeepsList` (`tests/tstDownwardSweep.hpp:1371-1435`) for the test's solve-and-compare shape.
 **Do:**
 1. `compact_m2l_lists()`:
    1. No occupancy set → return. Nothing else changes, so the default path runs the built lists as today.
@@ -353,6 +362,8 @@ gate is waited on in the session.
 4. Commit as `opt(O2): …`.
 
 **Exit criterion:** the eight gate targets build with no new warning, and the gate job passes on SERIAL np 1–6 and HIP np 1–4, with `occupancyCompaction` OK at every rank count and its printed line showing a positive number of empty cells, `active < total` pairs, and the wrong-occupancy solve differing. `LaplaceSolve` passing shows the default path's artifacts unchanged.
+
+**Met.** `make -j 16` of the eight gate targets at `c69b3a4` exited 0; its only warnings are the HIP `-Wpass-failed` occupancy notes on `run_m2m_at_depth` and `run_m2l_fallback_at_depth` that predate T3. Gate job `f3pziQiZwc8o` (`scripts/tuolumne/run_ctest_opt_admissible.flux`, HEAD `c69b3a4`, clean `src examples tests`) passed SERIAL 24/24 (np 1–6) and HIP 16/16 (np 1–4), including `LaplaceSolve` (its `bitForBitArtifacts`). `occupancyCompaction` is OK on every rank at every rank count (21 SERIAL and 10 HIP rank-level OK lines). Its printed line shows 49/91/110/141/155/169 empty cells (np 1–6), global active pairs below total at every count (1494 < 4542 at np 1, 110226 < 167312 at np 6), P1 and P3 equal to P0 and P1 with `p1_rel` = `p3_rel` = 0 on both backends, and the wrong-occupancy solve differing by `p2_rel` 0.61–1.0. The size-mismatch `EXPECT_THROW( std::invalid_argument )` passes inside the OK test. No `.clang-tidy`, so clang-tidy was skipped.
 
 ### T4 — O2, P2P: compact the neighbour lists to occupied leaves — **NOT STARTED**
 **Depends on:** T3
