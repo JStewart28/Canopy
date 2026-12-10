@@ -355,13 +355,18 @@ lines.
 `template <int PositionIdx, class AoSoA> void _rekey_migrated( AoSoA& particles )`,
 its calls in `_finish_topology_change` and `_finish_topology_stable`, and the
 flow comments at `:418`, `:481`, `:549`, `:578`, `:1075`;
+`src/Canopy_TreePartitioner.hpp` — `sort_particles_by_leaf` throws
+`std::logic_error` when `particle_keys()` and the AoSoA differ in size (its
+classify kernel reads `particle_keys()` at every AoSoA index);
 `tests/tstTreeBuilder.hpp` — test `TreeBuilder.rebinRootRounding`;
 `tests/tstMultiSolve.hpp` — test `MultiSolve.MigrateRekeyMatchesBuild`.
 **Removes:** the `_builder.build( positions, _num_local )` calls at
 `Solver.hpp:1033-1035` and `:1076-1078` (replaced by `_rekey_migrated`), and
 the comment "Rebuild particle_keys for the (now migrated) particles"
-(`:1075`). The flow comments list `rebin` in place of the post-migration
-`build`.
+(`:1075`). The flow comments of `migrate()` and `rebalance()` list `rebin` in
+place of the post-migration `build`; those of `setup()` and `rebuild()` keep
+`_full_setup`'s post-migration `build` and lose the trailing `→ build` after
+`sort_by_leaf`, which no code runs.
 **Reference:** `TreeBuilder::rebin` (`TreeBuilder.hpp:1164-1265`);
 `TreeBuilder.rebinUnmoved` (`tests/tstTreeBuilder.hpp:1178-1248`) for the
 key/count comparison pattern; `Solver::_rank_imbalance` (`Solver.hpp:799-813`)
@@ -399,12 +404,14 @@ for the leaf-total loop; the `[Canopy diag]` print pattern at `:910-925`.
    `solver.builder()`'s.
 5. Gate tag `o1`, stems `TreeBuilder|MultiSolve|LaplaceSolve|CartesianTaylorSolve`.
 6. Failure direction, not committed: with the re-key skipped (no `rebin` in
-   `_rekey_migrated`), rerun `Canopy_Test_MultiSolve_MPI_SERIAL` at np 1 and
-   record that `MigrateRekeyMatchesBuild` fails on a particle key or
-   `global_count` mismatch. Restore and rebuild.
+   `_rekey_migrated`), run `MultiSolve.MigrateRekeyMatchesBuild` from
+   `Canopy_Test_MultiSolve_MPI_SERIAL` at np 1-4 and record the failure. At
+   np 1-2 no particle changes rank in this cloud, so the stale keys are still
+   correct and the test passes; at np 3-4 `sort_particles_by_leaf` throws its
+   size `std::logic_error`. Restore and rebuild.
 **Exit criterion:** gate `o1` passes every entry that passed in O0, including
 both new tests at every rank count; tagged lines match O0; the progress log
-records step 6's failing assertion text, the count of
+records step 6's failure text, the count of
 `[Canopy diag] rekey fallback` lines in `ctest-oem-o1-serial.*.LastTest.log`,
 and the `-Wall -Wextra` comparison for `tstMultiSolve` SERIAL.
 
