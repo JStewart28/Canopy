@@ -168,8 +168,9 @@ execution space of the sweep (`Kokkos::Serial` in the SERIAL test builds).
 ### C: the cache keyed on the physical scale
 
 `CartesianTaylorBasis::build_m2l_operators` reads a key's level only as
-`unit_w[max_d]` (`src/Canopy_CartesianTaylorBasis.hpp:1206-1230`), and
-`unit_w[d] = w_root / 2^d` is exact in binary floating point (`:2672-2681`).
+`unit_w[max_d]` (`src/Canopy_CartesianTaylorBasis.hpp:1215-1235`), and
+`unit_w[d] = w_root / 2^d` is exact in binary floating point
+(`src/Canopy_DownwardSweep.hpp:2898-2911`).
 So the column for key $(d, 0, i, j, k)$ at root half-width $W$ is bitwise the
 column for $(d', 0, i, j, k)$ at root $W'$ whenever
 $W / 2^d = W' / 2^{d'}$. C makes the cache key
@@ -296,15 +297,25 @@ These designs run concurrently in other clones; expect merge conflicts here:
   `M2L_DEMAND_COUNT_CAP` is $2^{20}$ (`:686-696`). Members
   `_m2l_demanded_op_count` (−1 outside profiling) and `_m2l_demand_saturated`
   are at `:887-906`; accessors at `:1308-1332`.
-- Stage 4 (`:2603-2792`): 4a builds the keys missing from
-  `_m2l_op_cache_index` (`std::unordered_map<M2LKey, int, M2LKeyHash>`,
-  `:818-838`), with `unit_w` computed only when keys are missing
-  (`:2675-2681`); 4b gathers the table by `_m2l_op_cache_index.at( ops[i] )`
-  (`:2737-2739` device path, `:2776` host path). The overflow rule clears and
-  refills when the cache cannot take the missing keys (`:2657-2663`). The
+- Stage 4 (`:2859-3068`): `unit_w` is computed once, before 4a, whenever
+  `n_unique_ops > 0` (`:2898-2911`). The cache index is
+  `std::unordered_map<M2LCacheKey, int, M2LCacheKeyHash>` (`:894`), where
+  `M2LCacheKey{ unit_w_bits, dd, ii, jj, kk }` carries the bits of
+  `unit_w[max_d]` for a `key_needs_level` basis and 0 otherwise (`:775-827`);
+  `ops`, `_m2l_realized_keys` and the table stay `M2LKey`, converted by
+  `_m2l_cache_key( key, unit_w )`. 4a collects the missing cache keys
+  (deduplicated, `:2921-2935`) and builds them; 4b gathers the table by
+  `_m2l_op_cache_index.at( _m2l_cache_key( ops[i], unit_w ) )` (`:3013-3014`
+  device path, `:3051-3052` host path). The overflow rule clears and refills
+  when the cache cannot take the missing keys (`:2938-2947`). The
   `ilist_s4_op_table_build` scope exists only when keys are missing.
-- `set_root_half_width` (`:485-533`) clears the whole cache on any change for
-  a `key_needs_level` basis. `Solver::_push_root_half_width`
+- `set_root_half_width` (`:492-545`) returns early on an unchanged value; on a
+  change, for a `key_needs_level` basis, it calls
+  `_evict_m2l_ops_off_ladder( w_root )` (`:1249-1332`), which keeps a column
+  iff its width's `std::frexp` mantissa equals `w_root`'s and the width is at
+  most `w_root`, compacting the survivors into a fresh host cache and marking
+  the device copy for re-upload, and marks the list dirty. A level-blind basis
+  is untouched. `Solver::_push_root_half_width`
   (`src/Canopy_Solver.hpp:1175-1194`) calls it before every
   `_downward.setup()`.
 - Stage 5 (`:2794-3030`) partitions targets by the shared flag read from
@@ -564,27 +575,48 @@ not in first-occurrence order and its "rebuild on the same table" stage fails
 if a slot is not reset, so both directions are exercised.
 `grep -n "std::atomic" src/Canopy_DownwardSweep.hpp` returns nothing.
 
-### T5 — C: key the operator cache on the physical operator scale — **NOT STARTED**
+### T5 — C: key the operator cache on the physical operator scale — **DONE**
+**Met.** Job `f3q9a8iZKMGT` (`scripts/tuolumne/run_ctest_ilist_T5.flux`, HEAD
+`802d863`, clean `src`/`tests`, the ten binaries rebuilt 10:13–10:34 after the
+last source edit, profiling on at level 2) exited 0:
+`^Canopy_Test_(DownwardSweep|LaplaceSolve|CartesianTaylorSolve|MultiSolve|FarFieldContract)_MPI_SERIAL_np_[1-6]$`
+passed 30/30 and the `_MPI_HIP_np_[1-4]$` regex passed 20/20,
+`rc_serial=0 rc_hip=0`, including `CartesianTaylorSolve.operatorCacheAcrossDrift*`
+and `DownwardSweepTwoScale.rootWidthQuantizationRetainsCache` with its four
+arms, each compared bitwise against a fresh sweep. The failure direction was
+shown by job `f3q9PW4SMcQF`: the retention test run from a SERIAL binary whose
+cache key carries `max_d` in place of the width, with a no-op eviction (not
+committed), failed at np 1 and 2. It failed on the in-octave knob-off
+`inc == unique2` check (14 vs 46 at np 1), on the fresh-sweep `memcmp`
+comparison (32 mismatched columns at np 1, 1 and 2 at np 2) and on the
+cross-octave arms' summed `inc < unique2`. A no-op eviction alone cannot
+fail the test, because the width is in the key (see the log). The greps for
+`invalidates every`, `ENTIRE operator cache`, `empties the entire` and
+`expect_retained` return nothing, and `set_root_half_width` calls no
+`clear_m2l_op_cache()`. The build added no warnings (the same 8 HIP
+`-Wpass-failed` notes on untouched kernels).
+
 **Depends on:** T4.
 **Fill in:** `src/Canopy_DownwardSweep.hpp`: a `M2LCacheKey` struct and hash
-beside `M2LKey` (`:729-759`); `_m2l_op_cache_index` (`:818-838`);
-`set_root_half_width` and its comment (`:485-533`); stage 4 (`:2627-2792`)
+beside `M2LKey` (`M2LKey` `:743-773`, `M2LCacheKey` and `_m2l_cache_key`
+`:775-827`); `_m2l_op_cache_index` (cache comment and members `:851-911`);
+`set_root_half_width` and its comment (`:492-545`); stage 4 (`:2859-3068`)
 with `unit_w` computed once before 4a; a private
-`_evict_m2l_ops_off_ladder( double w_root )` beside `_grow_m2l_op_cache`
-(`:1074-1135`). The `build_m2l_operators` contract comment in
-`src/Canopy_LaplaceKernel.hpp:800-860` and
-`src/Canopy_CartesianTaylorBasis.hpp:1186` (a `key_needs_level` basis
+`_evict_m2l_ops_off_ladder( double w_root )` (`:1249-1332`) beside
+`_grow_m2l_op_cache` (`:1185-1247`). The `build_m2l_operators` contract
+comment in `src/Canopy_LaplaceKernel.hpp:790-894` and
+`src/Canopy_CartesianTaylorBasis.hpp:1121-1191` (a `key_needs_level` basis
 depends on `max_d` only through `unit_w[max_d]`). `README.md:61`.
 `tests/tstDownwardSweep.hpp` `testRootWidthQuantizationRetainsCache`
-(`:2436-2545`).
+(`:2436-2606`).
 **Removes:** the `clear_m2l_op_cache()` call in `set_root_half_width`; the
 comment text there and on `_m2l_op_cache_index` that says a width change
 invalidates every cached operator; the B2 test's `expect_retained` boolean,
 replaced by the three-way expectation below.
-**Reference:** Approach §C; `unit_w` `:2672-2681`; the CT builder
-`src/Canopy_CartesianTaylorBasis.hpp:1206-1230`; `countOpTableMismatches`
-(`tests/tstDownwardSweep.hpp:1466-1505`); a second sweep on the same
-fixture as in `testDenseKeyClassify` (`:1680-1690`).
+**Reference:** Approach §C; `unit_w` `:2898-2911`; the CT builder
+`src/Canopy_CartesianTaylorBasis.hpp:1215-1235`; `countOpTableMismatches`
+(`tests/tstDownwardSweep.hpp:1462-1501`); a second sweep on the same
+fixture as in `testDenseKeyClassify` (`:1672-1687`).
 **Do:**
 1. `M2LCacheKey{ std::uint64_t unit_w_bits; int dd, ii, jj, kk; }`, built
    from an `M2LKey` and this build's `unit_w` (`std::bit_cast` or `memcpy` of

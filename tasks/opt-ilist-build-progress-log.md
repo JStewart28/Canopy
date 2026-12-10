@@ -635,3 +635,134 @@ designed transfers and capacity-growth mirrors, the S2 candidate is prose.
    code, so the revert-unit convention is unaffected; accepted.
 
 **Affects:** none
+
+## T5
+
+**Commits:** `802d863` (`ilist-build C: key the M2L operator cache on the physical width`); `e62800b` (`ilist-build B: drop the unused #include <memory>`, the T4 review's nit 1, kept apart so a revert of C does not touch it); docs, both job scripts and this section in the following `ilist-build docs:` commit.
+**Jobs:**
+- `f3q9a8iZKMGT`, script `scripts/tuolumne/run_ctest_ilist_T5.flux`, output
+  `build-tuolumne/canopy-ctest-ilist-t5.f3q9a8iZKMGT.log`. The exit criterion.
+  Flux exit 0 (queued 10:34, ran 10:38–10:52); echoed HEAD `802d863`,
+  `git status --porcelain -- src tests` empty, binaries 10:13–10:34 (after the
+  10:09 commit and the restore of the temporary break below). SERIAL np 1-6
+  30/30, HIP np 1-4 20/20, `rc_serial=0 rc_hip=0`. Shows the pass direction:
+  every retention arm reuses or rebuilds as expected and matches a fresh sweep
+  bit for bit; `CartesianTaylorSolve.operatorCacheAcrossDrift*` passes.
+- `f3q9PW4SMcQF`, script `scripts/tuolumne/run_ilist_T5_failure_direction.flux`,
+  output `build-tuolumne/canopy-ilist-t5-faildir.f3q9PW4SMcQF.log`, binary
+  `build-tuolumne/t5_failure_direction/Canopy_Test_DownwardSweep_MPI_SERIAL_broken`.
+  The failure direction. Flux exit 0 by design; the test itself failed at np 1
+  and np 2 (`rc_all=1`).
+
+- Decisions from the prompt, applied as given:
+  - C++17, so `unit_w_bits` comes from `std::memcpy` of the `double` into a
+    `std::uint64_t` (`<cstring>`); `<cmath>` added for `std::frexp`, and
+    `<cstdint>` made explicit.
+  - `M2LCacheKey{ unit_w_bits, dd, ii, jj, kk }`, no `max_d`; `unit_w_bits`
+    is 0 when `!KernelType::key_needs_level`. `ops`, `_m2l_realized_keys` and
+    the table stay `M2LKey`. The helper `_m2l_cache_key( key, unit_w )` serves
+    4a's `find`, 4a's `emplace` and both 4b lookups. It reads
+    `unit_w.at( max_d )`, so an out-of-range level throws rather than reading
+    past the array.
+  - `unit_w` is computed once before 4a whenever `n_unique_ops > 0`, outside
+    the `ilist_s4_op_table_build` scope, which still opens only when keys are
+    missing.
+  - `_evict_m2l_ops_off_ladder( double w_root )`: a column survives iff its
+    width's `frexp` mantissa equals `w_root`'s and the width is `<= w_root`.
+    None survive → `clear_m2l_op_cache()`; all survive → nothing; otherwise one
+    `deep_copy` per contiguous run of survivors into a fresh `"m2l_op_cache"`
+    host View of the same extents, columns `0..n_survivors-1` in old order,
+    rebuilt index, `_m2l_op_cache_size = n_survivors`,
+    `_m2l_op_cache_device_size = 0` with the device allocation left in place.
+    `_m2l_op_keys_built` is not touched.
+  - `set_root_half_width` keeps its early return. For a `key_needs_level`
+    basis it evicts and marks the list dirty; a level-blind basis is unchanged.
+  - Test: `enum class Expect { Retained, Rebuilt, Partial }` replaces
+    `expect_retained`. Arms: in-octave knob on (Retained), in-octave knob off
+    (Rebuilt: `w1 != w2`, mantissas differ, `inc == unique2`), cross-octave-up
+    and cross-octave-down (Partial: `w1 != w2`, equal mantissas,
+    `inc <= unique2` per rank, `MPI_Allreduce` sums with `inc_sum < unique2_sum`).
+    The down arm rebuilds with the 0.75 builder before the first solve and with
+    `fix.builder` before the second. Every arm builds a fresh sweep set up as
+    `hash_path` in `testDenseKeyClassify` and asserts
+    `countOpTableMismatches( fresh, fix.downward ) == 0`. The header comment is
+    rewritten; the `[b2-retain]` line also prints `cache_size`.
+  - README: only the `quantize_root_half_width` row (`:61`). The Future
+    Optimizations entries are left to T6.
+- **Departure, 4a deduplicates cache keys.** `ops` is distinct as `M2LKey`s,
+  but two of them share an `M2LCacheKey` when two levels share a width. That
+  happens only when `unit_w` is all zero (a sweep never given a root width,
+  for example the `MonopoleBasis` tests, which declare `key_needs_level = true`
+  and whose operator ignores the level). Without dedup, both keys would be
+  built into separate columns and the second `emplace` would leave an
+  unindexed column. `collect_missing` skips a cache key already pending; the
+  overflow path re-runs it after the clear instead of `missing = ops`. On such
+  a sweep the cache holds one column per shared width and
+  `m2l_op_keys_built_count()` counts those. No test reads it for that basis.
+  Positive widths are distinct per level, so nothing else changes.
+- **Departure, failure direction shown differently from the prompt's
+  suggestion.** An early `return` in `_evict_m2l_ops_off_ladder` alone cannot
+  fail the test. The width is in the key, so a column kept at the wrong width
+  is never looked up; it only takes cache space. The correctness argument
+  (**R5**) rests on the key, and eviction is a capacity policy. I broke both
+  together: the key carried `max_d` instead of the width bits, and eviction
+  returned at once. That is exactly the R5 defect (level-keyed cache, no clear).
+  I built `Canopy_Test_DownwardSweep_MPI_SERIAL`, copied it aside, restored the
+  source (`git status` clean) and ran job `f3q9PW4SMcQF` at np 1 and 2:
+  - in-octave knob off: `inc` 14 vs `unique2` 46 (np 1); 6 vs 7 and 31 vs 33
+    (np 2);
+  - fresh-sweep `memcmp`: 32 mismatched columns (np 1); 2 and 1 (np 2);
+  - cross-octave up and down: `inc_sum == unique2_sum` (158, 242), since with
+    a level key an octave shift moves every key to a different `max_d`;
+  - in-octave knob on passed, as it should (same widths).
+- Other implementation choices:
+  - `_m2l_op_cache_device` comment: columns change only through a clear or an
+    eviction, and both reset `_m2l_op_cache_device_size`.
+  - Comments rewritten in the present tense: `set_root_half_width`,
+    the persistent-cache block, `_m2l_op_cache_index`, `clear_m2l_op_cache`
+    (callers are `set_m2l_kernel_params` and `_evict_m2l_ops_off_ladder`), the
+    stage-4 header, `CartesianTaylorBasis::key_needs_level`, and the
+    `build_m2l_operators` contracts in `CartesianTaylorBasis` (a new paragraph:
+    `max_d` is read only as `unit_w[max_d]`) and `LaplaceKernel` (a
+    `key_needs_level` basis must depend on `max_d` only through
+    `unit_w[max_d]`).
+  - `tests/tstCartesianTaylorSolve.hpp`, comments only: the three the prompt
+    names (`:114`, `:219`, `:1301`) plus two more making the same "any change
+    empties the cache" claim (`:640-648`, `:682`). Each now says the setter
+    evicts columns off the new width ladder, which on these trajectories
+    (non-power-of-two drift) is every column. No test code changed.
+  - Design doc: line references in the T5 entry, Approach §C and the
+    Current state bullets on stage 4 and `set_root_half_width` updated to the
+    post-change code (the test is `:2436-2606`; the prompt's `:2425` start
+    was the end of the previous test).
+- Survivor counts per arm: not available from the passing run, since ctest
+  prints gtest output only on failure. The broken run's `cache_size` column
+  shows its own (wrong) behaviour only.
+- SERIAL stem runtimes, np 1-6 in seconds, T5 (T4 in parentheses):
+  - CartesianTaylorSolve: 108.97, 58.76, 43.88, 36.64, 34.08, 29.87 (106.38, 56.83, 42.39, 35.19, 32.69, 28.39)
+  - DownwardSweep: 7.17, 8.48, 10.04, 10.92, 11.82, 12.98 (6.26, 7.49, 8.89, 9.86, 10.67, 11.70)
+  - FarFieldContract: 3.90, 4.32, 5.39, 6.67, 7.45, 8.50 (3.24, 3.80, 4.79, 5.55, 6.63, 7.48)
+  - LaplaceSolve: 8.42, 7.82, 8.21, 8.72, 9.48, 10.53 (7.87, 7.14, 7.46, 7.98, 8.63, 9.44)
+  - MultiSolve: 11.24, 12.98, 18.94, 20.44, 26.81, 27.62 (9.12, 10.35, 15.06, 16.77, 22.04, 22.20)
+  - Total SERIAL: 581.14 s (532.29 s). Every stem is a few percent slower,
+    including stems C does not touch (FarFieldContract, LaplaceSolve, Laplace
+    caches are level-blind and their path is unchanged except one empty
+    `unit_w` vector per build), which points at node-to-node variation (this
+    run on `tuolumne1023`). DownwardSweep also gained the extra arm and four
+    fresh sweeps.
+- HIP stem runtimes, np 1-4 in seconds, T5 (T4):
+  - CartesianTaylorSolve: 18.62, 15.03, 15.18, 15.51 (17.25, 13.71, 13.64, 13.74)
+  - DownwardSweep: 6.93, 8.88, 10.78, 12.43 (6.24, 7.96, 9.43, 10.75)
+  - FarFieldContract: 3.94, 4.57, 5.83, 7.08 (3.41, 3.87, 4.88, 5.83)
+  - LaplaceSolve: 6.72, 7.74, 9.03, 10.15 (6.15, 6.95, 8.02, 9.02)
+  - MultiSolve: 9.52, 12.23, 16.04, 19.45 (8.74, 11.35, 14.56, 17.68)
+  - Total HIP: 215.71 s (193.18 s), the same uniform shift.
+- Optimization opportunities: none beyond what README's Future Optimizations
+  already tracks. The eviction is $O(\text{cache size})$ per width change and
+  copies at most the survivors once; under drift it is the clear.
+- Build: the ten targets, no warnings beyond the 8 baseline HIP
+  `-Wpass-failed` notes. Removes greps clean.
+
+**Affects:** T6: C's metric (`ilist_s4_op_table_build`) is expected to show no
+improvement on the suite, since no width recurs there (**R6**). A REJECT is
+the predicted outcome, not a defect.
