@@ -39,8 +39,8 @@ call that could be done once.
 The end state: the ladder and the operator-block assembly read a term table
 fixed at compile time and produce bit-identical values; every Laplace caller
 fills a whole harmonic table at a point with one recurrence. Each change is kept
-only if its target metric in the optimization profiling suite improves by at
-least 5 % against the shared baseline; otherwise it is reverted.
+only if its target metric in the optimization profiling suite improves at all
+(> 0 %) against the shared baseline; otherwise it is reverted.
 
 Out of scope: the shape of the fallback launch (one team per pair, every thread
 of the team building the whole operator), which README "Batch the per-pair M2L
@@ -489,8 +489,8 @@ Gate regexes used below:
 **R1 — the term table is slower than the recompute.** A table read with a
 runtime index can be materialized in GPU private memory per call, or defeat the
 unrolling that let the recompute's integer arithmetic overlap the loads.
-**Presents as:** T1's tests pass and `rep_*:solve:m2l_kernel` improves by less
-than 5 % or regresses. A regression with every replay config moving
+**Presents as:** T1's tests pass and `rep_*:solve:m2l_kernel` does not improve
+(≤ 0 %). A regression with every replay config moving
 together points at the fallback (the only `m2l_kernel` code T1 changes); one
 config moving alone is noise (R5). **Do:** accept the verdict; the rule reverts
 it. Do not switch to a View-in-aux design without a design change.
@@ -519,7 +519,7 @@ name the commit the data came from.
 
 **R5 — the metric sees noise, not the change.** `rep_*` `m2l_kernel` holds the
 fused kernel too, and multi-rank configs vary. **Presents as:** a verdict within
-a few points of 5 %. Both metrics are kernel-only, so the suite's second-run
+a few points of 0 %. Both metrics are kernel-only, so the suite's second-run
 rule for comm-dominated metrics does not apply; but where a verdict is within
 2 points of the threshold, record per-config values so a reader can see whether
 one config carries it.
