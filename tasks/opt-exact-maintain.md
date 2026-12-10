@@ -84,22 +84,22 @@ particle.
 pass and one `MPI_Allreduce` of per-cell counts, using the device mirrors that
 `build()` already made (`build_rebin_mirrors`, `:1121-1162`). It descends by the
 same `which_octant` rule as `build()`, and `TreeBuilder.rebinUnmoved`
-(`tests/tstTreeBuilder.hpp:1176-1247`) checks it reproduces `build()`'s keys
+(`tests/tstTreeBuilder.hpp:1178-1248`) checks it reproduces `build()`'s keys
 and counts element for element.
 
 One difference: `rebin` first tests each particle against the closed root
-cube $[c - h, c + h]$ with $c = \frac{1}{2}(lo + hi)$ and
-$h = \frac{1}{2}(hi - lo)$ in floating point, while `build()` places every
-particle without a bounds test. With zero bounding-box tolerance the extreme
-particle sits at $lo$ or $hi$ exactly, and $c - h > lo$ or $c + h < hi$ after
-rounding in about a quarter of random boxes (e.g. $lo$ = `0.49543508709194095`,
-$hi$ = `0.9449261518806791` gives $c - h > lo$). Such a particle comes back a
-stray. `FmmConfig`'s tolerances default to 0 (`Solver.hpp:78-83`); the
-profiling drivers use 0.1 (`maintain_replay.cpp:435`,
-`scaling_breakdown.cpp:339-341`), which keeps every particle off the cube's
-faces. So O1 re-keys with `rebin`, and when it reports strays it runs the
-`build()` it replaces. The stray count is all-reduced, so every rank takes the
-same branch.
+cube $[c - h, c + h]$ in floating point, while `build()` places every particle
+without a bounds test. In bare double, $c = \frac{1}{2}(lo + hi)$ and
+$h = \frac{1}{2}(hi - lo)$ give $c - h > lo$ or $c + h < hi$ in about a quarter
+of random boxes (e.g. $lo$ = `0.49543508709194095`,
+$hi$ = `0.9449261518806791` gives $c - h > lo$). `build()` does not see that
+box: `compute_global_bounding_box` (`TreeBuilder.hpp:606-614`) pads each face
+by $10^{-10}$ of the width before any `FmmConfig` tolerance, about $10^6$ ulps,
+so even with zero tolerances (the `FmmConfig` default, `Solver.hpp:78-83`) no
+particle sits on a root-cube face, and `rebin` of the positions `build()` saw
+returns no strays. O1 re-keys with `rebin`; if it ever reports strays it runs
+the `build()` it replaces. The stray count is all-reduced, so every rank takes
+the same branch.
 
 `rebin` also re-derives every cell's `global_count` from the re-keyed
 particles. Their sum over leaves plus the strays must equal the leaf total
@@ -223,12 +223,12 @@ acceptance rule per optimization and reverts any rejected one alone.
 
 ### Deliberate deviations
 
-- **O1 falls back to `build()` when `rebin` reports strays.** This is not a
-  repair of a defect: `rebin`'s closed-cube test is its admissibility rule,
-  and in floating point it rejects a particle on a face of the root cube that
-  `build()` placed. The fallback is counted in a `[Canopy diag] rekey` line so
-  its frequency is visible. The conservation check, which does indicate a
-  defect, throws.
+- **O1 falls back to `build()` when `rebin` reports strays.** The fallback is
+  defensive: the $10^{-10}$ bounding-box pad keeps every particle off the root
+  cube's faces, so it is not expected to fire, and a `[Canopy diag] rekey`
+  line counts it if it does. Strays conserve the total, so they are not
+  treated as a defect; the conservation check, which does indicate one,
+  throws.
 - **O1 times `rebin` under `builder_build`, not `maint_rebin`.** The key names
   the builder's re-key step of `_finish_topology_*`; renaming it would make the
   baseline comparison impossible. `Solver::_rebin` (which times `maint_rebin`)
@@ -243,9 +243,11 @@ acceptance rule per optimization and reverts any rejected one alone.
 ## Current state
 
 - `_finish_topology_change` and `_finish_topology_stable` each call
-  `_builder.build()` under `TIMER_BUILDER_BUILD` after the migration
-  (`Solver.hpp:1033-1035`, `:1076-1078`). Flow comments naming that build:
-  `Solver.hpp:418`, `:481`, `:549`, `:578`, and `:1075`.
+  `_rekey_migrated` under `TIMER_BUILDER_BUILD` after the migration; it runs
+  `_builder.rebin`, checks the leaf total, and runs `_builder.build()` only if
+  `rebin` reports strays. The flow comments of `migrate()` and `rebalance()`
+  list `rebin` after the migration; those of `setup()` and `rebuild()` list
+  `_full_setup`'s second `build`.
 - `TreeBuilder::build()` always ends with `build_rebin_mirrors()`
   (`TreeBuilder.hpp:1118`); `rebin` throws `std::logic_error` without valid
   mirrors (`:1170-1174`); `update()` invalidates them (`:1660`).
@@ -361,8 +363,8 @@ the comment "Rebuild particle_keys for the (now migrated) particles"
 (`:1075`). The flow comments list `rebin` in place of the post-migration
 `build`.
 **Reference:** `TreeBuilder::rebin` (`TreeBuilder.hpp:1164-1265`);
-`TreeBuilder.rebinUnmoved` (`tests/tstTreeBuilder.hpp:1176-1247`) for the
-key/count comparison pattern; `Solver::_rank_imbalance` (`Solver.hpp:320-334`)
+`TreeBuilder.rebinUnmoved` (`tests/tstTreeBuilder.hpp:1178-1248`) for the
+key/count comparison pattern; `Solver::_rank_imbalance` (`Solver.hpp:799-813`)
 for the leaf-total loop; the `[Canopy diag]` print pattern at `:910-925`.
 **Do:**
 1. `_rekey_migrated`, collective, called where the second build was, inside
@@ -385,10 +387,9 @@ for the leaf-total loop; the `[Canopy diag]` print pattern at `:910-925`.
 3. `TreeBuilder.rebinRootRounding`: on rank 0 only, particles spanning
    $x \in$ [`0.49543508709194095`, `0.9449261518806791`] with both
    extremes present and smaller y/z extents; zero tolerances; `build()` then
-   `rebin()` on the same positions: assert `strays == 1` over all ranks, the
-   stray's key is `ROOT_KEY`. Verify the pair still rounds that way
-   (`c - h > lo` in double) before relying on it; pick another pair otherwise
-   and say so in the log.
+   `rebin()` on the same positions: assert the pair gives `c - h > lo` in bare
+   double, `strays == 0` over all ranks, and neither extreme's key is
+   `ROOT_KEY` (the bounding-box pad holds both).
 4. `MultiSolve.MigrateRekeyMatchesBuild`: a `Solver` with zero tolerances on a
    cloud including the step-3 extremes, `setup`, a small displacement that
    keeps every particle inside the root box, `auto_maintain`, then `migrate`.
@@ -397,10 +398,10 @@ for the leaf-total loop; the `[Canopy diag]` print pattern at `:910-925`.
    `is_leaf`, `global_count`, and every local particle key equal
    `solver.builder()`'s.
 5. Gate tag `o1`, stems `TreeBuilder|MultiSolve|LaplaceSolve|CartesianTaylorSolve`.
-6. Failure direction, not committed: with the `strays > 0` fallback disabled,
-   rerun `Canopy_Test_MultiSolve_MPI_SERIAL` at np 1 and record that
-   `MigrateRekeyMatchesBuild` fails on a particle key or `global_count`
-   mismatch. Restore and rebuild.
+6. Failure direction, not committed: with the re-key skipped (no `rebin` in
+   `_rekey_migrated`), rerun `Canopy_Test_MultiSolve_MPI_SERIAL` at np 1 and
+   record that `MigrateRekeyMatchesBuild` fails on a particle key or
+   `global_count` mismatch. Restore and rebuild.
 **Exit criterion:** gate `o1` passes every entry that passed in O0, including
 both new tests at every rank count; tagged lines match O0; the progress log
 records step 6's failing assertion text, the count of
@@ -579,11 +580,11 @@ more; if step 7 ran, gate `v` passes every entry that passed in O0.
 
 ## Known risks
 
-**R1 — O1's fallback fires often on zero-tolerance configurations.** Presents
-as `[Canopy diag] rekey fallback` lines and, there, a `builder_build` larger
-than before (rebin plus build). The suite uses tolerance 0.1 and should show
-none; tests use 0 and will. If the suite shows fallbacks, a particle sits on a
-root-cube face despite padding: print the stray's coordinates against
+**R1 — O1's fallback fires.** Presents as `[Canopy diag] rekey fallback`
+lines and, there, a `builder_build` larger than before (rebin plus build). The
+$10^{-10}$ bounding-box pad should keep every run, tests and suite, at none.
+If one shows fallbacks, a particle sits on a root-cube face or reaches a
+missing child despite the pad: print the stray's coordinates against
 $c \pm h$ before changing anything.
 
 **R2 — O1's conservation check throws.** Means `repartition` or
