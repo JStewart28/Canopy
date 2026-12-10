@@ -106,9 +106,10 @@ repository, not the default plan location.
   same change so its documentation stays accurate.
 - **Track optimization opportunities.** If, after completing a new
   implementation, you notice an optimization opportunity (a performance or
-  scalability refinement that is not a correctness issue), ask the user whether
-  they want it recorded in the "Future Optimizations" section of `README.md`
-  for tracking. Add it to task progress logs regardless. Only add it if they say yes.
+  scalability refinement that is not a correctness issue), add it to the task's
+  progress logs and record the optimization opportunity in `Optimizations.md` with
+  reference to the task where this otimization opportunity was observed. If
+  an optimization is implemented, remove it from `Optimizations.md`.
 - **Record known issues.** Known defects deferred to a later session are
   tracked in the "Known Issues" section of `README.md`. When a test failure or
   bug is confirmed but not fixed this session, note it there (what fails, how it
