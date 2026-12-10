@@ -271,9 +271,10 @@ acceptance rule per optimization and reverts any rejected one alone.
   in the suite: `maintain_replay` calls `set_reporting(false)`
   (`maintain_replay.cpp:627`).
 - The baseline for all metrics is `/p/lustre5/stewartj/Canopy/opt_baseline/runs`
-  from commit `5c0363b`; it is being produced, and V1 cannot start until it has
-  `rep_exact_np01.log`, `rep_exact_np04.log` and a `JOBID` file. The table in
-  Problem is from an earlier run and only indicative.
+  from commit `5c0363b`. It is complete: it has `rep_exact_np01.log` and
+  `rep_exact_np04.log`, `opt_baseline/JOBID` is `f3pyUehLtCaK`, and that job's
+  log ends `### suite status=0`. The table in Problem is from an earlier run and
+  only indicative.
 - `scripts/tuolumne/opt_profile/` exists in the clone (`opt_profile.py`,
   `README.md`, `run_opt_profile.flux`, `stage_opt_profile.sh`); V1j uses the
   clone's copy.
@@ -548,13 +549,14 @@ the same 4 `TreeBuilder.hpp` warnings at `2cd4167` and `56b53aa`. `grep -n
 m_of_key src/` is empty; `git diff 5c0363b -- src/Canopy_Profiling.hpp` adds
 two lines only.
 
-### V1j — Build, stage and submit the optimization profiling suite — **NOT STARTED**
+### V1j — Build, stage and submit the optimization profiling suite — **DONE**
 **Depends on:** O1, O2, O3
 **Fill in:** nothing in the repository.
-**Submits:** `run_opt_profile.flux` (from `scripts/tuolumne/opt_profile/` of
-the clone if present, else of `/g/g20/stewartj/research-bridges/canopy-dev/Canopy`);
+**Submits:** `run_opt_profile.flux` (the clone's
+`scripts/tuolumne/opt_profile/`);
 4 nodes × 60 min, `pdebug`, bank `unm` (the script's own directives);
-expected run time 35-45 min (`scripts/tuolumne/opt_profile/README.md`);
+expected run time about 20 min (baseline job `f3pyUehLtCaK`, same twelve
+launches, ran 17.5 min; `scripts/tuolumne/opt_profile/README.md`);
 staged directory `/p/lustre5/stewartj/Canopy/opt_exact-maintain/stage_<sha>`;
 output `/p/lustre5/stewartj/Canopy/opt_exact-maintain/runs_<sha>`, job log
 `/p/lustre5/stewartj/Canopy/opt_logs/canopy-opt-profile.<jobid>.log`.
@@ -576,6 +578,16 @@ branch"; `stage_opt_profile.sh`.
 file; `$D/stage_$SHA/COMMIT` equals `git rev-parse HEAD` and
 `$D/stage_$SHA/DIRTY` is empty; `flux batch` printed a job ID, which is on the
 log's `**Jobs:**` line.
+**Met.** At HEAD `b7a915f` (O3 `56b53aa` plus `tasks/`/`scripts/` commits only;
+`git status --porcelain -- src examples` empty), `scaling_breakdown`,
+`scaling_breakdown_ct` and `maintain_replay` built in `build-tuolumne/` with
+`BUILD_RC=0` (log `build-tuolumne/v1j_make.log`); the log has no warning naming
+`Canopy_Solver.hpp`, `Canopy_CommunicationPlan.hpp`,
+`Canopy_TreePartitioner.hpp` or `Canopy_Profiling.hpp`, and no warning other
+than Kokkos HIP occupancy ones. `stage_b7a915f/COMMIT` is
+`b7a915f3b9860b93a6553b0cb957d0c1a99db9a3`, equal to `git rev-parse HEAD`, and
+`DIRTY` is empty. The wrapper printed job `f3qAcudUXfZ9`, which was running
+(`R`, `tuolumne[1018-1021]`) at the confirming query.
 
 ### V1 — Judge each optimization against the baseline and settle README — **NOT STARTED**
 **Depends on:** V1j

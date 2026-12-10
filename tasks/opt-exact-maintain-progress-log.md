@@ -578,3 +578,45 @@ raised one M3 candidate (`MPI_Allgatherv` of `local_parts`), a host
 remains.
 
 **Affects:** none
+
+## V1j
+
+**Commits:** none of code; only the docs commit that records this section.
+
+**Jobs:** `f3qAcudUXfZ9` — `scripts/tuolumne/opt_profile/run_opt_profile.flux`;
+staged `/p/lustre5/stewartj/Canopy/opt_exact-maintain/stage_b7a915f`
+(`COMMIT` `b7a915f3b9860b93a6553b0cb957d0c1a99db9a3`, `DIRTY` empty); output
+`/p/lustre5/stewartj/Canopy/opt_exact-maintain/runs_b7a915f`; job log
+`/p/lustre5/stewartj/Canopy/opt_logs/canopy-opt-profile.f3qAcudUXfZ9.log`;
+pending: read by `V1`.
+
+- **Checks.** `git status --porcelain -- src examples` empty;
+  `git log 56b53aa..HEAD` holds only `db36861` (`scripts/tuolumne/run_oem_o3_fail.flux`),
+  `39deb12` and `b7a915f` (`tasks/` only).
+- **Decisions (given by the prompt).** The clone's
+  `scripts/tuolumne/opt_profile` is used, run from the clone root.
+  `build-tuolumne/` is used as configured (`RelWithDebInfo`,
+  `Canopy_ENABLE_PROFILING=ON`, `Canopy_PROFILING_LEVEL=2`, as the baseline),
+  not reconfigured. No extra scaling or replay arguments. Stage and output
+  directories are `stage_$SHA`/`runs_$SHA` with `SHA=b7a915f` taken at staging.
+- **Build.** `bash build-tuolumne/oem_o3_make.sh build-tuolumne/v1j_make.log
+  scaling_breakdown scaling_breakdown_ct maintain_replay` under `nohup … &`
+  (the helper lacks the execute bit, so it is invoked through `bash`; the
+  first attempt without `bash` exited 126 before running make). Log
+  `build-tuolumne/v1j_make.log` ends `BUILD_RC=0`; no line names
+  `Canopy_Solver.hpp`, `Canopy_CommunicationPlan.hpp`,
+  `Canopy_TreePartitioner.hpp` or `Canopy_Profiling.hpp`; the only warnings
+  are Kokkos HIP occupancy (`-Wpass-failed`).
+- **Stage/submit.** `stage_opt_profile.sh` rc 0; `COMMIT` equals
+  `git rev-parse HEAD`, `DIRTY` empty. Submitted through `$TASKLOOP_SUBMIT`
+  (rc 0); `flux jobs` showed `R` on `tuolumne[1018-1021]` seconds later.
+- **Design-doc corrections.** "Current state" baseline bullet rewritten: the
+  baseline is complete (`JOBID` `f3pyUehLtCaK`, log ends `### suite status=0`).
+  V1j **Submits:** names the clone's copy only and gives about 20 min run time
+  (baseline `f3pyUehLtCaK` ran 17.5 min).
+- **Wait estimate.** The job started immediately (recent pdebug waits were
+  0-40 min); about 20 min of run time remains, estimate 22 min.
+
+**Affects:** `V1` reads this job's output: job `f3qAcudUXfZ9`, `SHA` `b7a915f`,
+`/p/lustre5/stewartj/Canopy/opt_exact-maintain/stage_b7a915f` and
+`/p/lustre5/stewartj/Canopy/opt_exact-maintain/runs_b7a915f`.
