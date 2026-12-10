@@ -236,7 +236,7 @@ These designs run concurrently in other clones; expect merge conflicts here:
 | Fence before a host read of device output and before a stage-3 timer scope closes (`execution_space().fence()` or a `deep_copy` to host). | Timers do not fence (`src/Canopy_Profiling.hpp:545-547`); an unfenced timer measures a launch. | By reading each sub-timer scope's last statement. |
 | The slot table is written only through `Kokkos::atomic_min` during the classify, and by disjoint per-distinct-slot writes afterwards. | No unsynchronized write to a shared slot. | `grep -n "atomic_min" src/Canopy_DownwardSweep.hpp`. |
 | Fail loudly: a canonical key outside the table throws `std::logic_error` (existing text); a table over `INT_MAX` slots throws `std::runtime_error` (existing text); a build that threw leaves the table marked dirty and the next build re-fills it with the empty sentinel. | A lenient path would hand a later build stale op indices. | By reading; `_s3_key_slots_dirty` (or its device-table successor) is set before the classify and cleared after the reset. |
-| Profiling-only code stays under `#ifdef CANOPY_ENABLE_PROFILING`, and nothing it computes feeds the solve. | Profiling builds must not change results. | `grep -n unordered_set` finds the set only in the hash-map branch. |
+| Profiling-only code stays under `#ifdef CANOPY_ENABLE_PROFILING`, and nothing it computes feeds the solve. | Profiling builds must not change results. | `grep -n 'std::unordered_set<M2LKey'` finds the demanded-key set only in the hash-map branch. |
 | C reuses a column only at a bit-identical physical width. | A column at the wrong width is a plausible wrong field (**R5**). | `DownwardSweepTwoScale.rootWidthQuantizationRetainsCache` compares the op table bitwise against a fresh sweep in every arm. |
 | Library code takes the sweep's communicator; this design adds no MPI call. | Stage 3 is per rank. | `git diff -- src` greps clean for `MPI_`. |
 | Tests run the stems a task names on SERIAL at np 1–6 and HIP at np 1–4, selected with anchored regexes, inside a flux batch script. | The registered rank counts (`run_cmake_tuolumne.sh`); CLAUDE.md. | The task's log section names the job IDs and both regexes. |
@@ -649,14 +649,14 @@ retention test: the cross-octave arms reuse columns (increment below
 `unique2`), and the bitwise comparison against the fresh sweep fails for any
 column reused at a different width (a `memcmp` mismatch, not a tolerance).
 
-### T6j — Submit the optimization-profiling suite on the branch — **NOT STARTED**
+### T6j — Submit the optimization-profiling suite on the branch — **DONE**
 **Depends on:** T5.
 **Fill in:** nothing in the source tree; the progress log's `**Jobs:**` line.
 **Submits:** `run_opt_profile.flux` (from the clone's
 `scripts/tuolumne/opt_profile/` if present, otherwise
 `/g/g20/stewartj/research-bridges/canopy-dev/Canopy/scripts/tuolumne/opt_profile/`);
-4 nodes × 60 min, `-q pdebug`, `--bank=unm`; expected run time 35–45 min
-(suite README); staged directory
+4 nodes × 60 min, `-q pdebug`, `--bank=unm`; expected run time about 18 min
+(the suite jobs `f3pyUehLtCaK` and `f3q9JSYriP6o`); staged directory
 `/p/lustre5/stewartj/Canopy/opt_ilist-build/stage_<sha>`; output
 `/p/lustre5/stewartj/Canopy/opt_ilist-build/runs_<sha>`, job log
 `/p/lustre5/stewartj/Canopy/opt_logs/canopy-opt-profile.<jobid>.log`.
@@ -680,6 +680,15 @@ branch".
 `$D/stage_$SHA/COMMIT` names HEAD and `DIRTY` is empty; flux accepted the job,
 and its ID, `$D/stage_$SHA` and `$D/runs_$SHA` are on the log's `**Jobs:**`
 line.
+**Met.** `make -j16 scaling_breakdown scaling_breakdown_ct maintain_replay`
+in `build-tuolumne/` exited 0 with two warnings, both the known HIP
+`-Wpass-failed` occupancy notes (`run_m2l_fallback_at_depth`,
+`run_m2m_at_depth`), none in a file this design changed. Staged from HEAD
+`c175511` into `/p/lustre5/stewartj/Canopy/opt_ilist-build/stage_c175511`:
+no uncommitted-changes warning, `COMMIT` is
+`c17551169a1eca880a82f8a85d3549e84373496e` (= `git rev-parse HEAD`), `DIRTY`
+is empty, `build_config.txt` shows RelWithDebInfo, profiling ON, level 2. Job
+`f3q9okMa8qDZ` was accepted and was `SCHED` (pending) at the check query.
 
 ### T6 — Judge each optimization and apply the acceptance rule — **NOT STARTED**
 **Depends on:** T6j.

@@ -837,3 +837,55 @@ prose in the test's header comment.
    as in T2–T4. Accepted.
 
 **Affects:** none
+
+## T6j
+
+**Commits:** none in code; the doc corrections and this section land in the `ilist-build docs: T6j submitted (opt-profile job f3q9okMa8qDZ)` commit.
+**Jobs:** `f3q9okMa8qDZ`, script `scripts/tuolumne/opt_profile/run_opt_profile.flux`,
+staged directory `/p/lustre5/stewartj/Canopy/opt_ilist-build/stage_c175511`,
+output `/p/lustre5/stewartj/Canopy/opt_ilist-build/runs_c175511`, job log
+`/p/lustre5/stewartj/Canopy/opt_logs/canopy-opt-profile.f3q9okMa8qDZ.log`.
+4 nodes × 60 min, pdebug, bank unm. Submitted 11:04, `SCHED` at the check
+query. Pending: read by `T6`.
+
+- Decisions from the prompt, applied as given:
+  - `OPT` is the clone's `scripts/tuolumne/opt_profile` (exists; run, not
+    edited or copied).
+  - `build-tuolumne/` was used as configured (RelWithDebInfo,
+    `Canopy_ENABLE_PROFILING=ON`, `Canopy_PROFILING_LEVEL=2`,
+    `Canopy_ENABLE_EXAMPLES=ON`, checked in `CMakeCache.txt`); not
+    reconfigured.
+  - Staged from HEAD as it stood, `c175511` (the T5 review commit). T6j
+    commits no code; the later docs commit does not touch `src` or
+    `examples`, so the staged binaries match the code at that SHA.
+  - No extra scaling or replay arguments, so the run is comparable to
+    baseline `f3pyUehLtCaK`.
+- Build: `make -j16 scaling_breakdown scaling_breakdown_ct maintain_replay`
+  only, spack env activated, output in `build-tuolumne/build_T6j.log` (not
+  committed); `MAKE_EXIT=0`. Warnings: two, both
+  `Kokkos_HIP_KernelLaunch.hpp:75` `-Wpass-failed` occupancy notes ("desired
+  occupancy was 4, final occupancy is 3") on `run_m2l_fallback_at_depth` and
+  `run_m2m_at_depth`, the same notes T3–T5 logged. None in
+  `src/Canopy_DownwardSweep.hpp`, `src/Canopy_CartesianTaylorBasis.hpp` or
+  `src/Canopy_LaplaceKernel.hpp`.
+- Staging: `stage_opt_profile.sh build-tuolumne $D/stage_c175511` printed no
+  uncommitted-changes warning; `COMMIT` =
+  `c17551169a1eca880a82f8a85d3549e84373496e` = `git rev-parse HEAD`; `DIRTY`
+  empty; `build_config.txt` RelWithDebInfo, profiling ON, level 2. Binaries
+  `scaling_breakdown` 11:00, `scaling_breakdown_ct` 11:02, `maintain_replay`
+  11:03.
+- Submission went through the loop's `$TASKLOOP_SUBMIT` wrapper (exit 0), not
+  the `flux batch` of the task's **Do** step 5, which is left as written
+  because it is what a person runs. The script is unmodified.
+- Doc corrections (cosmetic, in this task's docs commit): T6j **Submits:** run
+  time is about 18 min (`f3pyUehLtCaK` 17.5 min, `f3q9JSYriP6o` 17.9 min), not
+  35–45; the Conventions row on profiling-only code checks
+  `std::unordered_set<M2LKey`, since stage 4a's `pending` set
+  (`std::unordered_set<M2LCacheKey, ...>`, `src/Canopy_DownwardSweep.hpp:2924`)
+  is a second `unordered_set` and not profiling code (T5 review nit 1).
+- Wait estimate: 60 min. The two earlier 4-node suite jobs waited 21 and
+  39 min in pdebug; the queue was otherwise empty at submit, so up to about
+  40 min of queue plus about 18 min of run, rounded up.
+
+**Affects:** T6 reads SHA `c175511`, `/p/lustre5/stewartj/Canopy/opt_ilist-build/runs_c175511`
+and the job log `canopy-opt-profile.f3q9okMa8qDZ.log`; none beyond that.
