@@ -193,13 +193,13 @@ named in each task's **Fill in**:
 
 ## Current state
 
-- `_auto_maintain_admissible` (`src/Canopy_Solver.hpp:861-929`) ends its
-  Migrate branch with `_sort_and_refresh_kept` (`:909`; T2), which sorts by
+- `_auto_maintain_admissible` (`src/Canopy_Solver.hpp:864-936`) ends its
+  Migrate branch with `_sort_and_refresh_kept` (`:916`; T2), which sorts by
   leaf and calls the three `refresh_particles` under `TIMER_MAINT_SWEEP_SETUP`
-  (`:1119-1134`). `_sort_and_setup_kept` (`:1091-1110`) sorts by leaf and runs
+  (`:1120-1141`). `_sort_and_setup_kept` (`:1093-1117`) sorts by leaf and runs
   `_upward.setup`, `_push_root_half_width`,
   `_downward.setup( …, TopologyChange::None )` and `_p2p.setup` under
-  `TIMER_MAINT_SWEEP_SETUP`; `_finish_topology_stable` (`:1074-1083`) is its
+  `TIMER_MAINT_SWEEP_SETUP`; `_finish_topology_stable` (`:1076-1090`) is its
   caller.
 - `UpwardSweep::setup` (`src/Canopy_UpwardSweep.hpp:321-446`) reallocates
   `_multipoles`, rebuilds the aux tables, `_key_to_cell_idx`, `_device_cells`,
@@ -212,10 +212,14 @@ named in each task's **Fill in**:
   `TopologyChange::None` it returns before dropping the interaction list
   (`:1855-1856`); with `Changed` it also drops `compact_m2l_lists`'s built copy
   and output buffers.
-- `P2P::setup` (`src/Canopy_P2P.hpp:278-332`) builds a host key map, the
-  exchange plan (`build_exchange_plan`, `:327-357`), the neighbour lists
-  (`build_neighbor_lists_device`, `:371-447`, one hash lookup per neighbour
-  entry) and `_particle_to_league` by a host loop over particles.
+- `P2P::setup` (`src/Canopy_P2P.hpp:431-537`) builds a host key map, the
+  exchange plan (`build_exchange_plan`, `:644-674`), the neighbour lists
+  (`build_neighbor_lists_device`, `:688-764`, one hash lookup per neighbour
+  entry) and `_particle_to_league` by a host loop over particles. It then
+  keeps handle copies of the four built neighbour-list Views in `_built_*`
+  and marks the active lists stale; on a complete-octant tree it also
+  resolves each ghost leaf to its cell index (`_d_ghost_leaf_cell`) and
+  allocates the `"p2p_active_*"` output buffers sized to the built lists.
 - The M2L lists are members `_m2l_ns_csr_*`, `_m2l_sh_csr_*` with the host
   `_m2l_sh_csr_depth_offsets`, and `_m2l_fallback_targets/_sources` with the
   host `_m2l_fallback_offsets_host` (`src/Canopy_DownwardSweep.hpp:969-1008`).
@@ -236,14 +240,24 @@ named in each task's **Fill in**:
   `build_interaction_list_device` directly and then read
   `m2l_interaction_list()` (`expectSameInteractionList`,
   `tests/tstDownwardSweep.hpp:1805-1870`).
-- The P2P kernels (`src/Canopy_P2P.hpp:820-1059`) are particle-centric: each
-  particle loops over its leaf's local and ghost neighbour entries in order,
-  reading two offsets per entry. An empty neighbour costs those two reads and
-  an empty loop.
-- `Solver` exposes `downward()`, `builder()`, `partitioner()` and
-  `comm_plan()` as diagnostic accessors (`src/Canopy_Solver.hpp:770-777`), not
-  `upward()` or `p2p()`. `TreeBuilder::complete_octants()` exists
-  (`src/Canopy_TreeBuilder.hpp:353`).
+- The P2P kernels (`src/Canopy_P2P.hpp:1107-1378`) are particle-centric:
+  each particle loops over its leaf's local and ghost neighbour entries in
+  order, reading two offsets per entry. `execute` first calls
+  `compact_neighbor_lists` (T4, `:539-598`) inside the `TIMER_P2P_TOTAL`
+  scope (`:1114`). With no `set_cell_occupancy` (`:153`) it returns at once
+  and the members are the built lists. Once occupancy is set, it points
+  `_local_nbr_*` and `_ghost_nbr_*` at subviews of the output buffers holding,
+  per league, only the entries whose leaf is occupied, in order (the kernel
+  helper is `detail::compact_nbr_list_by_occupancy`, `:366-425`), redoing
+  this only after `setup` or an occupancy change. Leagues and
+  `_particle_to_league` are unchanged. `active_neighbor_entry_count()`
+  (`:207`) counts the members.
+- `Solver` exposes `upward()`, `downward()`, `p2p()`, `builder()`,
+  `partitioner()` and `comm_plan()` as diagnostic accessors
+  (`src/Canopy_Solver.hpp:777-786`). `solve` hands `_builder.cells()` to
+  `_downward.set_cell_occupancy` and `_p2p.set_cell_occupancy` when
+  `_builder.complete_octants()` (`:461-465`). `TreeBuilder::complete_octants()`
+  exists (`src/Canopy_TreeBuilder.hpp:353`).
 - Measurements on the replay, T6 job `f3po4pck1zF1`, median per evaluation of
   the mean over ranks (`build-tuolumne/maintain_replay/replay_t6_L2_dense_np01.f3po4pck1zF1.log`,
   `replay_t6_L4_dense_np04.f3po4pck1zF1.log` in the main checkout):
@@ -365,25 +379,27 @@ gate is waited on in the session.
 
 **Met.** `make -j 16` of the eight gate targets at `c69b3a4` exited 0; its only warnings are the HIP `-Wpass-failed` occupancy notes on `run_m2m_at_depth` and `run_m2l_fallback_at_depth` that predate T3. Gate job `f3pziQiZwc8o` (`scripts/tuolumne/run_ctest_opt_admissible.flux`, HEAD `c69b3a4`, clean `src examples tests`) passed SERIAL 24/24 (np 1–6) and HIP 16/16 (np 1–4), including `LaplaceSolve` (its `bitForBitArtifacts`). `occupancyCompaction` is OK on every rank at every rank count (21 SERIAL and 10 HIP rank-level OK lines). Its printed line shows 49/91/110/141/155/169 empty cells (np 1–6), global active pairs below total at every count (1494 < 4542 at np 1, 110226 < 167312 at np 6), P1 and P3 equal to P0 and P1 with `p1_rel` = `p3_rel` = 0 on both backends, and the wrong-occupancy solve differing by `p2_rel` 0.61–1.0. The size-mismatch `EXPECT_THROW( std::invalid_argument )` passes inside the OK test. No `.clang-tidy`, so clang-tidy was skipped.
 
-### T4 — O2, P2P: compact the neighbour lists to occupied leaves — **NOT STARTED**
+### T4 — O2, P2P: compact the neighbour lists to occupied leaves — **DONE**
 **Depends on:** T3
 **Fill in:**
 - `src/Canopy_P2P.hpp`:
   - new public `void set_cell_occupancy( const std::vector<CellInfo>& cells );`, with the same contract as T3's (throws `std::invalid_argument` if `cells.size() + 1` differs from `_leaf_particle_offsets.extent( 0 )`).
   - `setup`: after `build_exchange_plan`, resolve each `_ghost_leaf_keys[g]` to its cell index through `key_to_idx` into a device View `_d_ghost_leaf_cell` (label `"p2p_ghost_leaf_cell"`); a key not in the cell list throws `std::logic_error`. At the end of `setup`, store handle copies of `_local_nbr_offsets`, `_local_nbr_cell_idx`, `_ghost_nbr_offsets`, `_ghost_nbr_leaf_idx` as the built lists, allocate output buffers sized to them (`"p2p_active_*"`), and mark the active lists stale.
   - new public `void compact_neighbor_lists();`: no occupancy → return; not stale and occupancy unchanged → return; no empty cell → members = built; otherwise per target league keep local entry `n` iff `occ( local_nbr_cell_idx( n ) )`, ghost entry iff `occ( ghost_leaf_cell( ghost_nbr_leaf_idx( n ) ) )`, count, scan, scatter preserving order; members become subviews. Leagues, `_local_leaf_cells` and `_particle_to_league` are unchanged.
-  - `execute`: call `compact_neighbor_lists()` first thing inside the `TIMER_P2P_TOTAL` scope (`:797`).
+  - `execute`: call `compact_neighbor_lists()` first thing inside the `TIMER_P2P_TOTAL` scope (`:848`).
   - new `long long active_neighbor_entry_count() const`: local + ghost member extents.
-- `src/Canopy_Solver.hpp`, `solve`: add `_p2p.set_cell_occupancy( _builder.cells() );` inside T3's `complete_octants()` block.
+- `src/Canopy_Solver.hpp`, `solve`: add `_p2p.set_cell_occupancy( _builder.cells() );` inside T3's `complete_octants()` block (`src/Canopy_Solver.hpp:461-462`).
 - `tests/tstMultiSolve.hpp`: new `TEST( MultiSolve, P2POccupancyCompaction )`.
 
 **Removes:** nothing.
-**Reference:** `build_neighbor_lists_device` (`src/Canopy_P2P.hpp:371-447`); the kernels' reads of the lists (`:937-1059`).
+**Reference:** `build_neighbor_lists_device` (`src/Canopy_P2P.hpp:423-497`); the kernels' reads of the lists (`:980-1111`).
 **Do:**
 1. The test: T2's particle draw but confined to $[0.2, 0.45]^3$ so a complete-octant tree has many empty leaves; `complete_octants`, `ExactTopology` defaults otherwise; `setup`, `solve`. Through `const_cast` on `solver.p2p()`, allocate potential and gradient views of the solver's types and call `p2p.execute( positions, charges, pot, grad, true )` directly: (a) after `set_cell_occupancy` with a copy of `builder().cells()` whose every `global_count` is 1 → F_all and entry count E_all; (b) with the true cells → F_occ and E_occ; (c) with a copy in which one occupied leaf that appears as a neighbour of another local leaf is set to 0 → F_bad. Require F_occ `==` F_all for every entry on every backend (each particle's sum loses only empty loops, in the same order), `E_occ < E_all` on at least one rank (`MPI_Allreduce`), and F_bad ≠ F_all at some particle on some rank (`MPI_Allreduce` of the flag; the leaf is chosen on rank 0 and broadcast by cell index). Size mismatch → `std::invalid_argument`.
 2. Commit as `opt(O2): …`.
 
 **Exit criterion:** the eight gate targets build with no new warning, and the gate job passes on SERIAL np 1–6 and HIP np 1–4, with `P2POccupancyCompaction` OK at every rank count and its line printing E_all, E_occ and the F_bad difference; `occupancyCompaction` and `AdmissibleKeptRefresh` still OK.
+
+**Met.** `make -j 16` of the eight gate targets with the T4 code exited 0; its only warnings are the 8 HIP `-Wpass-failed` occupancy notes on `run_m2m_at_depth` (3) and `run_m2l_fallback_at_depth` (5) that predate this work. Gate job `alloc:f3q8tnQ29qkK:fBpfP7YbZ` (`scripts/tuolumne/run_ctest_opt_admissible.flux`, echoed HEAD `6374a3f`, clean `src examples tests`) passed SERIAL 24/24 (np 1–6, both ctest `rc=0`) and HIP 16/16 (np 1–4), including `LaplaceSolve` (its `bitForBitArtifacts`). `P2POccupancyCompaction`, `occupancyCompaction` and `AdmissibleKeptRefresh` are OK on every rank at every count (21 SERIAL and 10 HIP rank-level OK lines each). The `P2POccupancyCompaction` line shows global E_occ < E_all at every count (3728 < 3806 at np 1, 49849 < 52768 at np 6), `f_occ_mismatch 0` (F_occ `==` F_all on both backends), and the wrong-occupancy run differing by `f_bad_max_rel` 0.19–2.0. Both refusals (`std::invalid_argument` on a short cell list, `std::logic_error` before `setup`) pass inside the OK test. No `.clang-tidy`, so clang-tidy was skipped.
 
 ### T5 — Replay check: the gradient is unchanged on the recorded trajectory — **NOT STARTED**
 **Depends on:** T2, T4
