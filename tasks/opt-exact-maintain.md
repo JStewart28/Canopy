@@ -349,7 +349,7 @@ HEAD `38df2dc` (`[O0] gate script`, source identical to `5c0363b`), a clean
 `build-tuolumne/ctest-oem-o0-serial.fBeDtas9H.LastTest.log` has 2083 tagged
 lines.
 
-### O1 — Re-key migrated particles with `rebin` instead of a second build — **NOT STARTED**
+### O1 — Re-key migrated particles with `rebin` instead of a second build — **DONE**
 **Depends on:** O0
 **Fill in:** `src/Canopy_Solver.hpp` — new private helper
 `template <int PositionIdx, class AoSoA> void _rekey_migrated( AoSoA& particles )`,
@@ -414,6 +414,21 @@ both new tests at every rank count; tagged lines match O0; the progress log
 records step 6's failure text, the count of
 `[Canopy diag] rekey fallback` lines in `ctest-oem-o1-serial.*.LastTest.log`,
 and the `-Wall -Wextra` comparison for `tstMultiSolve` SERIAL.
+
+**Met.** Gate `fKyyveeb1` (tag `o1`, HEAD `7122ffc`, clean `git status` for
+`src examples tests`): SERIAL 24/24 and HIP 16/16 passed. `MigrateRekeyMatchesBuild`
+and `rebinRootRounding` report `OK` on every rank of SERIAL np 1-6 and HIP np 1-4.
+O0's 1686 tagged lines for the four stems all appear in the O1 SERIAL log with
+the same multiplicity, and the only extra lines are the 25 printed by
+`MigrateRekeyMatchesBuild`. `ctest-oem-o1-serial.fKyyveeb1.LastTest.log` has 0
+`[Canopy diag] rekey fallback` lines. Step 6, with the re-key skipped: the test
+passes at np 1-2, where no particle changes rank, and at np 3-4 it fails with
+`sort_particles_by_leaf`'s `std::logic_error` ("builder has 201 particle keys
+for 185 particles; …"); without that check it segfaulted. `-Wall -Wextra`
+for `tstMultiSolve` SERIAL gives the same 8 warnings before and after, none in a
+changed file. No post-migration `build` is left in `_finish_topology_*`
+outside `_rekey_migrated`'s fallback, and the "Rebuild particle_keys" comment
+is gone.
 
 ### O2 — Presorted, parallel finalize of the indexed communication plan — **NOT STARTED**
 **Depends on:** O0

@@ -118,3 +118,100 @@ edits in `5448e66` (Current state, DONE, **Met.**) agree with the evidence. No
 prompt file `tasks/opt-exact-maintain_O0.md` remains.
 
 **Affects:** none
+
+## O1
+
+**Commits:** `f316097` `[O1] re-key migrated particles with TreeBuilder::rebin`;
+`c1c54d1` `[O1] docs(tasks)` (design corrections: bounding-box pad);
+`7122ffc` `[O1] sort_particles_by_leaf: throw when particle keys and AoSoA differ in size`;
+`93d087d` `[O1] docs(tasks)` (Fill in, Do 6); the docs commit that follows
+(DONE + this section).
+**Jobs:** final gate `fKyyveeb1` (wrapper ID `alloc:f3q8u4ArSfdh:fKyyveeb1`),
+`scripts/tuolumne/run_ctest_opt_exact_maintain.flux o1 'TreeBuilder|MultiSolve|LaplaceSolve|CartesianTaylorSolve'`;
+log `build-tuolumne/canopy-ctest-opt-exact-maintain.fKyyveeb1.log`;
+`build-tuolumne/ctest-oem-o1-serial.fKyyveeb1.LastTest.log`,
+`build-tuolumne/ctest-oem-o1-hip.fKyyveeb1.LastTest.log`. Passing direction:
+provenance HEAD `7122ffc`, empty `git status --porcelain -- src examples tests`,
+SERIAL 24/24, HIP 16/16, both `rc=0`; it ended 2 s before its time limit, which the wrapper
+had cut to end inside allocation `f3q8u4ArSfdh`. An earlier gate `f3zH2AStw` (same script and
+arguments, HEAD `f316097`, before the `sort_particles_by_leaf` check) also
+passed 24/24 + 16/16; its logs are kept beside it. Failure direction (step 6),
+run directly in the allocation, not committed: re-key skipped in
+`_rekey_migrated` (`const RebinResult r{ 0, 0 };` in place of the `rebin`
+call), `Canopy_Test_MultiSolve_MPI_SERIAL` rebuilt, then
+`flux run -n <np> --cores-per-task=1 tests/Canopy_Test_MultiSolve_MPI_SERIAL --gtest_filter=MultiSolve.MigrateRekeyMatchesBuild`
+for np 1-4; logs `build-tuolumne/o1_step6/step6_np{1..4}.log` (before the
+check) and `step6b_np{1..4}.log` (after it).
+
+- **Decisions (from the task prompt).** `_rekey_migrated` calls
+  `_builder.rebin` directly, not `Solver::_rebin`, so the step stays under
+  `builder_build`. Leaf totals are `long long` sums of `global_count` over
+  `is_leaf` cells; `global_count` and `RebinResult::strays` are global, so no
+  extra `MPI_Allreduce` is needed and the branch is the same on every rank.
+- **The stray premise did not hold (user decision A).** The pair
+  `lo = 0.49543508709194095`, `hi = 0.9449261518806791` still gives
+  `c - h > lo` in bare double, but `compute_global_bounding_box`
+  (`TreeBuilder.hpp:606-614`) pads each face by `1e-10 * width` first. A debug
+  run printed root `c = 0x1.70bb839fd03dep-1`, `hw = 0x1.cc4762bdfde89p-3`,
+  so `c - hw = 0.4954350870469919 < lo` and `c + hw = 0.9449261519256282 > hi`:
+  zero strays, and the `lo` particle had key 788. The user chose to keep the
+  `build()` fallback as defensive code, to have `rebinRootRounding` assert
+  `strays == 0` with neither extreme `ROOT_KEY`, and to change step 6 to
+  skipping the re-key. The design doc (Approach O1, Deliberate deviations
+  bullet 1, Do 3/6, R1) now states this (`c1c54d1`).
+- **Step 6, and a bug only running revealed (user decision: fix it in O1).**
+  With the re-key skipped, `MigrateRekeyMatchesBuild` passed at np 1-2: no
+  particle changes rank in that cloud, so the stale keys stay correct. At np 3-4
+  it segfaulted after the `auto_maintain` repartition (np 3 rank 0, np 4
+  rank 3). `particle_keys()` kept its pre-migration extent, and
+  `sort_particles_by_leaf`'s classify kernel read `pk( i )` for every index
+  of the larger AoSoA. The user asked for the crash to be fixed in this task,
+  so `sort_particles_by_leaf` now throws `std::logic_error` when the two sizes
+  differ (`7122ffc`). Every caller re-keys exactly `particles.size()`
+  particles after migration (`_num_local_after = particles.size()`,
+  `TreePartitioner.hpp:1053`; `tstP2P.hpp:72,722` and `tstSingleSolve.hpp:147`
+  build with `num_local`), so the check cannot fire on a correct path.
+  Step 6 after the fix: np 1-2 OK; np 3 `C++ exception with description
+  "Canopy::TreePartitioner::sort_particles_by_leaf: builder has 201 particle
+  keys for 185 particles; build() or rebin() the current particles first"
+  thrown in the test body.` (and `195 ... for 209` on another rank); np 4
+  `"... builder has 198 particle keys for 195 particles; ..."`. Source
+  restored; the rebuilt binaries are the ones gate `fKyyveeb1` ran.
+- **Fallback count.** 0 `[Canopy diag] rekey fallback` lines in
+  `ctest-oem-o1-serial.fKyyveeb1.LastTest.log` (and 0 in the HIP log, and in
+  both `f3zH2AStw` logs).
+- **Tagged lines.** With the design's `sed`/`grep`, restricted to
+  ctest entries of the four stems, O0 gives 1686 lines. Every one appears in
+  O1's log with the same multiplicity, and O1's only extra lines are 25, printed
+  by `MigrateRekeyMatchesBuild` (its `partition`, `refresh_ownership` and
+  `auto_maintain` diag lines). Ranks interleave their output, so splitting by
+  `[ RUN ]` markers misattributed 5 of `AutoMaintain`'s lines to the new test.
+  The comparison was therefore done as a multiset: O0 ⊆ O1, and O1 − O0
+  consists only of the new test's lines. `compare_tagged_lines.py` was not used
+  because its tag set differs from the design's.
+- **New tests at every rank count.** `MigrateRekeyMatchesBuild` and
+  `rebinRootRounding` report `OK` on every rank of SERIAL np 1-6 (21 + 21 lines) and
+  HIP np 1-4 (10 + 10).
+- **`-Wall -Wextra`, `tstMultiSolve` SERIAL.** The baseline was compiled from
+  `git archive` of HEAD `2cd4167` (source identical to `5c0363b`) put first on
+  the include path, rather than from the edited tree. After: archive of
+  `7122ffc` (and of `f316097`). Both give the same 8 warnings
+  (`CommunicationPlan.hpp` unused `ownership` ×2, `DownwardSweep.hpp` unused
+  `depth` ×2, `TreeBuilder.hpp` `-Wreorder-ctor` ×2 and unused `inf` ×2),
+  none in a changed file. Lists: `build-tuolumne/oem_o1_wextra_{before,after}.txt`;
+  helper `build-tuolumne/wextra_multisolve.sh <tag> [srcroot]`.
+- **Flow comments.** `migrate()` and `rebalance()` list `rebin` after the
+  migration. `setup()`/`rebuild()` go through `_full_setup`, whose second
+  `build` stays (Out of scope), so their comments keep it; all four lose a
+  trailing `→ build` after `sort_by_leaf` that no code runs, and
+  `rebalance()`'s comment loses a `builder.update` step that no code runs.
+- **Build.** Only the eight `Canopy_Test_<S>_MPI_{SERIAL,HIP}` targets, each
+  `make` under `timeout 540`, repeated until rc 0 (several passes ended at the
+  timeout, none on an error). The session ran across three allocations and
+  a login node, so the work was split by allocation stops.
+
+**Affects:** V1 — the fallback count on the gate is 0, and the bounding-box pad
+predicts 0 in the suite as well; `builder_build` after O1 times `rebin` alone.
+O3 — `Canopy_TreePartitioner.hpp` gains a size check in
+`sort_particles_by_leaf` (`[O1]` commit `7122ffc`), not in `partition_cells`;
+a V1 revert of O1 also reverts it.
