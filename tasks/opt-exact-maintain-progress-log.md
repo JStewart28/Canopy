@@ -843,3 +843,68 @@ m_of_key src/` is empty. No prompt file `tasks/opt-exact-maintain_O3.md`
 remains. No findings.
 
 **Affects:** none
+
+## V1 review
+
+**Verdict:** Passed
+**Reviewed:** `ee647b8^..299fdf0`, V1's commits: `ee647b8` (revert of O2
+`66edec0`), `8cc17df` (revert of O3 under the 5 % rule), `ae1f106` and
+`e1353c8` (`[V1]` README), `ecf6a35` (`[O3]` restore), `51cc6ac` and
+`299fdf0` (docs, prompt removal). `f260d87` (`opt_profile` acceptance rule)
+and `3a6d614` (design change) in the same range are the user decision of the
+section "V1 — acceptance rule changed", not V1's code, and were not reviewed
+as such.
+**Evidence:** implementing session's jobs, output read. Suite run 1
+`f3qAcudUXfZ9` and run 2 `f3qAsWEVeaeK` (`scripts/tuolumne/opt_profile/run_opt_profile.flux`,
+stage `stage_b7a915f`, logs `/p/lustre5/stewartj/Canopy/opt_logs/canopy-opt-profile.<id>.log`):
+Flux COMPLETED, returncode 0, queue wait 1 s each, run 18.0 and 15.3 min;
+provenance `commit:` equals `stage_b7a915f/COMMIT`, empty uncommitted list;
+twelve done markers each, only `lap_np16`, `lap_w16`, `ct_np16`, `ct_w16` at
+`rc=139` (README Known Issues); both end `### suite status=0`. Baseline has
+`rep_exact_np01.log`, `rep_exact_np04.log`, `JOBID` `f3pyUehLtCaK`.
+`opt_profile.py compare` re-run here with exactly the three metrics (CSV to
+`/tmp`): the six metric lines equal the V1 section's character for character
+(`builder_build` +96.3 / +96.1 %, `comm_plan_build` +8.2 / +8.7 %,
+`repartition` +5.0 / +2.2 %, mean +3.6 %). `drv_call_wall` rows at or below
+−5 % recomputed: run 1 `lap_w16 warmA` −8.8 %, `rep_exact_np04 maintain`
+−10.2 %; run 2 `lap_np01 warmB` −8.1 %, `lap_np04 cold` −9.3 %,
+`rep_exact_np04 maintain` −11.5 % — the set the log lists. In the
+`rep_exact_np04 maintain` rows `commplan_finalize_p2p` rises 23.1 → 100.0 ms
+(−333 % / −335 %) while `builder_build` improves 93.7 / 93.3 % and
+`repartition` +2.8 / −0.5 %, so the regression is O2's, and O2 is the one
+reverted. Gate `v` `f3qBJZHwmsKd` (`scripts/tuolumne/run_ctest_opt_exact_maintain.flux v`,
+all eight O0 stems, log `build-tuolumne/canopy-ctest-opt-exact-maintain.f3qBJZHwmsKd.log`):
+COMPLETED, returncode 0, queue wait under 1 s, run 15.8 min; HEAD `e1353c8`
+(every later commit touches only `tasks/`), empty `git status --porcelain`
+output, all 16 binaries built 13:50-14:14, after `ecf6a35` (13:49); SERIAL
+`0 tests failed out of 48`, HIP `0 tests failed out of 32`, both `rc=0`.
+`build-tuolumne/v1_make.log` ends `BUILD_RC=0` and no warning names a changed
+header. The reject direction is shown by O2: above threshold on its metric,
+rejected by the attributable regression, reverted.
+
+Agreement of `git log`, `README.md` and the verdicts: `git diff 66edec0^ HEAD
+-- src/Canopy_CommunicationPlan.hpp` is empty (O2 fully reverted; `git grep`
+finds no `_key_rank` or `group_by_target_ranked`, and
+`impl::for_each_target_group` is back); `git diff 56b53aa HEAD --
+src/Canopy_TreePartitioner.hpp src/Canopy_Profiling.hpp` is empty (O3 and its
+timers present); `f316097`, `7122ffc` present (O1). `git diff 5c0363b --
+README.md`: O1's entry deleted; the rebin-mirrors entry is the
+`_full_setup` residual, "Not measured"; "Partition cost on small trees" holds
+the serial-METIS candidate with its `bitForBitArtifacts` caveat, the
+sorted-lookup sentence and the measured sentence with both job IDs; the
+communication-plan entry keeps its text and ends with O2's measured sentence
+and job ID. The only other hunk (`:425`) is from `5902fb6`, before O0.
+Reverts were made with `git revert`, none of `[O0]` or `[O3-timers]`.
+Convention greps against `5c0363b`: no `KOKKOS_ENABLE_`/`MPI_COMM_WORLD` and
+no history words added in `src`, `tests` or `README.md`. `review_checks.py`
+found no candidates. No prompt file `tasks/opt-exact-maintain_V1.md`
+remains.
+
+1. [follow-up] `tasks/opt-exact-maintain.md:3` — the status line still reads
+   NOT STARTED with every task DONE; the sweep sets it to COMPLETE.
+2. [follow-up] `scripts/tuolumne/run_oem_o2_threads.flux`,
+   `run_oem_o2_fail.flux` verify the reverted O2; they now exercise only
+   `*IndexedMatchesLegacy*` of the code as it is. The sweep decides whether
+   they stay.
+
+**Affects:** none
