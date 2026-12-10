@@ -40,8 +40,10 @@ separately revertable optimization judged by the optimization profiling suite
 
 The end state: the three target metrics below are measured against the fixed
 baseline, each optimization is kept or reverted by the suite's acceptance rule,
-and `README.md`'s Future Optimizations entries for these items are deleted
-(kept) or annotated with the measured result (rejected).
+and `README.md`'s Future Optimizations entries for these items are settled by
+the verdict (V1 step 6): a kept O1's entry is deleted; a kept O2's or O3's
+entry is rewritten to the candidates this design leaves out of scope, with the
+measured result; a rejected optimization's entry gets the measured result.
 
 | Opt | Target metric (`opt_profile.py` form) |
 |---|---|
@@ -219,7 +221,7 @@ acceptance rule per optimization and reverts any rejected one alone.
 | Comments say what the code does now: no "previously", "used to", "no longer", "old". Units and ownership stated on new members. | `CLAUDE.md`. | `git diff 5c0363b \| grep -niE 'previously\|used to\|no longer\|the old'` empty |
 | Build only named targets: `Canopy_Test_<Stem>_MPI_{SERIAL,HIP}` for the task's stems; V1j builds `scaling_breakdown scaling_breakdown_ct maintain_replay`. | `CLAUDE.md`, Builds. | the `make` lines in the log |
 | ctest selection uses anchored regexes, SERIAL np 1-6 and HIP np 1-4, through `scripts/tuolumne/run_ctest_opt_exact_maintain.flux`. | `CLAUDE.md`, Tests; flux refuses HIP np 5-6. | the script's provenance block |
-| `README.md` is edited only by V1, only in the four Future Optimizations entries this design names plus "Build the rebin mirrors only when `rebin` needs them". | Siblings edit the same file. | `git diff 5c0363b -- README.md` |
+| `README.md` is edited only by V1, only in the four Future Optimizations entries V1's **Fill in** names. | Siblings edit the same file. | `git diff 5c0363b -- README.md` |
 
 ### Deliberate deviations
 
@@ -596,14 +598,18 @@ build of a maintenance call with `rebin`", "Rebuild the communication plan
 incrementally, or into flat arrays", "Partition cost on small trees", "Build
 the rebin mirrors only when `rebin` needs them"; `git revert` of rejected
 optimizations.
-**Removes:** per verdict: a kept optimization's README entry; a rejected
-optimization's commits (by `git revert`, never history rewriting).
+**Removes:** per verdict: a kept O1's README entry; from a kept O2's or O3's
+entry, the candidate that optimization implemented; a rejected optimization's
+code commits (by `git revert`, never history rewriting).
 **Reference:** `scripts/tuolumne/opt_profile/README.md`, "Comparing" and "The
 acceptance rule".
 **Do:**
 1. The job log ends `### suite status=0`; its provenance commit equals the
-   staged `COMMIT`. A launch that failed is a defect: find the cause, fix it,
-   resubmit as V1j did, and end the session.
+   staged `COMMIT`. A launch without its done marker is a defect: find the
+   cause, fix it, resubmit as V1j did, and end the session. `rc=139` on the
+   multi-node `lap_*16`/`ct_*16` launches is the exit segfault of README Known
+   Issues ("Multi-node HIP runs of `scaling_breakdown` segfault at exit"),
+   present in the baseline job too, not a failed launch.
 2. The baseline has `rep_exact_np01.log`, `rep_exact_np04.log` and `JOBID`.
 3. Compare:
    ```bash
@@ -624,15 +630,36 @@ acceptance rule".
    log whether the regressed config and state run code a kept optimization
    changed; such a regression rejects that optimization.
 6. Per optimization:
-   - **KEEP** (≥ 5 %, no attributable regression): delete its README entry.
-     If O1 is kept, rewrite "Build the rebin mirrors only when `rebin` needs
-     them" to the residual: the first build of `Solver::_full_setup` builds
-     mirrors that no `rebin` reads under `ExactTopology`, once per `setup()`,
-     `rebuild()` or escape; not measured.
-   - **REJECT**: `git revert` its `[O<k>]` commits (never `[O0]` or
-     `[O3-timers]`), newest first, one revert commit each; append to its README
-     entry one sentence: the metric, base and new seconds, improvement, and the
-     flux job ID.
+   - **KEEP** (≥ 5 %, no attributable regression). The measured sentence
+     below is: the metric, base and new seconds, improvement, and the flux job
+     ID(s).
+     - O1: delete "Replace the second tree build of a maintenance call with
+       `rebin`", and rewrite "Build the rebin mirrors only when `rebin` needs
+       them" to the residual: the first build of `Solver::_full_setup` builds
+       mirrors that no `rebin` reads under `ExactTopology`, once per
+       `setup()`, `rebuild()` or escape; not measured.
+     - O2: rewrite "Rebuild the communication plan incrementally, or into flat
+       arrays" to what remains: flat index arrays in place of the key-hashed
+       lists and a device-side build, both deferred because their main
+       consumer, `DownwardSweep::build_interaction_list_device`, is rewritten
+       by opt-ilist-build; an incremental plan, rejected because every
+       `Rebalance` repartitions and `ParMETIS_V3_AdaptiveRepart` can move cell
+       ownership anywhere in the tree. Its figures and the claim that the
+       finalizer sorts every list describe the code before O2: replace them
+       with one sentence saying the indexed finalizers group presorted and
+       fill in parallel, plus the measured sentence.
+     - O3: rewrite "Partition cost on small trees" to the serial-METIS
+       candidate alone (one rank partitions serially below a size threshold;
+       the vertex list is already replicated), noting that it changes the
+       partition and with it the committed np 2 references of
+       `LaplaceSolve.bitForBitArtifacts`; drop the sorted-key-lookup candidate
+       and the `unordered_map` description; add one sentence saying the graph
+       uses a sorted-key lookup, plus the measured sentence.
+   - **REJECT**: `git revert` its code commits, newest first, one revert
+     commit each — O1: `7122ffc`, `f316097`; O2: `66edec0`; O3: `56b53aa`.
+     Never `[O0]`, `[O3-timers]` (`b378eb4`), or the `[O<k>]` commits that
+     touch only `tasks/` or `scripts/`. Append to its README entry the
+     measured sentence.
 7. If anything was reverted: rebuild the eight O0 stems' targets and run the
    gate with tag `v`, all eight stems.
 8. Commit the README edits as `[V1] ...`. Record every metric line, the
@@ -642,8 +669,11 @@ acceptance rule".
 **Exit criterion:** `compare` was run with exactly the three metrics above
 against `opt_baseline/runs` and its output is in the log; for each of O1, O2,
 O3 the log states KEEP or REJECT with the number, and `git log` and
-`README.md` agree with it (kept: entry absent, commits present; rejected:
-revert commits present, entry ends with the measured sentence and job ID); no
+`README.md` agree with it (kept O1: commits present, its entry absent, the rebin-mirrors
+entry rewritten to the residual; kept O2 or O3: commits present, entry holds
+only the out-of-scope candidates of step 6 and the measured sentence;
+rejected: revert commits present, entry ends with the measured sentence and
+job ID); no
 kept optimization has an attributable `drv_call_wall` regression of 5 % or
 more; if step 7 ran, gate `v` passes every entry that passed in O0.
 
