@@ -916,3 +916,184 @@ section. No prompt file `tasks/opt-ilist-build_*.md` remains. Whether the
 suite passes is T6's question.
 
 **Affects:** none
+
+## T6
+
+**Commits:** `0171eb7` (`Revert "ilist-build C: key the M2L operator cache on the physical width"`, reverts `802d863`); README, design doc, `scripts/tuolumne/run_ctest_ilist_T6.flux` and this section in the following `ilist-build docs:` commit.
+**Jobs:**
+- `f3q9okMa8qDZ` (T6j's suite job), job log
+  `/p/lustre5/stewartj/Canopy/opt_logs/canopy-opt-profile.f3q9okMa8qDZ.log`,
+  output `/p/lustre5/stewartj/Canopy/opt_ilist-build/runs_c175511`. The
+  measured metrics. `INACTIVE`, return code 0, ran 11:04:13–11:18:52 on
+  `tuolumne1025`; log ends `### suite status=0`; provenance commit
+  `c17551169a1eca880a82f8a85d3549e84373496e`, matching `stage_c175511/COMMIT`
+  (code equal to `802d863`). All 12 launches have their done marker;
+  `lap_np16`, `lap_w16`, `ct_np16`, `ct_w16` end `rc=139` (the teardown
+  segfault after `### CANOPY_SCALING done` that T1 recorded and baseline
+  `f3pyUehLtCaK` shows too; core files land in `runs_c175511/`).
+- `f3qA9LWwS2Mm`, script `scripts/tuolumne/run_ctest_ilist_T6.flux`, output
+  `build-tuolumne/canopy-ctest-ilist-t6.f3qA9LWwS2Mm.log`. Revert check.
+  Flux exit 0 (ran 11:47–11:59 on `tuolumne1041`); echoed HEAD
+  `0171eb753b9f2c663f1e63d610d87d2850e76e30`, `git status --porcelain -- src
+  tests` empty, binaries 11:27–11:46 (after the 11:25 revert). SERIAL np 1–6
+  30/30, HIP np 1–4 20/20, `rc_serial=0 rc_hip=0`.
+
+### Compare
+
+`python3 scripts/tuolumne/opt_profile/opt_profile.py compare
+/p/lustre5/stewartj/Canopy/opt_baseline/runs
+/p/lustre5/stewartj/Canopy/opt_ilist-build/runs_c175511 --csv
+build-tuolumne/ilist_T6/compare_c175511.csv` with the three metrics of T6
+**Do** step 2; exit 1 (a REJECT), stdout verbatim:
+
+```
+KEEP lap_*,ct_*:warmB:ilist_s3_instrumentation: base 6.093134e-03 s  new 4.410000e-06 s  improvement +99.9% (threshold 5%)
+KEEP lap_*,ct_*:warmB:dn_build_ilist: base 1.036713e+01 s  new 1.328608e+00 s  improvement +87.2% (threshold 5%)
+REJECT ct_*:warmB:ilist_s4_op_table_build: base 5.555147e-02 s  new 5.706142e-02 s  improvement -2.7% (threshold 5%)
+```
+
+The base values equal T1's. No `ERROR`. The CSV (1374 rows) is scratch in
+`build-tuolumne/ilist_T6/`, not committed.
+
+| Opt | Metric | base (s) | new (s) | improvement | verdict |
+|---|---|---:|---:|---:|---|
+| A | `lap_*,ct_*:warmB:ilist_s3_instrumentation` | 6.093e-03 | 4.41e-06 | +99.9 % | KEEP |
+| B | `lap_*,ct_*:warmB:dn_build_ilist` | 10.367 | 1.329 | +87.2 % | KEEP |
+| C | `ct_*:warmB:ilist_s4_op_table_build` | 5.555e-02 | 5.706e-02 | −2.7 % | REJECT |
+
+**Confounding (step 3):** not applied. B is +87.2 %, outside 0–10 %. For
+scale, A's saving is 6.09 ms and C's is −1.5 ms against B's 9,038 ms.
+
+**C (R6):** REJECT, as predicted. The `ct_*` configs run unquantized, so the
+root width drifts by a non-power-of-two factor at every rebuild and C evicts
+every column, the same as a clear. The −2.7 % is a 1.5 ms difference on 55 ms
+summed over 4 configs (per config −2.2 % to −2.7 %), the cost of the width-keyed
+index and ladder check over the clear. It is 7.7 points from the threshold and
+`ilist_s4_op_table_build` is a host compute phase, not comm, so no second suite
+run is called for.
+
+### `drv_call_wall` check (step 4)
+
+All 56 `drv_call_wall` rows read; seven are at or below −5 %. Attribution
+from the same CSV (base → new, slowest-rank medians):
+
+| config | state | improvement | Δ wall | where it goes | in kept code? |
+|---|---|---:|---:|---|---|
+| `ct_np01` | setup | −6.7 % | +234 ms | `comm_plan_build` +253 ms, of which `commplan_dtt_traversal` +211 ms (−33 %) | no |
+| `ct_np04` | setup | −8.1 % | +94 ms | `comm_plan_build` +81 ms (`commplan_finalize_m2l` +56 ms), `partition` +8 ms | no |
+| `lap_np01` | setup | −6.3 % | +217 ms | `comm_plan_build` +226 ms, of which `commplan_dtt_traversal` +216 ms (−34 %) | no |
+| `ct_np16` | warmA | −56.8 % | +19.4 ms | `m2l_allreduce` +11.7 ms, `m2m_allreduce` +8.3 ms, `dn_pre_m2l` +9.5 ms; `m2l_kernel` −0.6 % | no |
+| `lap_np04` | warmA | −8.8 % | +25.8 ms | `dn_post_m2l` +23.9 ms (`m2l_allreduce` +8.4 ms), `m2l_kernel` +7.6 ms (−3.9 %) | no |
+| `lap_w16` | warmA | −14.3 % | +246 ms | `m2l_allreduce` +241 ms, `dn_pre_m2l` +205 ms | no |
+| `rep_adm_np04` | maintain | −6.1 % | +9.3 ms | `maint_sweep_setup` +8.8 ms | no (see below) |
+
+- The setup rows are the comm plan's traversal and finalize
+  (`src/Canopy_CommunicationPlan.hpp`), which no commit of this design
+  touches (`git diff --stat 5c0363b 0171eb7 -- src` lists only
+  `Canopy_DownwardSweep.hpp`, `Canopy_CartesianTaylorBasis.hpp`,
+  `Canopy_LaplaceKernel.hpp`, `Canopy_Profiling.hpp`, `Canopy_Solver.hpp`).
+  B made `decode_morton` and `canonicalize_key` `KOKKOS_INLINE_FUNCTION`;
+  the comm plan calls neither. The setup state builds no interaction list.
+- The warmA rows have no interaction-list build (`dn_build_ilist` < 2 µs in
+  both runs at warmA). The time is in the MPI allreduces and the snapshot
+  around them (comm-dominated, which the suite README says varies up to 15 %
+  between reps). `lap_np04`'s `m2l_kernel` +3.9 % is within that, and B's list
+  is bitwise the baseline's (Conventions).
+- `rep_adm_np04` maintain: the state has no `dn_build_ilist` key;
+  `maint_sweep_setup` (`src/Canopy_Solver.hpp:1056`, `:1100`) runs
+  `UpwardSweep::setup`, `_push_root_half_width`, `DownwardSweep::setup` and
+  `P2P::setup`. `DownwardSweep::setup` (`src/Canopy_DownwardSweep.hpp:1572-1705`)
+  only marks the list dirty and contains none of B's hunks. The only code of
+  this design in that scope is C's `set_root_half_width`, now reverted. +6 % on
+  a 145 ms scope with its sub-phases `maint_rebin` and `maint_admissibility`
+  also +5 %, which suggests node-to-node variation rather than one phase.
+
+No regression falls inside A's or B's code, so neither is rejected for it.
+None of the three metrics is comm-dominated or within 5 points of the
+threshold, so no second suite run is needed.
+
+### B's per-stage change (R1, R3)
+
+Summed over `lap_*,ct_*` at warmB (base → new, s):
+
+| stage | base | new | change |
+|---|---:|---:|---:|
+| `dn_build_ilist` | 10.367 | 1.329 | +87.2 % |
+| `ilist_s1_collect_entries` | 1.701 | 0.527 | +69.0 % |
+| `ilist_s2_sort_by_depth` | 0.031 | 0.022 | +29.1 % |
+| `ilist_s3_classify_pairs` | 6.189 | 0.032 | +99.5 % |
+| `ilist_s3_classify_shard` | 5.934 | 0.0049 | +99.9 % |
+| `ilist_s3_merge` | 0.0077 | 0.0139 | −80.9 % |
+| `ilist_s3_instrumentation` | 0.0061 | 0.0000044 | +99.9 % |
+| `ilist_s3_remap` | 0.248 | 0.0106 | +95.7 % |
+| `ilist_s4_op_table_build` (`ct_*` only) | 0.0556 | 0.0571 | −2.7 % |
+| `ilist_s4_op_table_copy` | 0.0080 | 0.0056 | +29.6 % |
+| `ilist_s5_csr_build` | 1.004 | 0.377 | +62.4 % |
+| `ilist_s5_csr_partition_sort` | 0.0218 | 0.0100 | +54.3 % |
+| `ilist_s5_device_upload` | 0.225 | 0.141 | +37.5 % |
+| `ilist_s5_fallback_table` | 0.152 | 0.152 | +0.4 % |
+
+- **R1** (atomic contention): not seen. The device classify
+  (`ilist_s3_classify_shard`) is 0.8–1.1 ms per config, against
+  1.0–1.4 s on host.
+- **R3** (transfers or stage 1 dominate): not seen as a regression. Stage 1
+  and stage 5 both fell (flat arrays instead of per-pair host vectors);
+  `ilist_s5_device_upload` fell 37.5 %. The merge, which now holds the
+  distinct-list copy to host, rose 6.2 ms in sum, well under T1's
+  transfer estimate (5–92 ms per config). After B the build's largest parts
+  are stage 1 (40 % of the new build), stage 5's CSR build (28 %) and the
+  fallback table (11 %, unchanged).
+- **R9:** with A's 6 ms and C's −1.5 ms, B's stage sum and its metric agree
+  to within the timer gaps; no confounding visible.
+
+### Verdicts and actions
+
+- **A: KEEP.** README "Read the demanded-key count off the dense merge
+  (profiling builds)" deleted. `0e34dc4` stays.
+- **B: KEEP.** README "Host-side pair classification dominates the
+  interaction-list build" deleted. `11cb2a8`, `134a1c0`, `e9943b4`, `e62800b`
+  stay.
+- **C: REJECT.** `git revert --no-edit 802d863` → `0171eb7`, clean (no
+  conflict). `set_root_half_width` calls `clear_m2l_op_cache()` again for a
+  `key_needs_level` basis; `M2LCacheKey`, `_evict_m2l_ops_off_ladder` and the
+  cross-octave retention arms are gone; `git diff --stat c9c69b6 0171eb7 --
+  src tests examples` is empty, so the code is exactly B-after-merge. Both
+  C README entries ("The M2L operator cache empties on every build for a
+  level-keyed basis", "Keep the M2L operator cache across an octave crossing
+  of the root width") keep their text and gain one sentence with −2.7 % and
+  `f3q9okMa8qDZ`. The `quantize_root_half_width` row T5 rewrote returned to its
+  pre-C text with the revert.
+- Rebuild: `make -j 16` of the ten targets (`Canopy_Test_{DownwardSweep,
+  LaplaceSolve,CartesianTaylorSolve,MultiSolve,FarFieldContract}_MPI_{SERIAL,HIP}`)
+  in `build-tuolumne/`, spack env activated, `make rc=0`, log
+  `build-tuolumne/ilist_T6/build.log` (not committed). Warnings: 8, all HIP
+  `-Wpass-failed` occupancy notes (5 `run_m2l_fallback_at_depth`, 3
+  `run_m2m_at_depth`), the baseline set. None introduced by the revert.
+
+### Decisions
+
+- From the prompt, applied as given: `OPT` is the clone's
+  `scripts/tuolumne/opt_profile`; `SHA` is `c175511`; the compare CSV went to
+  `build-tuolumne/ilist_T6/compare_c175511.csv`, nothing written under
+  `opt_ilist-build/` or `opt_baseline/`; the four 16-rank `rc=139` launches
+  were judged (done markers present); `compare`'s exit 1 is the REJECT
+  verdict; the README entries stay in `README.md`; revert units by prefix,
+  only `802d863` reverted; README edits in an `ilist-build docs:` commit.
+- `scripts/tuolumne/run_ctest_ilist_T6.flux` is `run_ctest_ilist_T5.flux` with
+  the job name `canopy-ctest-ilist-t6` and a T6 header comment; nothing else
+  changed.
+- Doc correction (cosmetic): T6 **Fill in**/**Removes** name the four README
+  entries by heading instead of the stale line numbers `:565`, `:625`, `:745`,
+  `:760`.
+- The session was interrupted while waiting on `f3qA9LWwS2Mm`; on resume the
+  job was already `INACTIVE` with exit 0, so it was read, not resubmitted.
+- New optimization opportunity (not added to `Optimizations.md`, outside
+  writable paths): after B, `ilist_s1_collect_entries` (0.53 s summed, 40 %
+  of the warmB build), `ilist_s5_csr_build` (0.38 s, 28 %) and
+  `ilist_s5_fallback_table` (0.15 s, 11 %, unchanged by B) are the
+  interaction-list build's remaining host cost; moving stage 1's collection
+  and stage 5's CSR assembly to `execution_space` would address it (R3's
+  "stage-5 or stage-1 work").
+
+**Affects:** none in this design (T6 is the last task). The sweep reads C
+as rejected: the operator cache still clears on any root-width change.

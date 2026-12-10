@@ -605,7 +605,11 @@ Two candidate fixes, and one of them is already ruled out by measurement:
 
 - **Key the cache on the physical operator scale** rather than on the level —
   i.e. on the width the operator was actually built at, so a box that returns
-  to a previous width hits the cache. Untested.
+  to a previous width hits the cache. Keyed on the bit pattern of
+  `unit_w[max_d]`, it measures −2.7 % on `ct_*:warmB:ilist_s4_op_table_build`
+  (5.555e-02 s to 5.706e-02 s, suite job `f3q9okMa8qDZ`), since the suite's
+  unquantized `ct_*` runs drift by a non-power-of-two factor at every rebuild
+  and no width recurs.
 - **Tolerate a root-width change that is an exact power of two**, which would
   leave the level-indexed widths unchanged. **Measured not to fire:** the
   realized drift is a smooth monotone contraction of 0.18% to 0.40% per build,
@@ -639,6 +643,9 @@ column at the wrong width and presents as a plausible but wrong field (risk
 **R4** there). A key shifted past depth 0 or `max_depth` has no counterpart and
 would have to be dropped. Whoever implements it should rerun B2's failure
 direction, which is the check that catches a column used at the wrong width.
+A width-keyed cache that keeps such columns measures −2.7 % on
+`ct_*:warmB:ilist_s4_op_table_build` in suite job `f3q9okMa8qDZ`, whose
+configs cross no octave with quantization on.
 
 ### Partition cost on small trees
 
@@ -745,35 +752,6 @@ over the column, `t` innermost to follow LayoutLeft. That removes the per-elemen
 division and is cache-friendlier than the old host loop, which ran `t` outermost.
 The table stays bitwise equal, so
 `DownwardSweepCaching.deviceOpTableAssemblyBitwise` remains the guard.
-
-### Read the demanded-key count off the dense merge (profiling builds)
-
-In a profiling build (`CANOPY_ENABLE_PROFILING`), stage 3 of
-`DownwardSweep::build_interaction_list_device` fills a `std::unordered_set` of
-every canonical M2L key it sees, only to report its size as
-`m2l_n_demanded_ops()`. With `FmmConfig::dense_key_classify` on, the merge
-already holds the distinct keys, each exactly once, sorted by first
-occurrence, so the count is that list's length capped at
-`M2L_DEMAND_COUNT_CAP`. Building the set anyway is 11–33 % of the dense
-stage 3 on Beatnik's measurement set (`ilist_s3_instrumentation`; Beatnik
-`tasks/canopy_profiling-progress-log.md` `## O9`), so a profiling build
-overstates production's stage 3 by about that much. A production build does
-not pay it. The hash-map path (`dense_key_classify` off) would keep the set,
-since its merge sees each key once per thread.
-
-### Host-side pair classification dominates the interaction-list build
-
-Stage 3 of the interaction-list build (`ilist_s3_classify_pairs`, host) is the
-largest single cost of every cold solve and every solve after maintenance in
-the Tuolumne scaling runs ([figures/](figures/README.md)), for both bases:
-about 2.4 s at 500k particles on 1 rank, 115 ms at 64 ranks (strong), and
-1.3–3 s per rank at 500k particles per rank (weak, 16–64 ranks). The GPU
-kernels of the same solve take tens of ms. It is basis-independent and runs on
-every rebuild, whether or not the operator cache is warm. Moving the
-classification to the device, or updating the pair lists incrementally across
-a `rebalance` instead of reclassifying them, would hit the dominant term
-directly. Not designed yet: start from where S3 spends its time in
-`DownwardSweep::build_interaction_list*`.
 
 ### A timer for the upward multipole exchange
 

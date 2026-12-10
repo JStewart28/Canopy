@@ -690,12 +690,16 @@ no uncommitted-changes warning, `COMMIT` is
 is empty, `build_config.txt` shows RelWithDebInfo, profiling ON, level 2. Job
 `f3q9okMa8qDZ` was accepted and was `SCHED` (pending) at the check query.
 
-### T6 — Judge each optimization and apply the acceptance rule — **NOT STARTED**
+### T6 — Judge each optimization and apply the acceptance rule — **DONE**
 **Depends on:** T6j.
 **Fill in:** the progress log; `README.md` Future Optimizations entries
-(`:565`, `:625`, `:745`, `:760`); reverts.
+"The M2L operator cache empties on every build for a level-keyed basis" (C),
+"Keep the M2L operator cache across an octave crossing of the root width" (C),
+"Read the demanded-key count off the dense merge (profiling builds)" (A) and
+"Host-side pair classification dominates the interaction-list build" (B);
+reverts.
 **Removes:** for each kept optimization, its README entry (C kept removes
-both `:565` and `:625`).
+both C entries).
 **Reference:** suite README "Comparing" and "The acceptance rule".
 **Do:**
 1. Confirm the job log ends `### suite status=0`; a launch without its done
@@ -732,6 +736,20 @@ sentence with the job ID; every KEEP has its entry gone; if any revert
 happened, the five stems pass on SERIAL np 1–6 and HIP np 1–4 on the
 resulting tree. The REJECT direction is exercised whenever a metric falls
 below 5 %; C is predicted to.
+**Met.** Suite job `f3q9okMa8qDZ` (stage `c175511`, `### suite status=0`,
+every launch with its done marker) compared against the baseline:
+A `lap_*,ct_*:warmB:ilist_s3_instrumentation` +99.9 % KEEP, B
+`lap_*,ct_*:warmB:dn_build_ilist` +87.2 % KEEP, C
+`ct_*:warmB:ilist_s4_op_table_build` −2.7 % REJECT. B is outside 0–10 %, so
+no confounding subtraction. Seven `drv_call_wall` rows are at or below −5 %;
+each traces to comm-plan construction, M2L/M2M allreduces or sweep setup,
+none in A's or B's code (progress log `## T6`). C reverted as `0171eb7`
+(`set_root_half_width` calls `clear_m2l_op_cache()` again); A's and B's
+README entries deleted, both C entries keep their text plus one measured
+sentence citing `f3q9okMa8qDZ`. The ten targets rebuilt with only the 8
+baseline HIP `-Wpass-failed` notes; `run_ctest_ilist_T6.flux` job
+`f3qA9LWwS2Mm` on HEAD `0171eb7` (clean `src`/`tests`) passed SERIAL np 1–6
+30/30 and HIP np 1–4 20/20.
 
 ## Known risks
 
