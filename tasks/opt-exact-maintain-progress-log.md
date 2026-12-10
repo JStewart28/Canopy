@@ -810,3 +810,36 @@ restores `56b53aa`); the docs commit that records this section.
 **Affects:** the sweep — O2's code is reverted (`ee647b8`), so the O2-only
 items (`_key_rank`, `group_by_target_ranked`, the O2 scripts' targets) are no
 longer in `src/`; O3's `b378eb4` timers and `56b53aa` are in.
+
+## O3 review
+
+**Verdict:** Passed
+**Reviewed:** `ecf6a35` (`[O3]` restore, the revert of `8cc17df`), against
+the earlier Passed review of `b378eb4^..39deb12`. `git diff 56b53aa HEAD --
+src/Canopy_TreePartitioner.hpp src/Canopy_Profiling.hpp` is empty, and
+`git diff 8cc17df^ ecf6a35` touches no file under `src/`: the restored code is
+byte for byte the reviewed `56b53aa`. The only `src/` difference between
+`56b53aa` and HEAD is O2's revert `ee647b8` in `Canopy_CommunicationPlan.hpp`.
+**Evidence:** V1's gate `v` `f3qBJZHwmsKd`,
+`scripts/tuolumne/run_ctest_opt_exact_maintain.flux v` with all eight O0
+stems; log `build-tuolumne/canopy-ctest-opt-exact-maintain.f3qBJZHwmsKd.log`.
+Flux COMPLETED, returncode 0, queue wait under 1 s, run time 15.8 min.
+Provenance HEAD `e1353c8` (every later commit touches only `tasks/`), empty
+`git status --porcelain -- src examples tests`, all 16 binaries built from
+13:50 on, after `ecf6a35` (13:49). SERIAL `0 tests failed out of 48`, HIP
+`0 tests failed out of 32`, both `rc=0`: every entry that passed in O0 passes;
+`LaplaceSolve.bitForBitArtifacts` `OK` on np 1 and both np 2 ranks. Tagged
+lines recomputed with `build-tuolumne/oem_tagged_compare.sh` on
+`ctest-oem-v-serial.f3qBJZHwmsKd.LastTest.log`: O3 gate (`f3qAWUDdyRJ7`) vs
+`v` on `TreePartitioner|MultiSolve|LaplaceSolve` 1522 = 1522, multisets
+equal; O0 vs `v` on `TreePartitioner` 97 = 97, equal; O1 vs `v` on O1's four
+stems 1711 = 1711, equal. So every `partition` and `refresh_ownership` hash is
+unchanged with O3 restored and O2 reverted. The failure direction (step 4,
+`f3qAPJbtX2By`) ran on the same O3 source and stands.
+
+The design doc's "Current state" citations for `partition_cells` (`:389`,
+`:417`, `:474`, `:550`, `:599`, `:680`) match the restored file. `grep -rn
+m_of_key src/` is empty. No prompt file `tasks/opt-exact-maintain_O3.md`
+remains. No findings.
+
+**Affects:** none
