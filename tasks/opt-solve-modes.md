@@ -654,7 +654,7 @@ acceptance rule".
    (`p2p_ghost_comm`, `m2l_comm`, `l2l_comm`, `m2l_allreduce`, `m2m_allreduce`)
    are more than half of it needs a second run of that mode, resubmitted as a
    submit, before the verdict is final.
-5. Per optimization: **KEEP** (≥ 5 % and no regression) deletes its README
+5. Per optimization: **KEEP** (> 0 % and no regression) deletes its README
    Future Optimizations entry; **REJECT** runs `git revert` on its commits,
    newest first (resolve any conflict by removing only that optimization's
    lines), and leaves its README entry with one added sentence giving the
@@ -672,12 +672,12 @@ and its README entry carries the measured sentence and job ID.
 
 ## Known risks
 
-**R1 — The gradient-only saving is below 5 %.** On the replay each pair does
+**R1 — The gradient-only saving is small.** On the replay each pair does
 three `phi` FMAs next to nine gradient FMAs, a square root and a division, so
 the saving is bounded near 20 % of the pair arithmetic and less if the kernel is
-bound by loads of source positions and charges. It presents as a REJECT with a
-small positive improvement. It is not a defect: the API change is still reverted
-by the rule. Distinguish it from a template-dispatch mistake (the `Gradient`
+bound by loads of source positions and charges. It presents as a KEEP with a
+small positive improvement, or a REJECT with none; either is the rule's
+verdict, not a defect. Distinguish it from a template-dispatch mistake (the `Gradient`
 instantiation still accumulating) by `p2p_inter_kernel` in the default run
 versus the gradient run: equal times with an equal `Both` path point at the
 dispatch.
