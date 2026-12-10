@@ -449,3 +449,134 @@ remains.
 
 **Affects:** T4 — nit 1: when it adds the per-target / `pair_source_key`
 upload, make the member comment at `:869-875` state it.
+
+## T4
+
+**Commits:** `134a1c0` (`ilist-build B: dense classify, compaction and remap in execution_space`), `e9943b4` (`ilist-build B: per-reason fallback breakdown as scalar reductions`); docs and the job script in the following `ilist-build docs:` commit.
+**Jobs:** `f3q97fsXS1Lj`, script `scripts/tuolumne/run_ctest_ilist_T4.flux`,
+output `build-tuolumne/canopy-ctest-ilist-t4.f3q97fsXS1Lj.log`. Flux exit 0
+(queued 09:36, ran 09:44–09:56); echoed HEAD `e9943b4`,
+`git status --porcelain -- src tests` empty. SERIAL np 1-6 30/30 passed, HIP
+np 1-4 20/20 passed, `rc_serial=0 rc_hip=0`. The direction shown: on HIP,
+`DownwardSweepCaching.denseKeyClassify{Laplace,CartesianTaylor}` compare the
+device dense path with the host hash-map path (CSRs, per-pair canonical keys,
+op table column for column, fallback counts, demanded count, per-reason
+breakdown) in the "default cap", "rebuild on the same table" and "count cap"
+stages, and pass. Both directions are live: the first run (below) failed
+exactly these comparisons on a breakdown counter.
+Earlier job `f3q8tptvheK9` (same script, HEAD `134a1c0`, output
+`build-tuolumne/canopy-ctest-ilist-t4.f3q8tptvheK9.log`) exited 1: SERIAL
+30/30, HIP 12/20. All 8 HIP failures were `m2l_n_fallback_pairs_count_cap()`
+(`denseKeyClassify*` at `tests/tstDownwardSweep.hpp:1659`, and
+`LaplaceSolve.m2lFallbackReasonBreakdown` at `tests/tstLaplaceSolve.hpp:2307`),
+where the dense path reported about half the hash-map count (264 vs 505 at
+np 1). The CSRs, per-pair keys, op tables and total fallback counts matched.
+
+- Decisions from the prompt, applied as given:
+  - `pair_op_idx` is the member View `_s3_pair_op_idx` (`"ilist_s3_pair_op_idx"`,
+    `memory_space`) with a `create_mirror_view` mirror `_s3_pair_op_idx_h`,
+    grown by doubling before stage 3. The local `pair_op_idx` is that mirror:
+    the hash-map branch writes it, the dense branch fills it with one
+    device→host copy, stage 5 reads it. `pair_op_idx[p]` became
+    `pair_op_idx( p )` throughout. The −1 initialisation of the old vector is
+    gone; both branches write every pair.
+  - The slot table's empty value is `INT_MAX`. The classify lowers a slot with
+    `Kokkos::atomic_min` only after a plain load shows `table( slot ) > p`.
+    The remap's first kernel sets `table( distinct( i ) ) = i < cap ? i : -1`,
+    the reset kernel returns every slot in `distinct` to `INT_MAX`.
+  - A's count is `min( n_distinct, M2L_DEMAND_COUNT_CAP )`, saturated when
+    `n_distinct > M2L_DEMAND_COUNT_CAP`, compared in `size_t`, inside the
+    `TIMER_ILIST_S3_INSTRUMENTATION` scope under `#ifdef CANOPY_ENABLE_PROFILING`.
+  - The hash-map branch keeps its `DefaultHostExecutionSpace` threads.
+    `nthreads` and `entry_begin` moved inside it, since the dense branch no
+    longer uses them; that branch's computation is unchanged.
+- **Departure (the fix in `e9943b4`):** the Do step and Approach §B step 4
+  name a team reduction for the profiling breakdown. `134a1c0` wrote it as a
+  `TeamPolicy` `parallel_reduce` with three combined reducers, a nested
+  two-value `TeamThreadRange` reduction and a `single( PerTeam )` add. It was
+  correct on Serial and under-counted on HIP; I did not isolate which part.
+  `e9943b4` writes `pair_op_idx` in one `RangePolicy` kernel over pairs in
+  every build, and under profiling runs one scalar `RangePolicy`
+  `parallel_reduce` over targets per reason (dropped, range guard, count cap),
+  each walking its target's pair range. Approach §B step 4 now says this.
+  Profiling-only cost: three extra light kernels in `ilist_s3_remap`.
+- Other implementation choices:
+  - Stage 1's `grow` lambda is hoisted above the stage-1 scope and split into
+    `grow_view` (no mirror) and `grow` (re-creates the mirror on growth), so
+    stage 3 reuses it.
+  - `_s3_distinct` is grown to `min( n_pairs, n_slots )`, an upper bound on
+    $n_{\text{distinct}}$, so the scan needs no count pass first.
+  - `_s3_key_outside` is a rank-0 `View<int, memory_space>` with a host mirror,
+    allocated once, zeroed (a fill, not a transfer) at each dense build.
+  - The slot table is reallocated `WithoutInitializing` when `n_slots`
+    changes and filled with `deep_copy( table, INT_MAX )` whenever the dirty
+    flag is set; reallocation sets the flag. The flag is set again just
+    before the classify scope and cleared after the remap scope, whose last
+    statement is the `pair_op_idx` copy down (which fences).
+  - `set_dense_key_classify( false )` releases the slot table, `_s3_pair_slot`,
+    `_s3_distinct` (and mirror) and `_s3_key_outside` (and mirror), and clears
+    the flag. `_s3_pair_op_idx` is kept: the hash-map branch uses it.
+  - Admission: `n_admitted = max( 0, min( n_distinct, effective_op_cap ) )`
+    keys get columns `0..n_admitted-1` from `slot_key( distinct_h( i ) )`; the
+    overflow warning prints once when `n_distinct > n_admitted`. Same order and
+    the same op index as the serial loop it replaces.
+  - `#include <atomic>` is removed; `<memory>` stays (other users).
+  - Design doc: line references in the T4 entry and Approach §B updated to
+    the code after this change, and the Current state bullets on
+    `decode_morton`, `canonicalize_key`, stage 1, stage 3 and the demanded
+    count rewritten (the first two were also stale, beyond the prompt's list).
+  - The rebuild after the fix ran the SERIAL and HIP target sets as two
+    concurrent `make -j 8` invocations of five targets each; still only the
+    ten exit-criterion targets.
+- Final kernel and View layout of the dense branch (all in `execution_space`):
+  - Members in `memory_space`: `_s3_slot_table` (`"ilist_s3_slot_table"`,
+    $n_{\text{slots}}$ ints), `_s3_pair_slot` (`"ilist_s3_pair_slot"`),
+    `_s3_distinct` + `_h` (`"ilist_s3_distinct"`), `_s3_key_outside` + `_h`
+    (`"ilist_s3_key_outside"`), `_s3_pair_op_idx` + `_h`
+    (`"ilist_s3_pair_op_idx"`), plus T3's four Views.
+  - `ilist_s3_classify_shard`: upload (subviews of the used prefixes) of
+    `_s3_entry_key`, `_s3_entry_depth`, `_s3_entry_offset` ($n_{\text{entries}}+1$),
+    `_s3_pair_source_key`; kernel `"ilist_s3_classify_device"`,
+    `TeamPolicy( n_entries, AUTO )` with `TeamThreadRange` over the target's
+    pairs; copy of the key-outside flag down (ends the scope). The
+    `std::logic_error` is thrown on the host right after.
+  - `ilist_s3_merge`: `parallel_scan` `"ilist_s3_compact"` over pairs into
+    `_s3_distinct`, returning $n_{\text{distinct}}$; copy of the first
+    $n_{\text{distinct}}$ entries down; A's count; `ops`; trailing fence.
+  - `ilist_s3_remap`: `"ilist_s3_remap_slots"`, `"ilist_s3_remap_pairs"`,
+    under profiling three `"ilist_s3_remap_breakdown"` reductions,
+    `"ilist_s3_reset_slots"`, then the `pair_op_idx` copy down.
+  - Kernels capture only local copies (`max_depth`, `key_offset_max`,
+    `key_dd_max`, `n_off`, `n_lvl`, `n_dd`, `needs_dd`, `op_cap`, the device
+    View handles); `Kokkos::abs` replaces `std::abs`.
+- SERIAL stem runtimes, np 1-6 in seconds, T4 (T3 in parentheses), for **R8**:
+  - CartesianTaylorSolve: 106.38, 56.83, 42.39, 35.19, 32.69, 28.39 (107.21, 58.28, 46.36, 36.67, 33.39, 30.72)
+  - DownwardSweep: 6.26, 7.49, 8.89, 9.86, 10.67, 11.70 (8.95, 9.78, 9.47, 10.46, 11.35, 12.31)
+  - FarFieldContract: 3.24, 3.80, 4.79, 5.55, 6.63, 7.48 (3.87, 4.25, 5.23, 6.33, 7.24, 8.07)
+  - LaplaceSolve: 7.87, 7.14, 7.46, 7.98, 8.63, 9.44 (8.23, 7.83, 7.90, 8.51, 9.21, 10.11)
+  - MultiSolve: 9.12, 10.35, 15.06, 16.77, 22.04, 22.20 (11.11, 12.16, 17.32, 19.00, 24.90, 24.98)
+  - Total SERIAL: 532.29 s (571.28 s). **R8** did not present at test scale:
+    no stem slowed. The tests' trees are small, so the single-threaded
+    `Kokkos::Serial` classify is not visible; this says nothing about the
+    suite sizes.
+- HIP stem runtimes, np 1-4 in seconds, T4 (T3):
+  - CartesianTaylorSolve: 17.25, 13.71, 13.64, 13.74 (18.18, 14.74, 14.71, 14.86)
+  - DownwardSweep: 6.24, 7.96, 9.43, 10.75 (6.91, 8.66, 10.29, 11.60)
+  - FarFieldContract: 3.41, 3.87, 4.88, 5.83 (4.02, 4.50, 5.49, 6.68)
+  - LaplaceSolve: 6.15, 6.95, 8.02, 9.02 (6.66, 7.68, 8.61, 9.64)
+  - MultiSolve: 8.74, 11.35, 14.56, 17.68 (8.99, 12.09, 15.11, 19.27)
+  - Total HIP: 193.18 s (208.75 s). Whole-test times only; the stage-3
+    timers are T6j's to measure, so nothing here bears on **R1** yet.
+- Optimization opportunities, for the user to decide on (not added to README):
+  - The three profiling breakdown reductions could be one pass with a custom
+    three-field reduction type, once a multi-value reduction is shown correct
+    on HIP.
+  - The `"ilist_s3_remap_slots"` and `"ilist_s3_reset_slots"` kernels each
+    launch over $n_{\text{distinct}}$ (~$10^4$) and could be folded into the
+    neighbouring kernels if launch latency shows in `ilist_s3_remap`.
+  - The hash-map branch still fills `_s3_pair_op_idx_h` on the host; on HIP it
+    never needs the device View, which it keeps allocated.
+
+**Affects:** none. T5 edits stage 4 and the cache only; T6 should read
+`ilist_s3_remap` on profiling builds knowing it includes the three breakdown
+reductions.

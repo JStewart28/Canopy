@@ -112,9 +112,9 @@ meets a key once per thread (`:2091-2118`).
 ### B: stage 3 in `execution_space`
 
 The pair order is fixed by stages 1–2: targets sorted by (depth,
-`target_idx`), each target's sources in plan order (`:1735-1741`). The
+`target_idx`), each target's sources in plan order (`:1774-1780`). The
 operator columns are admitted in **first-occurrence pair order** and the
-column cap is applied in that order (`:2372-2391`, `:2429-2483`); the op_idx
+column cap is applied in that order (`:2563-2580`); the op_idx
 of every pair, which keys get a column under a cap, and so the LaplaceSolve
 bit-for-bit hashes all depend on it. B preserves it exactly:
 
@@ -132,14 +132,15 @@ bit-for-bit hashes all depend on it. B preserves it exactly:
    fallback table read the per-target arrays and walk each target's pair
    range.
 2. **Device classify (T4).** A `TeamPolicy` over targets, `TeamThreadRange`
-   over the target's pairs, computes the same integer key as `:2297-2340`,
-   applies the same range guards, calls `KernelType::canonicalize_key`,
-   computes the same slot (`:2365-2370`) and lowers the slot's entry in a
+   over the target's pairs, computes the same integer key as the hash-map
+   branch (`:2018-2050`), applies the same range guards, calls
+   `KernelType::canonicalize_key`, computes the same slot (`:2494-2499`) and
+   lowers the slot's entry in a
    persistent `memory_space` table to the pair index with
    `Kokkos::atomic_min`, after a plain load shows the pair is earlier. It
    writes `pair_slot(p)` (slot, or $-1$ for a range-guard refusal). A key
    outside the table sets a device flag; the host throws the existing
-   `std::logic_error` (`:2408-2413`) after the kernel.
+   `std::logic_error` (`:2513-2517`) after the kernel.
 3. **Compaction in first-occurrence order.** A `parallel_scan` over pairs
    selects the pairs $p$ with `pair_slot(p) >= 0` and
    `table(pair_slot(p)) == p`; the scan writes their slots in increasing $p$,
@@ -149,8 +150,9 @@ bit-for-bit hashes all depend on it. B preserves it exactly:
 4. **Remap.** On device, `table(distinct(i)) = i < effective_op_cap ? i : -1`;
    then `pair_op_idx(p) = pair_slot(p) >= 0 ? table(pair_slot(p)) : -1`; then
    every claimed slot returns to the empty sentinel. Under
-   `CANOPY_ENABLE_PROFILING` the per-reason fallback counts (`:2511-2535`) are
-   a team reduction in the remap kernel, using `entry_depth`. `pair_op_idx` is
+   `CANOPY_ENABLE_PROFILING` the per-reason fallback counts (`:2602-2635`) are
+   one scalar reduction over targets per reason after the remap kernel,
+   using `entry_depth`. `pair_op_idx` is
    copied to host for stage 5.
 
 Per build B transfers host→device 8 B/pair (source keys) plus about 20 B per
@@ -257,34 +259,40 @@ These designs run concurrently in other clones; expect merge conflicts here:
 
 ## Current state
 
-- `decode_morton` (`src/Canopy_DownwardSweep.hpp:54-80`) is `static inline`,
-  host-only. `key_depth` (`src/Canopy_TreeBuilder.hpp:67-77`) is
-  `KOKKOS_INLINE_FUNCTION`.
-- Every `canonicalize_key` is a host-only static template:
+- `decode_morton` (`src/Canopy_DownwardSweep.hpp:54-81`) and `key_depth`
+  (`src/Canopy_TreeBuilder.hpp:67-77`) are `KOKKOS_INLINE_FUNCTION`.
+- Every `canonicalize_key` is a `KOKKOS_INLINE_FUNCTION` static template:
   `src/Canopy_CartesianTaylorBasis.hpp:494-509` (zeroes `dd`),
   `src/Canopy_LaplaceKernel.hpp:745-757` (zeroes `max_d`),
   `tests/CanopyTest_MonopoleBasis.hpp:170-180` (identity),
-  `tests/tstFarFieldContract.hpp:899-909` (`LevelBlindBasis`, zeroes `max_d`).
+  `tests/tstFarFieldContract.hpp:899-910` (`LevelBlindBasis`, zeroes `max_d`).
 - `M2LPlan::interaction_lists` is
   `std::unordered_map<MortonKey, std::vector<std::pair<MortonKey, int>>>`
   (`src/Canopy_CommunicationPlan.hpp:88-98`), each source carrying its cell
   index.
-- Stage 1 (`:1685-1730`) builds `std::vector<TargetEntry>`, two
-  `std::vector`s per target; shared targets are kept on rank 0 only
-  (`:1710`). Stage 2 sorts them (`:1732-1742`). The per-pair host arrays
-  `pair_op_idx`, `pair_target`, `pair_source`, `pair_target_depth`,
-  `pair_target_is_shared` are allocated at `:1776-1780`.
-- Stage 3 is one timer scope, `ilist_s3_classify_pairs` (`:1790-2544`),
+- Stage 1 (`:1740-1769`) builds one `TargetRecord` per kept target (depth,
+  `target_idx`, `target_key`, shared flag, pointer to the plan's source
+  list); shared targets are kept on rank 0 only (`:1762`). Stage 2 sorts the
+  records (`:1771-1781`). A second stage-1 scope (`:1806-1855`) flattens
+  them into the per-target host mirrors `_s3_entry_key_h`,
+  `_s3_entry_depth_h`, `_s3_entry_offset_h` and the host vectors
+  `_s3_entry_target_idx`, `_s3_entry_shared`, and the per-pair
+  `_s3_pair_source_key_h` mirror and `_s3_pair_source` vector. The per-pair
+  op index is the host mirror `_s3_pair_op_idx_h` (`:1887-1889`).
+- Stage 3 is one timer scope, `ilist_s3_classify_pairs` (`:1905-2648`),
   with nested `ilist_s3_classify_shard`, `ilist_s3_merge` (containing
   `ilist_s3_instrumentation` on the dense path only) and `ilist_s3_remap`
   (`src/Canopy_Profiling.hpp:137-158`, table `:350-366`). The hash-map branch
-  is `:1857-2225`, the dense branch `:2226-2543`. The dense table is a host
-  `std::unique_ptr<std::atomic<int>[]>` (`:848-865`) holding
-  `INT_MAX - p` of the first pair during the classify, the global op index
-  from merge to remap, and 0 otherwise. A `CANOPY_ENABLE_DEBUG` side-by-side
-  FP check exists in the hash-map branch only (`:1976-2053`).
-- The demanded-key set is built in the hash-map merge only (`:2091-2118`);
-  the dense merge reads the count off `first_seen` (`:2434-2448`).
+  (`:1951-2328`) runs on `DefaultHostExecutionSpace` threads. The dense
+  branch (`:2330-2647`) runs in the sweep's `execution_space` against
+  `_s3_slot_table`, a `memory_space` View (`:855-869`) whose empty value is
+  `INT_MAX`; a slot holds the smallest pair index that saw it during the
+  classify, and the global op index or −1 from the remap's first kernel until
+  its reset kernel. A `CANOPY_ENABLE_DEBUG` side-by-side FP check exists in
+  the hash-map branch only (`:2079-2157`).
+- The demanded-key set is built in the hash-map merge only (`:2190-2214`);
+  the dense merge reads the count off the distinct list's length
+  (`:2545-2560`).
   `M2L_DEMAND_COUNT_CAP` is $2^{20}$ (`:686-696`). Members
   `_m2l_demanded_op_count` (−1 outside profiling) and `_m2l_demand_saturated`
   are at `:887-906`; accessors at `:1308-1332`.
@@ -483,15 +491,33 @@ indices fail on any change of pair order or op_idx;
 `grep -n "pair_target_depth\|pair_target_is_shared\|TargetEntry" src/Canopy_DownwardSweep.hpp`
 returns nothing.
 
-### T4 — B, part 2: the dense classify, compaction and remap in `execution_space` — **NOT STARTED**
+### T4 — B, part 2: the dense classify, compaction and remap in `execution_space` — **DONE**
+**Met.** Job `f3q97fsXS1Lj` (`scripts/tuolumne/run_ctest_ilist_T4.flux`, HEAD
+`e9943b4`, clean `src`/`tests`, the ten binaries rebuilt 09:23–09:36 with
+profiling on at level 2) exited 0:
+`^Canopy_Test_(DownwardSweep|LaplaceSolve|CartesianTaylorSolve|MultiSolve|FarFieldContract)_MPI_SERIAL_np_[1-6]$`
+passed 30/30 and the `_MPI_HIP_np_[1-4]$` regex passed 20/20,
+`rc_serial=0 rc_hip=0`. On HIP that includes
+`DownwardSweepCaching.denseKeyClassify{Laplace,CartesianTaylor}` (device
+dense path against the host hash-map path, "default cap", "rebuild on the
+same table" and "count cap" stages) and `LaplaceSolve.m2lFallbackReasonBreakdown`.
+An earlier run, `f3q8tptvheK9` at `134a1c0`, failed 8 HIP tests on the
+profiling-only count-cap breakdown; `e9943b4` fixes it (see the log).
+`grep -n "std::atomic" src/Canopy_DownwardSweep.hpp` and
+`grep -n "_s3_key_slots\|_s3_thread_new_slots\|ilist_s3_classify_dense\|ilist_s3_remap_dense\|#include <atomic>" src/Canopy_DownwardSweep.hpp`
+return nothing; `grep -n "Host-only"` over the four `canonicalize_key` files
+returns nothing; `git diff 8de18f5 e9943b4 -- src` greps clean for
+`KOKKOS_ENABLE_(HIP|CUDA|SYCL)` and `MPI_`. The build added no warnings (the
+same 8 HIP `-Wpass-failed` notes on untouched kernels as T3).
+
 **Depends on:** T3.
-**Fill in:** the dense branch of stage 3 (`:2226-2543`); dense-table members
-(`:848-865`) and `set_dense_key_classify` (`:405-433`, comment included);
-`decode_morton` (`:54-80`); `canonicalize_key` in
+**Fill in:** the dense branch of stage 3 (`:2330-2647`); dense-table members
+(`:855-889`) and `set_dense_key_classify` (`:405-436`, comment included);
+`decode_morton` (`:54-81`); `canonicalize_key` in
 `src/Canopy_CartesianTaylorBasis.hpp:494-509`,
 `src/Canopy_LaplaceKernel.hpp:745-757`,
 `tests/CanopyTest_MonopoleBasis.hpp:170-180`,
-`tests/tstFarFieldContract.hpp:899-909`, with their "Host-only" comments;
+`tests/tstFarFieldContract.hpp:899-910`, with their "Host-only" comments;
 `FmmConfig::dense_key_classify` comment (`src/Canopy_Solver.hpp:162-168`);
 `README.md:64`.
 **Removes:** `_s3_key_slots` (`std::unique_ptr<std::atomic<int>[]>`),
@@ -499,7 +525,7 @@ returns nothing.
 lambda `"ilist_s3_classify_dense"`, the host `first_seen` sort, the host
 `"ilist_s3_remap_dense"` loop and slot reset; `#include <atomic>` if nothing
 else uses it.
-**Reference:** dense branch `:2226-2543` (arithmetic, guards, slot encoding,
+**Reference:** dense branch `:2330-2647` (arithmetic, guards, slot encoding,
 `slot_key`, cap admission, per-reason breakdown); Approach §B.
 **Do:**
 1. Mark `decode_morton` and the four `canonicalize_key` definitions
