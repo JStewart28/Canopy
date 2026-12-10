@@ -1097,3 +1097,60 @@ Summed over `lap_*,ct_*` at warmB (base → new, s):
 
 **Affects:** none in this design (T6 is the last task). The sweep reads C
 as rejected: the operator cache still clears on any root-width change.
+
+## T6 review
+
+**Verdict:** Passed
+**Reviewed:** `0171eb7^..5348451`: the revert `0171eb7` (of `802d863`, C) and
+the docs commits `fd7dc6d` (README, design doc, `scripts/tuolumne/run_ctest_ilist_T6.flux`,
+this log) and `5348451` (log only).
+**Evidence:** implementing session's jobs, output read, plus an independent
+rerun of `compare` on the login node (analysis only, no binary run).
+Suite job `f3q9okMa8qDZ` (`scripts/tuolumne/opt_profile/run_opt_profile.flux`,
+job log `/p/lustre5/stewartj/Canopy/opt_logs/canopy-opt-profile.f3q9okMa8qDZ.log`,
+output `/p/lustre5/stewartj/Canopy/opt_ilist-build/runs_c175511`): flux
+`COMPLETED`, return code 0, queue wait 3 s, run time 14.6 min, staged commit
+`c175511` (code equal to `802d863`, the last code commit before the judgment),
+log ends `### suite status=0`, 12 done markers. Rerunning
+`opt_profile.py compare` with the three metrics of T6 **Do** step 2 against
+`/p/lustre5/stewartj/Canopy/opt_baseline/runs` reproduces the log's output
+verbatim (A +99.9 % KEEP, B +87.2 % KEEP, C −2.7 % REJECT, exit 1) and the
+same seven `drv_call_wall` rows at or below −5 % out of 56; the `lap_w16`
+warmA (`m2l_allreduce` −51 %, `dn_pre_m2l` −99.6 %, `dn_build_ilist` 1.4 µs)
+and `ct_np01` setup (`commplan_dtt_traversal` −33 %) attributions match the
+CSV. Both directions of the acceptance rule are exercised: two KEEPs, one
+REJECT. Revert check `f3qA9LWwS2Mm` (`scripts/tuolumne/run_ctest_ilist_T6.flux`,
+output `build-tuolumne/canopy-ctest-ilist-t6.f3qA9LWwS2Mm.log`): `COMPLETED`,
+return code 0, queue wait 0 s, run time 12.4 min, echoed HEAD `0171eb7`
+(every later commit touches only `tasks/`, `README.md` prose and
+`scripts/`), binaries 11:27–11:46 after the revert, the anchored five-stem
+regexes SERIAL np 1–6 30/30 and HIP np 1–4 20/20, `rc_serial=0 rc_hip=0`.
+By reading: `git diff --stat c9c69b6 0171eb7 -- src tests examples README.md`
+is empty, so the tree is exactly B after the merge; `git grep` finds no
+`M2LCacheKey`, `_m2l_cache_key` or `_evict_m2l_ops_off_ladder` in `src` or
+`tests`. README drops exactly the A and B Future Optimizations entries and
+adds one measured sentence citing `f3q9okMa8qDZ` to each C entry; no other
+README change. Confounding correctly not applied (B outside 0–10 %). No
+prompt file `tasks/opt-ilist-build_*.md` remains.
+
+1. [nit] `README.md:646-648`: the added sentence on the octave-crossing entry
+   says the suite's configs "cross no octave with quantization on", but the
+   `ct_*` configs run with `quantize_root_half_width` off, which is why every
+   width differs (T6 log, C (R6)). Accurate wording: the configs run
+   unquantized, so no width recurs. Accepted; for the next README touch.
+2. [nit] `tasks/opt-ilist-build.md` T6 **Met.**: "calls `clear_m2l_op_cache()`
+   again" narrates history (CLAUDE.md "Describe the code as it is now");
+   design docs are not exempt. Cosmetic.
+3. [follow-up] `tasks/opt-ilist-build.md` **Current state** (the stage-4 and
+   `set_root_half_width` bullets) still describes C: `M2LCacheKey`,
+   `_m2l_cache_key`, `_evict_m2l_ops_off_ladder`. After `0171eb7` the cache
+   index is keyed on `M2LKey` and `set_root_half_width` clears the cache for
+   a `key_needs_level` basis. Outside T6's **Fill in**; the sweep's doc check
+   corrects it through `design-doc-writer`.
+4. [follow-up] The new optimization opportunity the T6 section names (stage 1
+   collection and stage 5 CSR assembly as the remaining host cost after B) is
+   not in the repository's optimizations file, which is outside this loop's
+   writable paths (CLAUDE.md "Track optimization opportunities"). For the user
+   to add.
+
+**Affects:** none (T6 is the last task; the sweep reads findings 3 and 4).
