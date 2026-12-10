@@ -459,7 +459,10 @@ class Solver
 
         // Only complete-octant trees have empty cells to skip.
         if ( _builder.complete_octants() )
+        {
             _downward.set_cell_occupancy( _builder.cells() );
+            _p2p.set_cell_occupancy( _builder.cells() );
+        }
 
         double _t0 = CANOPY_WTIME();
         _upward.execute( charges, positions, _comm_plan );

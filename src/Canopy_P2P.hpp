@@ -139,6 +139,78 @@ class P2P
         const TreePartitioner<MemorySpace, ExecutionSpace>& partitioner );
 
     // -----------------------------------------------------------------------
+    // set_cell_occupancy()
+    //
+    // Record which cells hold particles (global_count > 0; only that field
+    // is read). From then on compact_neighbor_lists() drops every neighbour
+    // entry whose leaf is empty from the lists the kernels run; an empty
+    // leaf contributes nothing, so the results are unchanged. A call with
+    // the stored occupancy changes nothing.
+    //
+    // Throws std::logic_error if setup() never ran and std::invalid_argument
+    // if cells.size() differs from the cell count of the last setup().
+    // -----------------------------------------------------------------------
+    void set_cell_occupancy( const std::vector<CellInfo>& cells )
+    {
+        if ( _leaf_particle_offsets.data() == nullptr )
+            throw std::logic_error(
+                "P2P::set_cell_occupancy: setup() never ran" );
+        if ( cells.size() + 1 != _leaf_particle_offsets.extent( 0 ) )
+            throw std::invalid_argument(
+                "P2P::set_cell_occupancy: cells.size() differs from the "
+                "cell count of the last setup()" );
+        std::vector<char> occ( cells.size() );
+        for ( std::size_t i = 0; i < cells.size(); ++i )
+            occ[i] = cells[i].global_count > 0 ? 1 : 0;
+        if ( _has_cell_occupancy && occ == _cell_occupancy_host )
+            return;
+
+        std::vector<int> occ_int( occ.begin(), occ.end() );
+        if ( _d_cell_occupied.extent( 0 ) != occ.size() )
+            _d_cell_occupied = Kokkos::View<int*, memory_space>(
+                Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                                    "cell_occupied" ),
+                occ.size() );
+        Kokkos::View<const int*, Kokkos::HostSpace,
+                     Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+            h_occ( occ_int.data(), occ_int.size() );
+        Kokkos::deep_copy( _d_cell_occupied, h_occ );
+
+        _num_empty_cells = 0;
+        for ( char o : occ )
+            _num_empty_cells += o ? 0 : 1;
+        _cell_occupancy_host = std::move( occ );
+        _has_cell_occupancy = true;
+        _nbr_active_stale = true;
+    }
+
+    // -----------------------------------------------------------------------
+    // compact_neighbor_lists()
+    //
+    // With no occupancy set, returns at once and the kernels run the lists
+    // setup() built. Otherwise points the neighbour-list members at
+    // compacted copies of the built lists: per target league, the local and
+    // ghost entries whose leaf is empty are removed and the order of the
+    // rest is kept. Leagues and the particle -> league map are unchanged.
+    // Recomputed only after setup() or an occupancy change. execute() calls
+    // it first.
+    //
+    // Throws std::logic_error if the occupancy is for another cell count,
+    // if setup() ran on a tree without complete octants (no output
+    // buffers), or if a built list shares storage with an output buffer.
+    // Public because CUDA forbids extended lambdas in private member
+    // functions.
+    // -----------------------------------------------------------------------
+    void compact_neighbor_lists();
+
+    // Local plus ghost neighbour entries the inter-leaf kernel runs.
+    long long active_neighbor_entry_count() const
+    {
+        return static_cast<long long>( _local_nbr_cell_idx.extent( 0 ) ) +
+               static_cast<long long>( _ghost_nbr_leaf_idx.extent( 0 ) );
+    }
+
+    // -----------------------------------------------------------------------
     // execute()
     //
     // Run the P2P near-field computation:
@@ -254,6 +326,26 @@ class P2P
     // thread-per-particle decomposition.
     Kokkos::View<int*, memory_space> _particle_to_league;
 
+    // Occupancy compaction state (set_cell_occupancy,
+    // compact_neighbor_lists). On a complete-octant tree setup() fills
+    // _d_ghost_leaf_cell (cell index of each ghost leaf), keeps handle
+    // copies of the built lists in _built_*, and allocates the _active_*
+    // output buffers sized to them; the members become subviews of these.
+    bool _has_cell_occupancy = false;
+    std::vector<char> _cell_occupancy_host;
+    Kokkos::View<int*, memory_space> _d_cell_occupied;
+    int _num_empty_cells = 0;
+    bool _nbr_active_stale = true;
+    Kokkos::View<int*, memory_space> _d_ghost_leaf_cell;
+    Kokkos::View<int*, memory_space> _built_local_nbr_offsets;
+    Kokkos::View<int*, memory_space> _built_local_nbr_cell_idx;
+    Kokkos::View<int*, memory_space> _built_ghost_nbr_offsets;
+    Kokkos::View<int*, memory_space> _built_ghost_nbr_leaf_idx;
+    Kokkos::View<int*, memory_space> _active_local_nbr_offsets;
+    Kokkos::View<int*, memory_space> _active_local_nbr_cell_idx;
+    Kokkos::View<int*, memory_space> _active_ghost_nbr_offsets;
+    Kokkos::View<int*, memory_space> _active_ghost_nbr_leaf_idx;
+
   public:
     // -----------------------------------------------------------------------
     // Internal helpers
@@ -270,6 +362,67 @@ class P2P
     void gather_ghost_particles( const PositionSlice& positions,
                                  const ChargeSlice& charges );
 };
+
+namespace detail
+{
+
+// Copy into out_entries the entries of a league-major neighbour list whose
+// leaf is occupied, in their order, and write their league offsets into
+// out_offsets (same extent as offsets). An entry's leaf is
+// entry_cell( entry ), or the entry itself when entry_cell is empty.
+// Returns the number of kept entries.
+template <class ExecutionSpace, class IntView>
+int compact_nbr_list_by_occupancy( const IntView& occ,
+                                   const IntView& entry_cell,
+                                   const IntView& offsets,
+                                   const IntView& entries,
+                                   const IntView& out_offsets,
+                                   const IntView& out_entries )
+{
+    using policy = Kokkos::RangePolicy<ExecutionSpace>;
+    const int n_leagues = static_cast<int>( offsets.extent( 0 ) ) - 1;
+    if ( n_leagues < 0 )
+        return 0;
+    const bool mapped = entry_cell.extent( 0 ) > 0;
+
+    // out_offsets holds the per-league kept count until the scan.
+    Kokkos::parallel_for(
+        "p2p_active_count", policy( 0, n_leagues ),
+        KOKKOS_LAMBDA( const int k ) {
+            int cnt = 0;
+            for ( int n = offsets( k ); n < offsets( k + 1 ); ++n )
+            {
+                const int e = entries( n );
+                cnt += occ( mapped ? entry_cell( e ) : e ) ? 1 : 0;
+            }
+            out_offsets( k ) = cnt;
+        } );
+    Kokkos::parallel_scan(
+        "p2p_active_scan", policy( 0, n_leagues + 1 ),
+        KOKKOS_LAMBDA( const int k, int& update, const bool final ) {
+            const int v = k < n_leagues ? out_offsets( k ) : 0;
+            if ( final )
+                out_offsets( k ) = update;
+            update += v;
+        } );
+    Kokkos::parallel_for(
+        "p2p_active_scatter", policy( 0, n_leagues ),
+        KOKKOS_LAMBDA( const int k ) {
+            int j = out_offsets( k );
+            for ( int n = offsets( k ); n < offsets( k + 1 ); ++n )
+            {
+                const int e = entries( n );
+                if ( occ( mapped ? entry_cell( e ) : e ) )
+                    out_entries( j++ ) = e;
+            }
+        } );
+    Kokkos::fence();
+    int kept = 0;
+    Kokkos::deep_copy( kept, Kokkos::subview( out_offsets, n_leagues ) );
+    return kept;
+}
+
+} // namespace detail
 
 // ============================================================================
 // Implementation
@@ -329,6 +482,119 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::setup(
         }
         Kokkos::deep_copy( _particle_to_league, p2l_h );
     }
+
+    // Occupancy compaction inputs: only complete-octant trees have empty
+    // leaves. The built lists are kept as handles and the output buffers
+    // are fresh, so no buffer aliases a built list.
+    _nbr_active_stale = true;
+    _built_local_nbr_offsets = _local_nbr_offsets;
+    _built_local_nbr_cell_idx = _local_nbr_cell_idx;
+    _built_ghost_nbr_offsets = _ghost_nbr_offsets;
+    _built_ghost_nbr_leaf_idx = _ghost_nbr_leaf_idx;
+    if ( !tree_builder.complete_octants() )
+    {
+        _d_ghost_leaf_cell = Kokkos::View<int*, memory_space>();
+        _active_local_nbr_offsets = Kokkos::View<int*, memory_space>();
+        _active_local_nbr_cell_idx = Kokkos::View<int*, memory_space>();
+        _active_ghost_nbr_offsets = Kokkos::View<int*, memory_space>();
+        _active_ghost_nbr_leaf_idx = Kokkos::View<int*, memory_space>();
+        return;
+    }
+
+    std::vector<int> ghost_cell( _ghost_leaf_keys.size() );
+    for ( std::size_t g = 0; g < _ghost_leaf_keys.size(); ++g )
+    {
+        auto it = key_to_idx.find( _ghost_leaf_keys[g] );
+        if ( it == key_to_idx.end() )
+            throw std::logic_error(
+                "P2P::setup: a ghost leaf key is not in the cell list" );
+        ghost_cell[g] = it->second;
+    }
+    _d_ghost_leaf_cell = Kokkos::View<int*, memory_space>(
+        Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                            "p2p_ghost_leaf_cell" ),
+        ghost_cell.size() );
+    Kokkos::View<const int*, Kokkos::HostSpace,
+                 Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+        h_ghost_cell( ghost_cell.data(), ghost_cell.size() );
+    Kokkos::deep_copy( _d_ghost_leaf_cell, h_ghost_cell );
+
+    auto alloc = []( const char* label, std::size_t n )
+    {
+        return Kokkos::View<int*, memory_space>(
+            Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                                std::string( label ) ),
+            n );
+    };
+    _active_local_nbr_offsets = alloc( "p2p_active_local_nbr_off",
+                                       _local_nbr_offsets.extent( 0 ) );
+    _active_local_nbr_cell_idx = alloc( "p2p_active_local_nbr_idx",
+                                        _local_nbr_cell_idx.extent( 0 ) );
+    _active_ghost_nbr_offsets = alloc( "p2p_active_ghost_nbr_off",
+                                       _ghost_nbr_offsets.extent( 0 ) );
+    _active_ghost_nbr_leaf_idx = alloc( "p2p_active_ghost_nbr_idx",
+                                        _ghost_nbr_leaf_idx.extent( 0 ) );
+}
+
+template <class MemorySpace, class ExecutionSpace, class KernelType>
+void P2P<MemorySpace, ExecutionSpace, KernelType>::compact_neighbor_lists()
+{
+    using int_view = Kokkos::View<int*, memory_space>;
+
+    if ( !_has_cell_occupancy )
+        return;
+    if ( _cell_occupancy_host.size() + 1 != _leaf_particle_offsets.extent( 0 ) )
+        throw std::logic_error(
+            "P2P::compact_neighbor_lists: the cell occupancy is for another "
+            "cell count; call set_cell_occupancy() after setup()" );
+    if ( !_nbr_active_stale )
+        return;
+
+    const int_view* built[] = { &_built_local_nbr_offsets,
+                                &_built_local_nbr_cell_idx,
+                                &_built_ghost_nbr_offsets,
+                                &_built_ghost_nbr_leaf_idx };
+    const int_view* buffers[] = { &_active_local_nbr_offsets,
+                                  &_active_local_nbr_cell_idx,
+                                  &_active_ghost_nbr_offsets,
+                                  &_active_ghost_nbr_leaf_idx };
+    for ( const int_view* b : built )
+        for ( const int_view* o : buffers )
+            if ( b->data() != nullptr && b->data() == o->data() )
+                throw std::logic_error(
+                    "P2P::compact_neighbor_lists: a built neighbour list "
+                    "shares storage with the compaction's output buffers" );
+    if ( _active_local_nbr_offsets.extent( 0 ) !=
+             _built_local_nbr_offsets.extent( 0 ) ||
+         _active_ghost_nbr_offsets.extent( 0 ) !=
+             _built_ghost_nbr_offsets.extent( 0 ) )
+        throw std::logic_error(
+            "P2P::compact_neighbor_lists: setup() ran on a tree without "
+            "complete octants, so there are no output buffers" );
+    _nbr_active_stale = false;
+
+    _local_nbr_offsets = _built_local_nbr_offsets;
+    _local_nbr_cell_idx = _built_local_nbr_cell_idx;
+    _ghost_nbr_offsets = _built_ghost_nbr_offsets;
+    _ghost_nbr_leaf_idx = _built_ghost_nbr_leaf_idx;
+    if ( _num_empty_cells == 0 )
+        return;
+
+    const int n_local = detail::compact_nbr_list_by_occupancy<execution_space>(
+        _d_cell_occupied, int_view(), _built_local_nbr_offsets,
+        _built_local_nbr_cell_idx, _active_local_nbr_offsets,
+        _active_local_nbr_cell_idx );
+    const int n_ghost = detail::compact_nbr_list_by_occupancy<execution_space>(
+        _d_cell_occupied, _d_ghost_leaf_cell, _built_ghost_nbr_offsets,
+        _built_ghost_nbr_leaf_idx, _active_ghost_nbr_offsets,
+        _active_ghost_nbr_leaf_idx );
+    const auto range = []( int n ) { return Kokkos::make_pair( 0, n ); };
+    _local_nbr_offsets = _active_local_nbr_offsets;
+    _local_nbr_cell_idx = int_view( _active_local_nbr_cell_idx,
+                                    range( n_local ) );
+    _ghost_nbr_offsets = _active_ghost_nbr_offsets;
+    _ghost_nbr_leaf_idx = int_view( _active_ghost_nbr_leaf_idx,
+                                    range( n_ghost ) );
 }
 
 template <class MemorySpace, class ExecutionSpace, class KernelType>
@@ -846,6 +1112,7 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::execute(
     CANOPY_RESET_TIMERS();
     {
     CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_P2P_TOTAL );
+    compact_neighbor_lists();
 
     // Plummer softening: r^2 -> r^2 + eps^2 in every pairwise term. With
     // eps == 0 this is the unsoftened kernel and the r2 < 1e-24
