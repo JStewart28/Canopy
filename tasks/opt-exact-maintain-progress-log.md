@@ -368,3 +368,70 @@ direction, as intended: the log's provenance shows the one-line broken diff,
 in `commplan_cell_map_fill` and loses the per-list sorts in
 `commplan_finalize_m2l` / `commplan_finalize_p2p`; judge the sum, not the
 finalize keys alone.
+
+## O2 review
+
+**Verdict:** Passed
+**Reviewed:** `66edec0^..f2ca55a` (code: `66edec0`; `75aebbb` adds the step 6
+and step 7 batch scripts; `f2ca55a` is docs only)
+**Evidence:** implementing session's jobs, output read in full. Gate
+`f3q9qEnWxQ9m`, `scripts/tuolumne/run_ctest_opt_exact_maintain.flux o2 'CommunicationPlan|DownwardSweep|FarFieldContract|LaplaceSolve|MultiSolve'`,
+log `build-tuolumne/canopy-ctest-opt-exact-maintain.f3q9qEnWxQ9m.log`: Flux
+COMPLETED, returncode 0, queue wait 62 s, run time 8.3 min. Provenance HEAD
+`66edec0` (every later commit touches only `scripts/` or `tasks/`), empty
+`git status --porcelain -- src examples tests`, all 10 binaries built after the
+commit. SERIAL `0 tests failed out of 30` (5 stems × np 1-6), HIP `0 tests
+failed out of 20` (5 × np 1-4), both `rc=0`, so every entry that passed in O0
+for these stems passes. Tagged lines recomputed with
+`build-tuolumne/oem_tagged_compare.sh`: O0 vs O2 on
+`CommunicationPlan|DownwardSweep|FarFieldContract` 300 = 300, multisets equal;
+O1 vs O2 on `MultiSolve|LaplaceSolve` 1425 = 1425, multisets equal (O1's
+review accepted its 25 extra test lines over O0). Step 6 `f3q9hzr1jUWs`
+(`run_oem_o2_threads.flux`, log `build-tuolumne/canopy-oem-o2-threads.f3q9hzr1jUWs.log`):
+COMPLETED, returncode 0, queue wait 10 s, run 36 s; HEAD `66edec0`, clean
+tree, the HIP binary's md5 equals the gate's, `OMP_NUM_THREADS=8`,
+`--cores-per-task=8`, `PASSED 3 tests` on every rank, `N=1 rc=0`, `N=4 rc=0`.
+The installed Kokkos defines `KOKKOS_ENABLE_OPENMP`, so the host fill ran on
+the OpenMP space with 8 threads. Failure direction, step 7 `f3q9cu1SmdzP`
+(`run_oem_o2_fail.flux`, log `build-tuolumne/canopy-oem-o2-fail.f3q9cu1SmdzP.log`):
+FAILED, returncode 1, as intended; its provenance prints the one-line
+reversed-fill diff on top of `66edec0`; `testIndexedMatchesLegacyBasic`
+`FAILED` on both ranks with 1476 "m2l list of" failures and no "p2p list of",
+`np=2 rc=1`. `-Wall -Wextra` lists `build-tuolumne/oem_o2_wextra_{before,after}.txt`
+differ only in the `/tmp` source root and one line number: the same 6
+warnings.
+
+Diff: `src/Canopy_CommunicationPlan.hpp` only, all in **Fill in**, plus the two
+batch scripts **Do** 6 allows under `scripts/tuolumne/`. `_key_rank` is filled
+at the end of `build_index_tables` with a `(key, index)` comparator, a strict
+order (R3). `impl::group_by_target_ranked` matches its declared contract: the
+first counting sort by source rank, the second scatter iterates `scratch` in
+order and so is stable by target, `offsets` is shifted back to group starts,
+inputs are `const`. Each finalizer creates map entries serially in ascending
+target order with `try_emplace`, no `reserve`, and throws `std::logic_error`
+on a duplicate key; the host `parallel_for` over
+`RangePolicy<DefaultHostExecutionSpace>` captures only local raw pointers, and
+iteration `i` writes only `*lists[i]`. Both finalizers run in `build()` after
+`build_index_tables` on the same `cells`, and `build()` clears both plan maps
+first, so `try_emplace` cannot meet a previous build's entry. Send, receive and
+ghost handling is unchanged. **Removes** checked: `git grep for_each_target_group`
+hits only `tasks/`; neither indexed finalizer calls `sort_interaction_lists`
+or `std::sort`; the one remaining "both builds" (`tests/tstLaplaceSolve.hpp:262`)
+is about profiling builds, unrelated. Convention greps against `5c0363b`: no
+`KOKKOS_ENABLE_`/`MPI_COMM_WORLD`/history words added in `src/`,
+`Canopy_Profiling.hpp` unchanged, `README.md` untouched by O2's commits, no
+`Kokkos::View` added, public `M2LPlan`/`P2PPlan` unchanged, all commits
+`[O2]`-prefixed. `review_checks.py` found nothing else. No prompt file
+`tasks/opt-exact-maintain_O2.md` remains.
+
+1. [follow-up] `src/Canopy_CommunicationPlan.hpp:1564`, `:1628` — the
+   duplicate-key throw fires only on a rank whose emissions reach the shared
+   key; other ranks would go on into later collectives and hang. It fires
+   only on a precondition violation and replaces a silent list merge, so it
+   is not charged to O2 (same pattern as O1 review item 1).
+2. [follow-up] The O2 section's optimization opportunity (skip the
+   `_key_order` sort when `cells` is already in key order) is not in
+   `Optimizations.md`, which this loop cannot write; record it there when a
+   session can.
+
+**Affects:** none
