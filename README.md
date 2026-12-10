@@ -652,7 +652,12 @@ within 2x of multijagged-on-HIP (flux jobs `f3cZDMUWgsYj`, `f3cZDMd8JhWw`;
 size threshold below which one rank partitions serially with METIS (the vertex
 list is already replicated, so no data moves), and a sorted-key lookup in
 place of the per-edge hash map. Not measured at production scale, where the
-solve rather than the setup is expected to dominate.
+solve rather than the setup is expected to dominate. The sorted-key lookup
+(task O3 of `tasks/opt-exact-maintain.md`) lowers `repartition` of the
+replay's maintenance, summed over np 1 and 4, from 41.1 ms to 39.1 and
+40.2 ms in two runs (+5.0 % and +2.2 %, mean +3.6 %), below the 5 % threshold,
+so it is not applied (flux jobs `f3qAcudUXfZ9`, `f3qAsWEVeaeK` against
+baseline `f3pyUehLtCaK`).
 
 ### Particle balance on near-degenerate trees
 
@@ -819,26 +824,11 @@ every kept evaluation.
 
 `TreeBuilder::build()` ends with `build_rebin_mirrors()`
 (`src/Canopy_TreeBuilder.hpp`) under every `maintain_policy`: five device View
-allocations and a host child lookup over all cells. Only `AdmissibleTopology`
-calls `rebin`, yet `ExactTopology` pays it twice per evaluation (the
-comparison build and the rebuild). Building the mirrors on the first `rebin`
-after a `build()` removes the cost from the default path. Not measured. If the
-next entry is done, the default path calls `rebin` too and this one is moot.
-
-### Replace the second tree build of a maintenance call with `rebin`
-
-Every `ExactTopology` maintenance call builds the tree twice: the comparison
-build (`maint_compare_build`), then `_builder.build()` again after
-`repartition` (`Solver::_finish_topology_change`) or `redistribute`
-(`Solver::_finish_topology_stable`), only to recompute the keys of particles
-that changed rank. Moving particles between ranks changes neither the global
-particle set nor the bounding box, so the second build reproduces the cell list
-it already has, at one `MPI_Allreduce` per octree level plus host cell-list
-assembly. `TreeBuilder::rebin` bins particles into the existing cells with one
-count reduction, and `rebinUnmoved` checks that it gives the build's keys.
-`builder_build` is 19.5 / 11.2 / 10.4 / 11.5 / 11.9 ms per evaluation at np
-1 / 4 / 16 / 32 / 64 on the recorded deforming-sheet trajectory
-(`tasks/cheap-maintain.md`, Background), every evaluation a Rebalance.
+allocations and a host child lookup over all cells. Under `ExactTopology` the
+maintenance call's re-key step reads the mirrors of its comparison build, but
+the first build of `Solver::_full_setup` builds mirrors that no `rebin` reads,
+once per `setup()`, `rebuild()` or escape. Building the mirrors on the first
+`rebin` after a `build()` removes that cost. Not measured.
 
 ### Rebuild the communication plan incrementally, or into flat arrays
 
@@ -854,6 +844,12 @@ dual-tree traversal is 126 ms and `commplan_finalize_p2p` 97 ms. Options:
 emit flat index arrays in place of the key-hashed lists, build in parallel or
 on the device, or update the plan for only the cells whose keys changed.
 `AdmissibleTopology` avoids the build on a kept tree, but is off by default.
+A presorted, parallel finalize of the indexed plan (task O2 of
+`tasks/opt-exact-maintain.md`) lowers `comm_plan_build` of the replay's
+maintenance, summed over np 1 and 4, from 759.8 to 697.5 ms (+8.2 %), but
+raises `commplan_finalize_p2p` at np 4 from 23.1 to 100.0 ms and that call's
+`drv_call_wall` by 10.2 %, so it is not applied (flux job `f3qAcudUXfZ9`
+against baseline `f3pyUehLtCaK`).
 
 ### Copy only the shared cells' locals around the M2L Allreduce
 
