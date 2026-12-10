@@ -28,8 +28,11 @@
 #include <mpi.h>
 
 #include <climits>
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <type_traits>
 #include <unordered_map>
@@ -509,14 +512,19 @@ class DownwardSweep
     // half_width_at_depth exists there only under CANOPY_ENABLE_DEBUG.
     // Integer keys stay integer; only the operator builder sees lengths.
     //
-    // THE CACHE IS EMPTIED ONLY WHEN THE BASIS CAN SEE THE CHANGE. A basis
+    // THE CACHE IS TOUCHED ONLY WHEN THE BASIS CAN SEE THE CHANGE. A basis
     // with key_needs_level = false has had max_d canonicalized away and its
     // operators are scale-normalized, so by contract no operator it builds
-    // depends on any entry of unit_w; throwing its cache away because the
-    // bounding box drifted would empty the cache on every rebuild of a
-    // moving particle distribution and leave the cache doing nothing. A basis
-    // with key_needs_level = true does index unit_w, so for it a changed width
-    // invalidates every cached operator.
+    // depends on any entry of unit_w, and a drifting bounding box leaves its
+    // cache alone. A basis with key_needs_level = true depends on max_d only
+    // through unit_w[max_d], and its cache is keyed by that width's bits
+    // (M2LCacheKey), so a column is valid at any root width that puts some
+    // level at that exact width. A change therefore evicts only the columns
+    // off the new width ladder, w_root * 2^-n for integer n >= 0 (see
+    // _evict_m2l_ops_off_ladder): a drift by a non-power-of-two factor
+    // evicts every column, an octave crossing up keeps every column, and an
+    // octave crossing down drops the old root-level ones. The list is marked
+    // dirty either way, since the table is reassembled for the new widths.
     //
     // A no-op when the value is unchanged.
     //
@@ -531,7 +539,7 @@ class DownwardSweep
         _root_half_width = w_root;
         if ( KernelType::key_needs_level )
         {
-            clear_m2l_op_cache();
+            _evict_m2l_ops_off_ladder( w_root );
             _interaction_list_dirty = true;
         }
     }
@@ -558,8 +566,8 @@ class DownwardSweep
     // Drop every cached operator. The next interaction-list build rebuilds
     // the keys it needs. Public because a caller that changes something the
     // sweep cannot see — a basis with a mutable parameter outside
-    // M2LKernelParams — has no other way to say so, and because the two
-    // setters above call it.
+    // M2LKernelParams — has no other way to say so, and because
+    // set_m2l_kernel_params and _evict_m2l_ops_off_ladder call it.
     void clear_m2l_op_cache()
     {
         _m2l_op_cache_index.clear();
@@ -764,6 +772,60 @@ class DownwardSweep
         }
     };
 
+    // The persistent cache's key: a canonical M2LKey with max_d replaced by
+    // the bit pattern of unit_w[max_d], the only way a key_needs_level basis
+    // reads the level. Two keys at different levels and root widths that
+    // share that physical width share one column. 0 for a level-blind basis,
+    // whose max_d is already canonicalized to 0.
+    struct M2LCacheKey
+    {
+        std::uint64_t unit_w_bits;
+        int dd;
+        int ii;
+        int jj;
+        int kk;
+        bool operator==( const M2LCacheKey& o ) const noexcept
+        {
+            return unit_w_bits == o.unit_w_bits && dd == o.dd && ii == o.ii &&
+                   jj == o.jj && kk == o.kk;
+        }
+    };
+    struct M2LCacheKeyHash
+    {
+        std::size_t operator()( const M2LCacheKey& k ) const noexcept
+        {
+            std::uint64_t h = 1469598103934665603ull;
+            auto mix = [&]( std::uint32_t v )
+            {
+                h ^= v;
+                h *= 1099511628211ull;
+            };
+            mix( static_cast<std::uint32_t>( k.unit_w_bits ) );
+            mix( static_cast<std::uint32_t>( k.unit_w_bits >> 32 ) );
+            mix( static_cast<std::uint32_t>( k.dd ) );
+            mix( static_cast<std::uint32_t>( k.ii ) );
+            mix( static_cast<std::uint32_t>( k.jj ) );
+            mix( static_cast<std::uint32_t>( k.kk ) );
+            return static_cast<std::size_t>( h );
+        }
+    };
+
+    static_assert( sizeof( double ) == sizeof( std::uint64_t ),
+                   "M2LCacheKey stores a double's bit pattern" );
+
+    // `key`'s cache key at this build's per-depth widths.
+    static M2LCacheKey _m2l_cache_key( const M2LKey& key,
+                                       const std::vector<double>& unit_w )
+    {
+        std::uint64_t bits = 0;
+        if constexpr ( KernelType::key_needs_level )
+        {
+            const double w = unit_w.at( key.max_d );
+            std::memcpy( &bits, &w, sizeof( bits ) );
+        }
+        return { bits, key.dd, key.ii, key.jj, key.kk };
+    }
+
     // The M2L operator set. Its type, shape and layout belong to the basis
     // (see KernelType::m2l_operators_type, which documents the
     // solid-harmonic one); the sweep stores it, hands it to the basis's
@@ -801,8 +863,10 @@ class DownwardSweep
     // did not change shape, is none.
     //
     // WHAT MAKES THAT SOUND is the contract that a canonicalized key plus
-    // M2LKernelParams (plus, for a key_needs_level basis, unit_w) determines
-    // the operator. Both setters that can move any of those empty the cache.
+    // M2LKernelParams (plus, for a key_needs_level basis, unit_w[max_d])
+    // determines the operator. set_m2l_kernel_params empties the cache; the
+    // width is part of the cache key (M2LCacheKey), and set_root_half_width
+    // evicts only the columns whose width no level of the new root has.
     // A basis whose operator depends on anything else — particle positions,
     // say — must not use this class, and this is the assumption it would
     // break (risk R5 in tasks/abstract-solver-backend.md).
@@ -823,10 +887,11 @@ class DownwardSweep
     // -----------------------------------------------------------------------
     m2l_host_operators_type _m2l_op_cache;
 
-    // Canonical key -> its column in _m2l_op_cache. Size equals
-    // _m2l_op_cache_size; columns are assigned in first-seen order and never
-    // move while the cache lives.
-    std::unordered_map<M2LKey, int, M2LKeyHash> _m2l_op_cache_index;
+    // Cache key (canonical key at its physical width) -> its column in
+    // _m2l_op_cache. Size equals _m2l_op_cache_size; columns are assigned in
+    // first-seen order and move only when _evict_m2l_ops_off_ladder compacts
+    // the survivors of a width change.
+    std::unordered_map<M2LCacheKey, int, M2LCacheKeyHash> _m2l_op_cache_index;
 
     // Columns of _m2l_op_cache actually in use. Its allocated extent(2) may
     // be larger (geometric growth) and is never smaller.
@@ -835,9 +900,11 @@ class DownwardSweep
     // The cache's copy in memory_space, for set_device_op_table_assembly().
     // Same extents as _m2l_op_cache once allocated; its first
     // _m2l_op_cache_device_size columns equal the host cache's bit for bit.
-    // Cached columns never move or change while the cache lives, so keeping
-    // it current means uploading [_m2l_op_cache_device_size,
-    // _m2l_op_cache_size). Emptied by clear_m2l_op_cache() and grown by
+    // Cached columns change only through a clear or an eviction, and both
+    // reset _m2l_op_cache_device_size, so keeping it current means uploading
+    // [_m2l_op_cache_device_size, _m2l_op_cache_size). Emptied by
+    // clear_m2l_op_cache(), left allocated but stale by
+    // _evict_m2l_ops_off_ladder(), and grown by
     // _grow_m2l_op_cache() with the host cache; never allocated on a backend
     // whose execution space reads HostSpace.
     m2l_operators_type _m2l_op_cache_device;
@@ -1176,6 +1243,92 @@ class DownwardSweep
             }
             _m2l_op_cache_device = grown_d;
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // _evict_m2l_ops_off_ladder(): drop the cached columns whose physical
+    // width no level of a root of half-width w_root has.
+    //
+    // Level d of that root has width w_root / 2^d, exact in binary floating
+    // point. So a column built at width w is reusable iff w = w_root * 2^-n
+    // for an integer n >= 0: iff std::frexp gives w and w_root the same
+    // mantissa and w <= w_root. Both are exact comparisons; a column is never
+    // kept for a width that is merely close.
+    //
+    // The survivors keep their relative order and are copied bitwise into
+    // columns [0, n_survivors) of a fresh host cache of the same extents. The
+    // device copy keeps its allocation and is marked empty, so
+    // _sync_m2l_op_cache_device re-uploads [0, _m2l_op_cache_size).
+    // m2l_op_keys_built_count() is unchanged: nothing is built here.
+    // -----------------------------------------------------------------------
+    void _evict_m2l_ops_off_ladder( double w_root )
+    {
+        if ( _m2l_op_cache_size == 0 )
+            return;
+
+        int e_root = 0;
+        const double m_root = std::frexp( w_root, &e_root );
+
+        // Old column -> its key, or nullptr if evicted.
+        std::vector<const M2LCacheKey*> keep( _m2l_op_cache_size, nullptr );
+        int n_survivors = 0;
+        for ( const auto& entry : _m2l_op_cache_index )
+        {
+            double w = 0.0;
+            std::memcpy( &w, &entry.first.unit_w_bits, sizeof( w ) );
+            int e = 0;
+            if ( std::frexp( w, &e ) == m_root && w <= w_root )
+            {
+                keep[entry.second] = &entry.first;
+                n_survivors++;
+            }
+        }
+
+        if ( n_survivors == 0 )
+        {
+            clear_m2l_op_cache();
+            return;
+        }
+        if ( n_survivors == _m2l_op_cache_size )
+            return;
+
+        m2l_host_operators_type compacted(
+            Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                                "m2l_op_cache" ),
+            _m2l_op_cache.extent( 0 ), _m2l_op_cache.extent( 1 ),
+            _m2l_op_cache.extent( 2 ) );
+        std::unordered_map<M2LCacheKey, int, M2LCacheKeyHash> index;
+        index.reserve( n_survivors );
+
+        // One deep_copy per contiguous run of surviving columns.
+        int dst = 0;
+        int col = 0;
+        while ( col < _m2l_op_cache_size )
+        {
+            if ( !keep[col] )
+            {
+                col++;
+                continue;
+            }
+            const int run_begin = col;
+            while ( col < _m2l_op_cache_size && keep[col] )
+            {
+                index.emplace( *keep[col], dst + ( col - run_begin ) );
+                col++;
+            }
+            const int run = col - run_begin;
+            Kokkos::deep_copy(
+                Kokkos::subview( compacted, Kokkos::ALL, Kokkos::ALL,
+                                 Kokkos::make_pair( dst, dst + run ) ),
+                Kokkos::subview( _m2l_op_cache, Kokkos::ALL, Kokkos::ALL,
+                                 Kokkos::make_pair( run_begin, col ) ) );
+            dst += run;
+        }
+
+        _m2l_op_cache = compacted;
+        _m2l_op_cache_index = std::move( index );
+        _m2l_op_cache_size = n_survivors;
+        _m2l_op_cache_device_size = 0;
     }
 
     // Upload the host cache's columns that the device copy lacks, allocating
@@ -2709,8 +2862,10 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
     // in memory_space (see set_device_op_table_assembly).
     //
     // TWO STRUCTURES, TWO LIFETIMES, and keeping them apart is the whole of
-    // this stage. The cache (_m2l_op_cache, keyed by canonical M2LKey) is
-    // geometry-keyed and persists: a key built once is never built again. The
+    // this stage. The cache (_m2l_op_cache, keyed by M2LCacheKey: the
+    // canonical key with max_d replaced by its width unit_w[max_d]) is
+    // geometry-keyed and persists: a key built once is never built again at
+    // that width. The
     // table is per tree — its columns are this build's op_idx order, which is
     // the order the CSRs below index — and is rebuilt on the dirty flag
     // exactly as before. A repartition that moves particles without realizing
@@ -2740,17 +2895,44 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
         if ( _m2l_op_cache_size > effective_op_cap )
             clear_m2l_op_cache();
 
+        // The unit length at each level, handed to the builder and read by
+        // every cache lookup below. See set_root_half_width for why this is
+        // a stored scalar rather than something recovered from the cells.
+        std::vector<double> unit_w;
+        if ( n_unique_ops > 0 )
+        {
+            unit_w.assign( _max_depth + 1, 0.0 );
+            if ( _max_depth >= 0 )
+            {
+                unit_w[0] = _root_half_width;
+                for ( int d = 1; d <= _max_depth; d++ )
+                    unit_w[d] = unit_w[d - 1] * 0.5;
+            }
+        }
+
         // ---- 4a: build the operators the cache does not already hold. ----
         if ( n_unique_ops > 0 )
         {
-            // The keys this tree realized that are not in the cache, in this
-            // build's column order. `ops` is already distinct, so no dedup is
-            // needed here.
+            // The keys this tree realized whose cache key the cache lacks, in
+            // this build's column order. `ops` is distinct, but two of its
+            // keys share a cache key when they share a width (unit_w all zero
+            // for a sweep nobody gave a width), so the cache keys are deduped.
             std::vector<M2LKey> missing;
-            for ( int op_idx = 0; op_idx < n_unique_ops; op_idx++ )
-                if ( _m2l_op_cache_index.find( ops[op_idx] ) ==
-                     _m2l_op_cache_index.end() )
-                    missing.push_back( ops[op_idx] );
+            auto collect_missing = [&]()
+            {
+                missing.clear();
+                std::unordered_set<M2LCacheKey, M2LCacheKeyHash> pending;
+                for ( int op_idx = 0; op_idx < n_unique_ops; op_idx++ )
+                {
+                    const M2LCacheKey ck =
+                        _m2l_cache_key( ops[op_idx], unit_w );
+                    if ( _m2l_op_cache_index.find( ck ) ==
+                             _m2l_op_cache_index.end() &&
+                         pending.insert( ck ).second )
+                        missing.push_back( ops[op_idx] );
+                }
+            };
+            collect_missing();
 
             if ( !missing.empty() )
             {
@@ -2762,7 +2944,7 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
                      static_cast<long long>( effective_op_cap ) )
                 {
                     clear_m2l_op_cache();
-                    missing = ops;
+                    collect_missing();
                 }
 
                 const int n_missing = static_cast<int>( missing.size() );
@@ -2771,17 +2953,6 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
 
                 CANOPY_SCOPED_TIMER_DETAILED(
                     Canopy::Profiling::TIMER_ILIST_S4_OP_TABLE_BUILD );
-
-                // The unit length at each level, handed to the builder. See
-                // set_root_half_width for why this is a stored scalar rather
-                // than something recovered from the cells here.
-                std::vector<double> unit_w( _max_depth + 1, 0.0 );
-                if ( _max_depth >= 0 )
-                {
-                    unit_w[0] = _root_half_width;
-                    for ( int d = 1; d <= _max_depth; d++ )
-                        unit_w[d] = unit_w[d - 1] * 0.5;
-                }
 
                 // build_m2l_operators runs on host, so it needs a HostSpace
                 // aux. Build one rather than mirroring the device aux: the
@@ -2812,7 +2983,8 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
                     h_aux, dst );
 
                 for ( int j = 0; j < n_missing; j++ )
-                    _m2l_op_cache_index.emplace( missing[j], first_col + j );
+                    _m2l_op_cache_index.emplace(
+                        _m2l_cache_key( missing[j], unit_w ), first_col + j );
                 _m2l_op_cache_size = first_col + n_missing;
                 _m2l_op_keys_built += n_missing;
             }
@@ -2838,8 +3010,8 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
                     n_unique_ops );
                 auto h_src_col = Kokkos::create_mirror_view( src_col );
                 for ( int op_idx = 0; op_idx < n_unique_ops; op_idx++ )
-                    h_src_col( op_idx ) =
-                        _m2l_op_cache_index.at( ops[op_idx] );
+                    h_src_col( op_idx ) = _m2l_op_cache_index.at(
+                        _m2l_cache_key( ops[op_idx], unit_w ) );
                 Kokkos::deep_copy( src_col, h_src_col );
 
                 const long n_elem = static_cast<long>( Nt ) * Ns *
@@ -2876,7 +3048,8 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
                 Canopy::Profiling::TIMER_ILIST_S4_OP_TABLE_COPY );
             for ( int op_idx = 0; op_idx < n_unique_ops; op_idx++ )
             {
-                const int src_col = _m2l_op_cache_index.at( ops[op_idx] );
+                const int src_col = _m2l_op_cache_index.at(
+                    _m2l_cache_key( ops[op_idx], unit_w ) );
                 // A column-to-column copy of the basis's own element type.
                 // Bitwise, not merely numerically, equal to what the builder
                 // wrote — which is what lets this task move WHERE the table is

@@ -2433,64 +2433,88 @@ void testGradedDdDuplicates()
     }
 }
 
-// B2 of tasks/tree-opt.md: the operator cache survives a rebuild whose box
-// stays inside one octave, knob on, and is rebuilt in full otherwise. One
-// downward sweep, two builds of the SAME particles, the second by a builder
-// whose symmetric bounding-box padding is larger (so the box keeps its centre
-// and only its half-width grows); ncrit_tolerance_factor is unchanged. The
-// per-build increment of m2l_op_keys_built_count() is read on every rank.
+// B2 of tasks/tree-opt.md and C of tasks/opt-ilist-build.md: the operator
+// cache keeps every column whose physical width the second root still has.
+// One downward sweep, two builds of the SAME particles by builders whose
+// symmetric bounding-box padding differs (so the box keeps its centre and only
+// its half-width moves); ncrit_tolerance_factor is unchanged. The per-build
+// increment of m2l_op_keys_built_count() is read on every rank.
 //
-//   in-octave, knob on:   the quantized width and the key set are unchanged,
-//                         so the increment is 0;
-//   in-octave, knob off:  the sweep is told a new width, so the whole cache
-//                         is rebuilt: increment == m2l_n_unique_ops();
-//   cross-octave, knob on: the quantized width doubles, increment as knob off.
+//   in-octave, knob on:    the quantized width and the key set are unchanged,
+//                          so the increment is 0;
+//   in-octave, knob off:   the width changes by a non-power-of-two factor, so
+//                          no column survives: increment == m2l_n_unique_ops();
+//   cross-octave up/down, knob on: the quantized width changes by a power of
+//                          two, so the columns at the widths both roots share
+//                          survive: the increment is at most unique2 on every
+//                          rank and, summed over ranks, strictly below it.
 //
-// Either cache assertion alone is satisfied by a cache that always reuses or
-// always clears (R4); the three together are not.
+// Every arm also builds a fresh sweep, with an empty cache, on the second tree
+// and requires its operator table to equal the reused one bit for bit (R5 of
+// tasks/opt-ilist-build.md): a column served at a width other than the one it
+// was built for is a memcmp mismatch there. The increments alone are
+// satisfied by a cache that always reuses or always clears; with the fresh
+// comparison they are not.
 template <class TEST_MS, class TEST_ES>
 void testRootWidthQuantizationRetainsCache()
 {
     using CTBasis = CartesianTaylorBasis<double, 3, 1>;
     static_assert( CTBasis::key_needs_level,
-                   "the retention case needs a basis whose cache a width "
-                   "change clears" );
+                   "the retention case needs a basis whose cache is keyed "
+                   "by width" );
 
     int rank, nprocs;
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
     MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
 
+    enum class Expect
+    {
+        Retained, // same width: nothing built
+        Rebuilt,  // width off the ladder: every admitted column built
+        Partial   // width moved by a power of two: some columns reused
+    };
     struct Arm
     {
         const char* name;
         bool quantize;
-        // Second build's per-face padding, a fraction of the axis width; the
-        // first build uses the fixture's own (0.1). The expanded half-width
-        // grows by the factor (1 + 2 tol2) / 1.2: 1.17 for the in-octave arms
-        // (that it stays in one octave on this draw is asserted below), 2.08
-        // for the cross-octave one, and a factor >= 2 always crosses one.
+        // The other build's per-face padding, a fraction of the axis width;
+        // the fixture's own is 0.1. The expanded half-width scales by
+        // (1 + 2 tol2) / 1.2: 1.17 for the in-octave arms (that it stays in
+        // one octave on this draw is asserted below), 2.08 for the
+        // cross-octave ones, and a factor >= 2 always crosses one.
         double tol2;
-        bool expect_retained;
+        // false: fixture's builder first, the tol2 builder second (the width
+        // grows). true: the tol2 builder first, the fixture's second.
+        bool down;
+        Expect expect;
     };
-    const Arm arms[] = { { "in-octave", true, 0.2, true },
-                         { "in-octave", false, 0.2, false },
-                         { "cross-octave", true, 0.75, false } };
+    const Arm arms[] = {
+        { "in-octave", true, 0.2, false, Expect::Retained },
+        { "in-octave", false, 0.2, false, Expect::Rebuilt },
+        { "cross-octave-up", true, 0.75, false, Expect::Partial },
+        { "cross-octave-down", true, 0.75, true, Expect::Partial } };
 
     for ( const Arm& arm : arms )
     {
         TwoScaleFixture<TEST_MS, TEST_ES, CTBasis> fix(
             TwoScaleDraw::TwoScale, 0.3, arm.quantize );
+        TreeBuilder<TEST_MS, TEST_ES> other(
+            MPI_COMM_WORLD, fix.ncrit, fix.max_depth,
+            std::array<double, 6>{ arm.tol2, arm.tol2, arm.tol2, arm.tol2,
+                                   arm.tol2, arm.tol2 },
+            fix.tolerance, arm.quantize );
+        TreeBuilder<TEST_MS, TEST_ES>& first = arm.down ? other : fix.builder;
+        TreeBuilder<TEST_MS, TEST_ES>& second =
+            arm.down ? fix.builder : other;
+
+        if ( arm.down )
+            fix.rebuild_with( first );
         fix.solve();
         const double w1 = fix.downward.root_half_width();
         const long long built1 = fix.downward.m2l_op_keys_built_count();
         const int unique1 = fix.downward.m2l_n_unique_ops();
 
-        TreeBuilder<TEST_MS, TEST_ES> wider(
-            MPI_COMM_WORLD, fix.ncrit, fix.max_depth,
-            std::array<double, 6>{ arm.tol2, arm.tol2, arm.tol2, arm.tol2,
-                                   arm.tol2, arm.tol2 },
-            fix.tolerance, arm.quantize );
-        fix.rebuild_with( wider );
+        fix.rebuild_with( second );
         fix.solve();
         const double w2 = fix.downward.root_half_width();
         const long long inc =
@@ -2499,18 +2523,37 @@ void testRootWidthQuantizationRetainsCache()
 
         std::printf( "[b2-retain] arm %s quantize %d nprocs %d rank %d "
                      "w1 %.17g w2 %.17g keys_built_inc %lld unique1 %d "
-                     "unique2 %d\n",
+                     "unique2 %d cache_size %d\n",
                      arm.name, arm.quantize ? 1 : 0, nprocs, rank, w1, w2,
-                     inc, unique1, unique2 );
+                     inc, unique1, unique2, fix.downward.m2l_op_cache_size() );
         std::fflush( stdout );
 
         // The arm's premise, so a draw whose box sits near an octave edge
         // fails here rather than as a cache defect.
-        EXPECT_EQ( w1, fix.builder.root_half_width() );
-        EXPECT_EQ( w2, wider.root_half_width() );
-        EXPECT_EQ( w1 == w2, arm.expect_retained )
-            << arm.name << " quantize " << arm.quantize << ": w1 " << w1
-            << " w2 " << w2;
+        EXPECT_EQ( w1, first.root_half_width() );
+        EXPECT_EQ( w2, second.root_half_width() );
+        int e1 = 0, e2 = 0;
+        const bool same_mantissa =
+            std::frexp( w1, &e1 ) == std::frexp( w2, &e2 );
+        switch ( arm.expect )
+        {
+        case Expect::Retained:
+            EXPECT_EQ( w1, w2 ) << arm.name << " quantize " << arm.quantize;
+            break;
+        case Expect::Rebuilt:
+            EXPECT_NE( w1, w2 ) << arm.name << " quantize " << arm.quantize;
+            EXPECT_FALSE( same_mantissa )
+                << arm.name << ": w2 / w1 is a power of two, w1 " << w1
+                << " w2 " << w2;
+            break;
+        case Expect::Partial:
+            EXPECT_NE( w1, w2 ) << arm.name;
+            EXPECT_TRUE( same_mantissa )
+                << arm.name << ": w2 / w1 is not a power of two, w1 " << w1
+                << " w2 " << w2;
+            break;
+        }
+
         // Summed over ranks: a rank can own no admitted pair at all (np 5
         // rank 2, knob on).
         int unique1_sum = 0;
@@ -2518,22 +2561,47 @@ void testRootWidthQuantizationRetainsCache()
                        MPI_COMM_WORLD );
         EXPECT_GT( unique1_sum, 0 ) << "no column was admitted: vacuous";
 
-        if ( arm.expect_retained )
+        switch ( arm.expect )
         {
+        case Expect::Retained:
             EXPECT_EQ( inc, 0 )
                 << "knob on, box inside one octave: the cache should have "
                    "survived the rebuild, rank "
                 << rank;
             EXPECT_EQ( unique2, unique1 );
-        }
-        else
-        {
+            break;
+        case Expect::Rebuilt:
             EXPECT_EQ( inc, unique2 )
                 << arm.name << " quantize " << arm.quantize
-                << ": a width change must rebuild every admitted column, "
-                   "rank "
+                << ": a width off the ladder must rebuild every admitted "
+                   "column, rank "
                 << rank;
+            break;
+        case Expect::Partial:
+        {
+            EXPECT_LE( inc, unique2 ) << arm.name << ", rank " << rank;
+            long long inc_sum = 0;
+            long long unique2_l = unique2;
+            long long unique2_sum = 0;
+            MPI_Allreduce( &inc, &inc_sum, 1, MPI_LONG_LONG, MPI_SUM,
+                           MPI_COMM_WORLD );
+            MPI_Allreduce( &unique2_l, &unique2_sum, 1, MPI_LONG_LONG,
+                           MPI_SUM, MPI_COMM_WORLD );
+            EXPECT_LT( inc_sum, unique2_sum )
+                << arm.name << ": no column survived a power-of-two width "
+                   "change";
+            break;
         }
+        }
+
+        // The reused table against one built from scratch at w2.
+        DownwardSweep<TEST_MS, TEST_ES, CTBasis> fresh( MPI_COMM_WORLD );
+        fresh.set_m2l_kernel_params( fix.downward.m2l_kernel_params() );
+        fresh.set_root_half_width( fix.downward.root_half_width() );
+        fresh.setup( fix.upward, fix.num_local, TopologyChange::Changed );
+        fresh.build_interaction_list_device( fix.comm_plan );
+        EXPECT_EQ( countOpTableMismatches( fresh, fix.downward ), 0 )
+            << arm.name << " quantize " << arm.quantize << ", rank " << rank;
     }
 }
 

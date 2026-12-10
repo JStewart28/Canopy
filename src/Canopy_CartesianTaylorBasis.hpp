@@ -477,12 +477,13 @@ struct CartesianTaylorBasis
     // them. The solid-harmonic basis can zero max_d precisely because its
     // operator is scale-normalized; this one cannot.
     //
-    // Consequence, recorded rather than worked around: set_root_half_width
-    // clears the ENTIRE operator cache when the root half-width changes, and
-    // only for a key_needs_level basis (src/Canopy_DownwardSweep.hpp:406-416).
-    // On a drifting bounding box the cache therefore empties on every rebuild
-    // (risk R6). That is a cost, not a defect -- it is also what keeps a
-    // level-dependent operator from being served stale (risk R5).
+    // Consequence: the sweep's operator cache keys this basis's columns by
+    // the physical width unit_w[max_d] (DownwardSweep::M2LCacheKey), and
+    // set_root_half_width evicts every column whose width no level of the
+    // new root has. On a bounding box drifting by a non-power-of-two factor
+    // the cache therefore empties on every rebuild (risk R6). That is a cost,
+    // not a defect -- it is also what keeps a level-dependent operator from
+    // being served stale (risk R5).
     static constexpr bool key_needs_level = true;
 
     // FALSE. The operator is a function of R alone (m2l_operator_block), and
@@ -1133,6 +1134,11 @@ struct CartesianTaylorBasis
     //                     the HALF-WIDTH at each depth, w_root / 2^d, indexed
     //                     by the key's max_d.
     //   kernel_params     softening as a LENGTH eps; the kernel's b is eps^2.
+    //
+    // max_d IS READ ONLY AS unit_w[max_d]. The sweep relies on it: its cache
+    // serves the column built for (max_d, ii, jj, kk) at one root width to
+    // every (max_d', ii, jj, kk) at another root width with the same
+    // unit_w[max_d'], bit for bit.
     //
     // THE KEY-TO-R PATH, which is the production spelling of the sign
     // convention and the one the parity check in

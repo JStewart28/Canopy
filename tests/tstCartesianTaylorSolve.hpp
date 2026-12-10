@@ -111,8 +111,10 @@ namespace CartesianTaylorSolveTest
 // CTS_DT and CTS_NUM_STEPS. The solve is multi-step so the operator cache is
 // exercised across a topology change (risk R5): this basis's operators depend
 // on unit_w, which is not part of the cache's key premise, and the only thing
-// that saves it is set_root_half_width clearing the cache for a
-// key_needs_level basis. The step schedule is
+// that saves it is set_root_half_width evicting, for a key_needs_level
+// basis, every column whose width the new root does not have -- all of them
+// on this trajectory, whose box drifts by a non-power-of-two factor. The
+// step schedule is
 //
 //   solve -> migrate -> solve -> REBALANCE -> solve -> migrate -> solve
 //
@@ -216,8 +218,8 @@ static constexpr double CTS_DT = 1.0e-5;
 // makes the shipped trajectory 2.67x SHORTER in dimensionless terms than that
 // calibration. That is deliberate and costs nothing here — no claim this file
 // makes depends on dt, which only has to move the root box (so that
-// set_root_half_width empties the operator cache for a key_needs_level basis,
-// R5) and perturb the topology. It does, in two separate senses that T4
+// set_root_half_width evicts the operator cache for a key_needs_level basis,
+// R5; a drift by a non-power-of-two factor evicts every column) and perturb the topology. It does, in two separate senses that T4
 // conflated: the root half-width differs between the two ARMS in its 8th
 // significant figure, 0.138419475 against 0.138419418, which is the particles
 // having moved under two different fields — but it also drifts ACROSS STEPS by
@@ -639,9 +641,10 @@ void with_cartesian_taylor_solve( double mac_theta, double pos_half_span,
         // the sweep's copy: Solver::_push_root_half_width()
         // (src/Canopy_Solver.hpp:756-770) pushes the builder's box into
         // DownwardSweep::set_root_half_width() before every _downward.setup(),
-        // and that setter empties the whole cache on ANY change — an exact
-        // double comparison — for a key_needs_level basis
-        // (src/Canopy_DownwardSweep.hpp:406-416). This basis declares
+        // and on any change — an exact double comparison — that setter evicts,
+        // for a key_needs_level basis, every column whose width the new root
+        // does not have: the whole cache under a non-power-of-two drift. This
+        // basis declares
         // key_needs_level = true, so the two numbers agreeing while they drift
         // is the mechanism R6 describes, visible in one line.
         //
@@ -679,8 +682,9 @@ void with_cartesian_taylor_solve( double mac_theta, double pos_half_span,
             // COLLECTIVE, so one rank leaving early hangs every other rank
             // until the job's walltime and destroys the log these numbers
             // have to be read out of.
-            // THE CACHE RULE, per build (B2). A changed width empties the
-            // cache, so the build makes every admitted column; an unchanged
+            // THE CACHE RULE, per build (B2). A width changed by a
+            // non-power-of-two factor, as on this trajectory, evicts every
+            // column, so the build makes every admitted column; an unchanged
             // one keeps it, so the build makes exactly the admitted keys the
             // cache has not seen since the last change -- 0 when the key set
             // did not grow. Printed in both knob states; the knob decides
@@ -1298,9 +1302,10 @@ TEST( CartesianTaylorSolve, matchesDirectSumThetaCanopy )
 // m2l_op_cache_size(), interaction_list_build_count() and the root half-width,
 // per step and per rank. R6 predicts keys_built climbing by roughly the full
 // key count at EVERY build once the box drifts, because this basis declares
-// key_needs_level = true and set_root_half_width therefore empties the entire
-// operator cache whenever the root half-width changes
-// (src/Canopy_DownwardSweep.hpp:406-416), which
+// key_needs_level = true and set_root_half_width therefore evicts every
+// column whose width is not on the new root's width ladder -- all of them when
+// the root half-width drifts by a non-power-of-two factor, as it does here
+// (DownwardSweep::set_root_half_width), which
 // Solver::_push_root_half_width() makes happen before every _downward.setup()
 // (src/Canopy_Solver.hpp:756-770). The baseline it is stated against is T9's
 // measurement on a key_needs_level = FALSE basis: ZERO keys rebuilt across an

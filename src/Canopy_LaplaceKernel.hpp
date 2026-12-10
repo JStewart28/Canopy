@@ -833,7 +833,11 @@ struct LaplaceKernel
     //                    particles. A basis that wants a physical length
     //                    declares key_needs_level = true, returns the key
     //                    unchanged from canonicalize_key, and then max_d is
-    //                    its index into this array.
+    //                    its index into this array. Such a basis must depend
+    //                    on max_d ONLY through unit_w[max_d]: the sweep's
+    //                    cache keys its columns by that width
+    //                    (DownwardSweep::M2LCacheKey) and serves one column to
+    //                    every level, at every root width, that has it.
     //
     //                    unit_w is all zeros when nothing has told the sweep
     //                    the root half-width (DownwardSweep::setup takes only
