@@ -413,7 +413,7 @@ Shared definitions:
 - **`D`** = `/p/lustre5/stewartj/Canopy/opt_optimizations1`;
   **`S`** = the clone's `scripts/tuolumne/opt_profile`.
 
-### T1 — Clone, add three timer scopes, run the baseline — **NOT STARTED**
+### T1 — Clone, add three timer scopes, run the baseline — **DONE**
 **Depends on:** none
 **Fill in:** the clone and branch; `src/Canopy_Profiling.hpp` (three
 constants, and rows in `ilist_phase_entries()` for the two ilist keys);
@@ -454,6 +454,18 @@ for `solve_cell_occupancy` and `dn_compact_m2l` in `rep_adm_np01` and
 `lap_*`/`ct_*` config at `warmB`; and, the other direction, no
 `solve_cell_occupancy` row in `rep_exact_*` (no complete octants there), which
 shows the scope sits inside the `complete_octants()` branch.
+**Met.** Suite job `f3qBjg4irqwm` (`run_opt_profile.flux`, no extra
+arguments) on the stage of `c760c8b`, whose diff from the `[T1-timers]`
+commit `733de98` touches no `src/` or `examples/` file; `stage/DIRTY` empty;
+the provenance commit equals `$D/baseline/COMMIT`. The job log ends
+`### suite status=0` with twelve done markers (the four 16-rank launches
+`rc=139` after theirs, the known exit segfault), and `$D/baseline/runs/` has
+twelve `<config>.log`. `summary.csv` has `solve_cell_occupancy` and
+`dn_compact_m2l` at `solve` in `rep_adm_np01` and `rep_adm_np04`,
+`ilist_s3_remap_kernels` at `warmB` in all eight `lap_*`/`ct_*` configs, and
+no `solve_cell_occupancy` row in either `rep_exact_*` config. The driver build
+log has no warning other than the HIP `-Wpass-failed` occupancy notes.
+Baseline medians: `optimizations1-progress-log.md`, `## T1`.
 
 ### T2 — O1, O2, O3: sort-key cache, shared occupancy, one-copy boundaries — **NOT STARTED**
 **Depends on:** T1
