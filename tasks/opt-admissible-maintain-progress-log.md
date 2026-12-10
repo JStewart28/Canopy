@@ -230,3 +230,26 @@ Build: `make -j 16 maintain_replay` in `build-tuolumne`, exit 0, zero lines matc
 The diff is the one new script in **Fill in**, with the directives the task names (1 node, `--time-limit=20m`, `-q pdebug`, `--bank=unm`, output `$D/logs/{{name}}.{{jobid}}.log`) and the SPDX line. It reads only the staged `<check_dir>/bin/maintain_replay`, `<check_dir>/COMMIT` and the baseline's staged binary, echoes `COMMIT` and both md5s, runs launches a–f at np 1 and np 4 with the admissible flags and `--gradient-out-level 2013` as specified, and exits non-zero if any launch lacks `REPLAY_DONE`. The commit subject carries no `opt(...)` prefix, as the Conventions require of job scripts; `README.md` and everything under `src/` and `tests/` are untouched. `review_checks.py` reported no candidates. **Removes** is nothing; no prompt file `tasks/opt-admissible-maintain_T5.md` remains. The design-doc edit in `83e855f` is the DONE mark and the **Met.** paragraph; no criterion or tolerance changed.
 
 **Affects:** none
+
+## T6j
+
+**Commits:** the commit adding this section (no code commits; the staged code is `6374a3f`'s, HEAD `1509ab0` differs from it only in scripts and `tasks/`).
+**Jobs:** `f3q9JSYriP6o` (system queue, `pdebug`) — script `$OP/run_opt_profile.flux`, staged directory `$D/stage_1509ab0`, output `$D/runs_1509ab0/<config>.log`, job log `/p/lustre5/stewartj/Canopy/opt_logs/canopy-opt-profile.f3q9JSYriP6o.log`; pending: read by `T6`.
+
+Decisions (made by the prompt and the user, recorded here):
+- Submitted through the loop wrapper, not bare `flux batch`: `"$TASKLOOP_SUBMIT" --purpose "opt-admissible-maintain T6j: profiling suite on the branch for O1/O2 acceptance" $OP/run_opt_profile.flux -- $D/stage_1509ab0 $D/runs_1509ab0`, no third or fourth argument. The exit criterion's "`flux batch` returned a job ID that `flux jobs` lists" is met by the wrapper's job ID and `flux jobs`.
+- `run_opt_profile.flux` used unchanged (4 nodes, `--exclusive`, 60 min, `pdebug`, `--bank=unm`), matching the baseline run.
+- `SHA` = `git rev-parse --short HEAD` = `1509ab0`, staged from a tree with empty `git status --porcelain -- src examples`.
+- Approval: the first submission exited 3 (`NEEDS APPROVAL (script sha256 8d1919e47366): 4 nodes exceeds max_nodes 2; 4.00 node-hours exceeds max_node_hours_per_job 2.`). The user approved submitting the script unchanged, once; the second submission returned `f3q9JSYriP6o`. Not relocated: it went to the system queue.
+- Design-doc fix: the **Submits:** run-time estimate now reads about 18–25 min (baseline job `f3pyUehLtCaK` took 17.5 min, `$OP/README.md:26`), replacing the clone README's older 35–45 min figure.
+
+Build: `make -j 32 scaling_breakdown scaling_breakdown_ct maintain_replay` in `build-tuolumne` (RelWithDebInfo, profiling ON, level 2), exit 0. Warnings: only the two usual `amdgpu-waves-per-eu` occupancy warnings (`-Wpass-failed`) in `UpwardSweep::run_m2m_at_depth` and `DownwardSweep::run_m2l_fallback_at_depth` from `Kokkos_HIP_KernelLaunch.hpp`; none new.
+
+Stage `$D/stage_1509ab0`: `COMMIT` = `1509ab0b9577375cdb703dda603c7af16ad34590` (= HEAD), `DIRTY` empty, `build_config.txt` = `CMAKE_BUILD_TYPE:STRING=RelWithDebInfo`, `Canopy_ENABLE_PROFILING:BOOL=ON`, `Canopy_PROFILING_LEVEL:STRING=2`. Binary md5s:
+- `maintain_replay` `86fa62058871a29c6ee830c382286d07` (same as T5's checked binary)
+- `scaling_breakdown` `0ca7f4e9eabf29f4a4fd02da2a67f05d`
+- `scaling_breakdown_ct` `acccf159a62cb56165ec472d0f9421fa`
+
+Scheduler state at submission: `S` (pending), 4 nodes, 1 h limit, flux ETA 13.3 min. Wait estimate: ~14 min queue + ~20 min run ≈ 35 min. Recent `pdebug` waits (start − submit) ranged 0–21 min.
+
+**Affects:** T6 — reads job `f3q9JSYriP6o`'s log and `$D/runs_1509ab0` (with `SHA=1509ab0`).

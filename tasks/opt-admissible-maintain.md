@@ -422,10 +422,10 @@ gate is waited on in the session.
 
 **Met.** `make -j 16 maintain_replay` exited 0 with no warning at all. Job `alloc:f3q8tnQ29qkK:fJxDzRfCT` (`scripts/tuolumne/run_opt_admissible_replay_check.flux`, committed as `9c38f95`, whose code is `6374a3f`'s; check dir `/p/lustre5/stewartj/Canopy/opt_admissible-maintain/check_9c38f95/`) exited 0, and all twelve launches printed `REPLAY_DONE` with rc 0. `REPLAY_FIELD rel` at np 1 / np 4: b 1.888e-15 / 1.880e-15; d 1.883e-15 / 2.301e-15; e 2.187e-15 / 1.900e-15; f 6.015e-3 / 6.015e-3. b is below $10^{-11}$, so d and e are judged against $10^{-10}$ alone, and pass by five orders of magnitude. f is ≥ $10^{-4}$, so the comparison detects the admissible-vs-exact difference. Launches a and d both show `REPLAY_SETUP` at 2001, then 12 `REPLAY` lines all `action=Migrate reason=None strays=0 ilist_builds=1`, at both np.
 
-### T6j — Submit the profiling suite on the branch — **NOT STARTED**
+### T6j — Submit the profiling suite on the branch — **DONE**
 **Depends on:** T5
 **Fill in:** nothing in the repository; the stage and output directories under `$D`.
-**Submits:** `$OP/run_opt_profile.flux`; 4 nodes × 60 min, `pdebug`, bank `unm` (the script's own directives); expected run time 35–45 min (`$OP/README.md`); staged directory `$D/stage_<sha>` (binaries, `COMMIT`, `DIRTY`, `build_config.txt`); output `$D/runs_<sha>/<config>.log`, job log `/p/lustre5/stewartj/Canopy/opt_logs/canopy-opt-profile.<jobid>.log`.
+**Submits:** `$OP/run_opt_profile.flux`; 4 nodes × 60 min, `pdebug`, bank `unm` (the script's own directives); expected run time about 18–25 min (the baseline job `f3pyUehLtCaK` took 17.5 min, `$OP/README.md`); staged directory `$D/stage_<sha>` (binaries, `COMMIT`, `DIRTY`, `build_config.txt`); output `$D/runs_<sha>/<config>.log`, job log `/p/lustre5/stewartj/Canopy/opt_logs/canopy-opt-profile.<jobid>.log`.
 **Removes:** nothing.
 **Reference:** `$OP/README.md`, "Running it on a branch".
 **Do:**
@@ -435,6 +435,8 @@ gate is waited on in the session.
 4. Record the job ID, `SHA` and paths on the log's `**Jobs:**` line.
 
 **Exit criterion:** the three drivers build with no new warning, `$D/stage_$SHA/COMMIT` names HEAD and `DIRTY` is empty, and `flux batch` returned a job ID that `flux jobs` lists as pending or running.
+
+**Met.** `make -j 32 scaling_breakdown scaling_breakdown_ct maintain_replay` in `build-tuolumne` exited 0; its only warnings are the two usual `amdgpu-waves-per-eu` occupancy warnings (`-Wpass-failed`, `UpwardSweep::run_m2m_at_depth` and `DownwardSweep::run_m2l_fallback_at_depth` via `Kokkos_HIP_KernelLaunch.hpp`), none new. Staged into `$D/stage_1509ab0`: `COMMIT` is `1509ab0b9577375cdb703dda603c7af16ad34590`, equal to `git rev-parse HEAD`; `DIRTY` is empty (0 bytes); `build_config.txt` shows `CMAKE_BUILD_TYPE:STRING=RelWithDebInfo`, `Canopy_ENABLE_PROFILING:BOOL=ON`, `Canopy_PROFILING_LEVEL:STRING=2`. Submitted through the loop wrapper (after the user approved the 4-node size) as system-queue job `f3q9JSYriP6o`; `flux jobs` listed it in state `S` (pending) on `pdebug`, 4 nodes, 1 h limit.
 
 ### T6 — Judge each optimization against the baseline and apply the acceptance rule — **NOT STARTED**
 **Depends on:** T6j
