@@ -103,7 +103,8 @@ New `FmmConfig` fields (`src/Canopy_Solver.hpp:73-200`):
 `MacRadius mac_radius = MacRadius::CellCircumradius;` and
 `double mac_radius_slack = 0.25;` (dimensionless, a fraction of each cell's
 half-width added to its measured extent when a plan is built; `>= 0`, else the
-`Solver` constructor throws `std::invalid_argument`).
+`Solver` constructor throws `std::invalid_argument`). T3 adds it at 0.25; T4
+replaces 0.25 with the value its slack sweep selects.
 
 **The radius.** `TreeBuilder::source_radii(positions, num_local_particles,
 slack)` (new, collective, `const`) returns `std::vector<double>` indexed like
@@ -170,8 +171,12 @@ rank takes the same branch. Under `CellCircumradius` no radius is computed and
 no check runs. Every plan build (`_full_setup`, `_finish_topology_change`)
 calls `source_radii(..., mac_radius_slack)` and `set_cell_radii` first, under
 `ParticleExtent` only. `MaintenanceReport::Reason` gains `SourceRadiusGrew`.
-Slack trades plan rebuilds against a looser MAC; 0.25 is the starting value,
-and T4/T5 record how often `SourceRadiusGrew` fires on the replay.
+Slack trades plan rebuilds against a looser MAC: at a small slack, particles
+that drift past the radius the plan was built with force a Rebalance
+(`SourceRadiusGrew`); at a large one, each radius approaches $\sqrt{3}h$ and
+few extra pairs are accepted. T4 sweeps $s \in \{0, 0.25, 0.5\}$ on the replay
+and makes the fastest value that passes the accuracy gate the default, in
+`FmmConfig` and in `maintain_replay`, before T5j measures the mode.
 
 One new level-1 timer, `TIMER_MAC_RADII = "mac_radii"` in
 `src/Canopy_Profiling.hpp`, wraps every `source_radii` call, so its cost shows
@@ -188,7 +193,7 @@ extra arguments does the baseline's work:
 | Driver | Outputs flag | MAC flags |
 |---|---|---|
 | `scaling_breakdown[_ct]` | `-o gradient\|both` (default `both`; `potential` is refused because the driver integrates on the gradient) | `-m cell\|particle` (default `cell`) |
-| `maintain_replay` | `--outputs potential\|gradient\|both` (default `both`; `--gradient-out-level` with `potential` is refused) | `--mac-radius cell\|particle` (default `cell`), `--mac-radius-slack X` (default 0.25) |
+| `maintain_replay` | `--outputs potential\|gradient\|both` (default `both`; `--gradient-out-level` with `potential` is refused) | `--mac-radius cell\|particle` (default `cell`), `--mac-radius-slack X` (default `FmmConfig`'s) |
 
 The like-for-like question is "what does a gradient-only caller pay". Today
 such a caller can only ask for `Both`, which is what the baseline ran; the
@@ -514,7 +519,10 @@ default plan is bit-identical); and the log records every `[mac-radius]` line.
 config line prints `mac_radius=`); `examples/06_maintain_replay/maintain_replay.cpp`
 (`--mac-radius`, `--mac-radius-slack`, `REPLAY_CONFIG` prints both,
 `reason_name` at `:130-142` gains `SourceRadiusGrew`); `README.md` usage blocks;
-new `scripts/tuolumne/opt_solve_modes/run_mac_radius_accuracy.flux`.
+new `scripts/tuolumne/opt_solve_modes/run_mac_radius_accuracy.flux`; the
+`mac_radius_slack` default in `FmmConfig` (`src/Canopy_Solver.hpp`) and the
+`--mac-radius-slack` default of `maintain_replay`, both set to the selected
+slack $s^*$ in one commit of their own.
 
 **Removes:** nothing.
 
@@ -532,24 +540,46 @@ scale of tree-to-tree differences at θ 0.3).
    1. reference: `--mac-theta 0.15 --gradient-out $C/ref.f64`
       ($0.15^4 = 5\times10^{-4}$, ten times below the θ 0.3 truncation scale);
    2. `cell`: defaults, `--gradient-ref $C/ref.f64` → $e_{cell}$;
-   3. `particle`: `--mac-radius particle --gradient-ref $C/ref.f64` → $e_{part}$;
-   4. `cell_adm` and 5. `particle_adm`: as 2 and 3 with
+   3. `particle_s`, once for each slack $s \in \{0, 0.25, 0.5\}$:
+      `--mac-radius particle --mac-radius-slack <s> --gradient-ref $C/ref.f64`
+      → $e_{part}(s)$;
+   4. `cell_adm`: as 2 with
       `--maintain-policy admissible --complete-octants 1 --empty-leaf-pairs near-occupied`
-      (the plan-reuse path, 12 Migrates before level 2013);
-   6. failure direction: `--mac-radius particle --mac-theta 0.6 --gradient-ref $C/ref.f64`.
-   Expected run time 10-20 minutes: launch 1 has about $8\times$ the pairs of
-   a θ 0.3 replay. Above 20 minutes it is still waited on, and the log says so.
-3. Record every `REPLAY_FIELD`, the `REPLAY` lines' `m2l_pairs`, `p2p_pairs`,
-   `m2l_fallback` and `reason` at each level, and how many levels of launch 5
-   rebalanced with `SourceRadiusGrew`.
+      (the plan-reuse path, 12 Migrates before level 2013) → $e_{cell,adm}$;
+   5. `particle_adm_s`, once for each $s$: as 3 with the admissible flags of 4
+      → $e_{part,adm}(s)$;
+   6. failure direction: `--mac-radius particle --mac-radius-slack 0.25 --mac-theta 0.6 --gradient-ref $C/ref.f64`.
+   Eleven launches. Expected run time 15-25 minutes: launch 1 has about
+   $8\times$ the pairs of a θ 0.3 replay, and each θ 0.3 replay at np 4 takes
+   about 20-30 s (`rep_*_np04` in the baseline job `f3pyUehLtCaK`). Above 20
+   minutes it is still waited on, and the log says so.
+3. Record every `REPLAY_FIELD`; per launch, the `REPLAY` lines' `m2l_pairs`,
+   `p2p_pairs`, `m2l_fallback` and `reason` at each level; per slack, how many
+   levels rebalanced with `SourceRadiusGrew` in `particle_s` and
+   `particle_adm_s`; and per slack the cost
+   $T(s)$ = the sum over `particle_s` and `particle_adm_s` of the
+   `REPLAY_MEDIAN` `drv_call_wall` `median_max_s` of the `solve` and
+   `maintain` states (four numbers).
+4. Select $s^*$: among the slacks that pass the accuracy gate (both
+   $e_{part}(s) \le 8.1\times10^{-3}$ and $e_{part}(s) \le 2\,e_{cell}$, and
+   both $e_{part,adm}(s) \le 8.1\times10^{-3}$ and
+   $e_{part,adm}(s) \le 2\,e_{cell,adm}$), the one with the smallest $T(s)$;
+   when two are within 2 % of each other, the smaller slack. Set the two
+   defaults to $s^*$ and commit that alone, as `[T4] mac_radius_slack default
+   <s*> (sweep)`. If $s^*$ is 0.5, the largest value swept, record that a
+   larger slack might be faster; testing one is a follow-up, not part of
+   this task.
 
-**Exit criterion:** the three drivers build warning-free; in the accuracy log,
-$e_{part} \le 8.1\times10^{-3}$ ($= 0.3^{p+1}$, $p = 3$) and
-$e_{part} \le 2\,e_{cell}$, and the same for the `_adm` pair; launch 6's `rel`
-exceeds $8.1\times10^{-3}$ (the gate can fail); every launch prints
-`REPLAY_DONE`; and `README.md`'s usage blocks show the new flags. If the
-accuracy conditions fail, the task is not met: record the numbers in the log and
-stop, because a mode that loses accuracy is not a speed question.
+**Exit criterion:** the three drivers build warning-free; every launch prints
+`REPLAY_DONE`; launch 6's `rel` exceeds $8.1\times10^{-3}$ (the gate can
+fail); at least one slack passes the accuracy gate of step 4
+($8.1\times10^{-3} = 0.3^{p+1}$, $p = 3$); the log's `## T4` holds the table
+of $e_{part}(s)$, $e_{part,adm}(s)$, the `SourceRadiusGrew` counts and $T(s)$
+for all three slacks, and names $s^*$; `git show` of the `[T4] ...
+(sweep)` commit sets both defaults to $s^*$; and `README.md`'s usage blocks show
+the new flags with $s^*$ as the slack default. If no slack passes the accuracy
+gate, the task is not met: record the numbers in the log and stop, because a
+mode that loses accuracy is not a speed question.
 
 ### T5j — Build, stage and submit the three suite runs — **NOT STARTED**
 
@@ -629,9 +659,10 @@ acceptance rule".
    newest first (resolve any conflict by removing only that optimization's
    lines), and leaves its README entry with one added sentence giving the
    measured improvement and the job ID. Commit the README change.
-6. Record every metric line, the regression rows, the replay's
-   `SourceRadiusGrew` count in `rep_adm_*` of the particle run, and the
-   decisions in the log.
+6. Record every metric line, the regression rows, the slack $s^*$ the particle
+   run used (T4), the replay's `SourceRadiusGrew` count in `rep_adm_*` of the
+   particle run, and the decisions in the log. A REJECT of the particle-extent
+   MAC reverts T4's `(sweep)` commit with T3's and T4's other commits.
 
 **Exit criterion:** the log's `## T5` holds the three `compare` outputs and the
 drv_call_wall check; for each optimization exactly one of: its metric is KEEP,
@@ -652,13 +683,14 @@ versus the gradient run: equal times with an equal `Both` path point at the
 dispatch.
 
 **R2 — `SourceRadiusGrew` fires every level on `rep_adm_*`.** A deforming sheet
-moves particles outward in many leaves; with slack 0.25 the kept plan may be
+moves particles outward in many leaves; with a small slack the kept plan may be
 rebuilt at most levels, so `maintain` gains a `comm_plan_build` (0.53 s at np 1)
 that the baseline's Migrate does not pay. It presents as a `drv_call_wall`
 regression in `rep_adm_*:maintain` of the particle run and a REJECT by step 3
-of T5. T4's accuracy log counts the rebalances in advance; if they are most
-levels, record it, and a larger slack is a follow-up measured as its own run,
-not a change inside T5.
+of T5. T4's sweep counts the rebalances at each slack and its $T(s)$ includes
+their cost, so $s^*$ already trades them against the looser MAC; T5 does not
+change the slack. If every swept slack rebalances at most levels, T4 records
+it, and a slack above 0.5 is a follow-up measured as its own run.
 
 **R3 — More M2L pairs fall back.** Accepting closer or more unequal pairs can
 create translation keys outside the range guards or beyond
