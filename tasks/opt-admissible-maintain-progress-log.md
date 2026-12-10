@@ -253,3 +253,13 @@ Stage `$D/stage_1509ab0`: `COMMIT` = `1509ab0b9577375cdb703dda603c7af16ad34590` 
 Scheduler state at submission: `S` (pending), 4 nodes, 1 h limit, flux ETA 13.3 min. Wait estimate: ~14 min queue + ~20 min run ≈ 35 min. Recent `pdebug` waits (start − submit) ranged 0–21 min.
 
 **Affects:** T6 — reads job `f3q9JSYriP6o`'s log and `$D/runs_1509ab0` (with `SHA=1509ab0`).
+
+## T6j review
+
+**Verdict:** Passed
+**Reviewed:** `d9428ba^..d9428ba` (touches only `tasks/`; T6j has no code commits, and its staged code is `6374a3f`'s: `git diff --stat 6374a3f 1509ab0 -- src examples tests` is empty)
+**Evidence:** a submit task, verified without a verification job. Job `f3q9JSYriP6o` (`$OP/run_opt_profile.flux`, 4 nodes, `pdebug`) is known to the scheduler and still pending (`SCHED`, submitted 09:59:53), so its job log and `$D/runs_1509ab0` do not exist yet; whether it passes is T6's question. Staged directory `$D/stage_1509ab0` exists: `COMMIT` is `1509ab0b9577375cdb703dda603c7af16ad34590`, `DIRTY` is 0 bytes, `build_config.txt` shows `RelWithDebInfo`, profiling ON, level 2; the binary md5s on disk match the log (`maintain_replay` `86fa6205…`, the same binary T5 checked; `scaling_breakdown` `0ca7f4e9…`; `scaling_breakdown_ct` `acccf159…`). The script takes the stage directory as `$1`, refuses to run without `$1/COMMIT`, runs the binaries from `$1/bin`, and echoes `COMMIT`, `DIRTY`, `build_config.txt` and each binary's md5 (`run_opt_profile.flux:22-57,89`). The build output is recorded as clean apart from the two pre-existing HIP `-Wpass-failed` notes.
+
+The design-doc edit in `d9428ba` is the DONE mark, the **Met.** paragraph and the run-time estimate in **Submits:** (18–25 min, from the baseline job's 17.5 min); no criterion, tolerance or scale changed. Submitting through the loop wrapper rather than bare `flux batch`, after the user approved the 4-node size, is recorded in the T6j section. **Removes** is nothing; no prompt file `tasks/opt-admissible-maintain_T6j.md` remains. No code was touched, so the mechanical pass has nothing to check.
+
+**Affects:** none
