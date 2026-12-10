@@ -643,21 +643,21 @@ direction, which is the check that catches a column used at the wrong width.
 ### Partition cost on small trees
 
 `TreePartitioner::partition_cells` sorts the full vertex list on every rank
-and builds its ParMETIS graph with `unordered_map` lookups (27 per local
-vertex), then runs a distributed ParMETIS solve. On `MultiSolve`'s trees of a
-few hundred cells the mean `TIMER_PARTITION` is 3-20 ms at SERIAL np 2-6,
-against 0.5-1.0 ms for the multijagged partitioner it replaced; on HIP it is
-within 2x of multijagged-on-HIP (flux jobs `f3cZDMUWgsYj`, `f3cZDMd8JhWw`;
-`tasks/fix-hang-rebalance-progress-log.md`, H2 partitioner arm). Candidates: a
-size threshold below which one rank partitions serially with METIS (the vertex
-list is already replicated, so no data moves), and a sorted-key lookup in
-place of the per-edge hash map. Not measured at production scale, where the
+and builds its ParMETIS graph, finding each neighbour's graph position with a
+lookup in a key-sorted vector, then runs a distributed ParMETIS solve. On
+`MultiSolve`'s trees of a few hundred cells the mean `TIMER_PARTITION` is
+3-20 ms at SERIAL np 2-6, against 0.5-1.0 ms for the multijagged partitioner
+it replaced; on HIP it is within 2x of multijagged-on-HIP (flux jobs
+`f3cZDMUWgsYj`, `f3cZDMd8JhWw`; `tasks/fix-hang-rebalance-progress-log.md`, H2
+partitioner arm). Candidate: a size threshold below which one rank partitions
+serially with METIS (the vertex list is already replicated, so no data moves).
+It changes the partition, and with it the committed np 2 references of
+`LaplaceSolve.bitForBitArtifacts`. Not measured at production scale, where the
 solve rather than the setup is expected to dominate. The sorted-key lookup
 (task O3 of `tasks/opt-exact-maintain.md`) lowers `repartition` of the
 replay's maintenance, summed over np 1 and 4, from 41.1 ms to 39.1 and
-40.2 ms in two runs (+5.0 % and +2.2 %, mean +3.6 %), below the 5 % threshold,
-so it is not applied (flux jobs `f3qAcudUXfZ9`, `f3qAsWEVeaeK` against
-baseline `f3pyUehLtCaK`).
+40.2 ms in two runs (+5.0 % and +2.2 %, mean +3.6 %; flux jobs
+`f3qAcudUXfZ9`, `f3qAsWEVeaeK` against baseline `f3pyUehLtCaK`).
 
 ### Particle balance on near-degenerate trees
 
