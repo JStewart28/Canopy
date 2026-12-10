@@ -2821,6 +2821,9 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
 
         {
         CANOPY_SCOPED_TIMER_DETAILED( Canopy::Profiling::TIMER_ILIST_S3_REMAP );
+        {
+        CANOPY_SCOPED_TIMER_DETAILED(
+            Canopy::Profiling::TIMER_ILIST_S3_REMAP_KERNELS );
         const int op_cap = effective_op_cap;
         Kokkos::parallel_for(
             "ilist_s3_remap_slots",
@@ -2879,6 +2882,8 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
             "ilist_s3_reset_slots",
             Kokkos::RangePolicy<execution_space>( 0, n_distinct ),
             KOKKOS_LAMBDA( const int i ) { table( distinct( i ) ) = INT_MAX; } );
+        execution_space().fence();
+        } // S3c kernels
         Kokkos::deep_copy( Kokkos::subview( pair_op_idx, pairs ),
                            Kokkos::subview( d_pair_op_idx, pairs ) );
         } // S3c
@@ -4213,7 +4218,11 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::execute(
             CANOPY_SCOPED_TIMER_DETAILED(
                 Canopy::Profiling::TIMER_DN_BUILD_ILIST );
             build_interaction_list_device( comm_plan );
-            compact_m2l_lists();
+            {
+                CANOPY_SCOPED_TIMER_DETAILED(
+                    Canopy::Profiling::TIMER_DN_COMPACT_M2L );
+                compact_m2l_lists();
+            }
         }
 
         // Pre-sweep: exchange remote multipoles needed for M2L

@@ -462,6 +462,8 @@ class Solver
         // Only complete-octant trees have empty cells to skip.
         if ( _builder.complete_octants() )
         {
+            CANOPY_SCOPED_TIMER_DETAILED(
+                Canopy::Profiling::TIMER_SOLVE_CELL_OCCUPANCY );
             _downward.set_cell_occupancy( _builder.cells() );
             _p2p.set_cell_occupancy( _builder.cells() );
         }
