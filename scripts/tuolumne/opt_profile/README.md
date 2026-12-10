@@ -23,7 +23,7 @@ sessions.
 ## The configurations
 
 `run_opt_profile.flux` runs twelve launches, one APU per rank, on up to 4 nodes
-(about 35 to 45 minutes in all):
+(17.5 minutes for the baseline job `f3pyUehLtCaK`):
 
 | Config | Driver | Ranks | Problem |
 |---|---|---|---|
