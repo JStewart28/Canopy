@@ -1,6 +1,6 @@
 # Cheaper `ExactTopology` maintenance: re-key by `rebin`, presorted comm-plan finalize, hash-free partition graph
 
-**Status:** NOT STARTED
+**Status:** COMPLETE
 
 ## Problem
 

@@ -908,3 +908,70 @@ remains.
    they stay.
 
 **Affects:** none
+
+## Sweep
+
+**Verdict:** Passed
+**Reviewed:** `38df2dc^..HEAD` (= `5c0363b`'s descendants through `40c2a19`).
+Code at HEAD against `5c0363b`: `src/Canopy_Solver.hpp` (O1),
+`src/Canopy_TreePartitioner.hpp` (O1 size check, `[O3-timers]`, O3),
+`src/Canopy_Profiling.hpp` (two keys), `tests/tstMultiSolve.hpp`,
+`tests/tstTreeBuilder.hpp` (O1 tests); `src/Canopy_CommunicationPlan.hpp` is
+identical to `5c0363b` (O2 `66edec0` reverted by `ee647b8`). The other non-`tasks/`
+files in the range (`CLAUDE.md`, `optimizations.md`, `scripts/tuolumne/opt_profile/`,
+the `README.md` `:425` pointer) come from `5902fb6`, `4d0fbd2` and the
+`develop` merge `ac3d84f`, not from this feature's tasks.
+**Evidence:** V1's gate `v` `f3qBJZHwmsKd`, output read — the full tier (all
+eight O0 stems, SERIAL np 1-6 and HIP np 1-4),
+`scripts/tuolumne/run_ctest_opt_exact_maintain.flux v '<eight stems>'`, log
+`build-tuolumne/canopy-ctest-opt-exact-maintain.f3qBJZHwmsKd.log`. Flux
+COMPLETED, returncode 0, submitted and started 14:14:35, run 15.8 min, queue
+wait under 1 s. Provenance `git HEAD` `e1353c8`; `git diff e1353c8 HEAD`
+touches only `tasks/`; the porcelain status line is empty; all 16 binaries
+dated 13:50-14:14, after the last `src/` commit `ecf6a35`. SERIAL
+`100% tests passed, 0 tests failed out of 48`, `ctest SERIAL rc=0`; HIP
+`0 tests failed out of 32`, `ctest HIP rc=0`. The failure direction of each
+kept optimization stands from its task (O1 step 6 `build-tuolumne/o1_step6/step6b_np*.log`,
+O3 step 4 `f3qAPJbtX2By`), on source equal to HEAD's for those files. The
+suite verdicts (`f3qAcudUXfZ9`, `f3qAsWEVeaeK`) were re-checked by the V1
+review and are not repeated.
+
+Cross-task checks. Everything the kept tasks added is used:
+`_rekey_migrated` (`Canopy_Solver.hpp:1035`, `:1076`), `impl::find_sorted_key`
+(`Canopy_TreePartitioner.hpp:550`), `TIMER_PARTITION_GRAPH` / `_PARMETIS`
+(`:417`, `:599`), both new tests registered (`tstMultiSolve.hpp:1531`,
+`tstTreeBuilder.hpp:1489`). Every **Removes** still holds: `git grep` of
+`m_of_key`, "Rebuild particle_keys", `_key_rank`, `group_by_target_ranked`
+in `src tests examples README.md` is empty; no post-migration `build` in
+`_finish_topology_*` outside `_rekey_migrated`'s fallback; O2's removals are
+undone by its revert, as V1 decided. Conventions are applied the same way
+across tasks: every code commit is `[O1]`, `[O2]`, `[O3-timers]` or `[O3]`
+prefixed, or a `git revert`; `git diff 5c0363b -- src/Canopy_Profiling.hpp` is
+two added lines; no `KOKKOS_ENABLE_` and no history words added in `src`,
+`tests`, `README.md`; `MPI_COMM_WORLD` appears only in the new tests, not in
+`src/`; no `Kokkos::View` added in `src/`. `review_checks.py` over the range:
+5 K4 `deep_copy` candidates, all test setup, and the M3 `MPI_Allgatherv` of a
+host `std::vector` (`Canopy_TreePartitioner.hpp:664`) — all dismissed, as in
+the O1 and O3 reviews. The design doc's "Current state" citations were checked
+against HEAD (`TreeBuilder.hpp:1118`, `:1170-1174`, `:1180-1181`, `:1660`;
+`CommunicationPlan.hpp:1470`; `TreePartitioner.hpp:389`, `:417`, `:474`,
+`:550`, `:599`, `:680`; `maintain_replay.cpp:627`) and match. No prompt file
+`tasks/opt-exact-maintain_*.md` remains. Known risks: R1 did not occur (0
+fallbacks on the gates); R2 did not occur; R3 and R4 are moot with O2
+reverted; R5 occurred as predicted (O3 kept at +3.6 %); R8 closed by V1j; R6
+and R7 remain general cautions for any rerun or merge.
+
+1. [nit] `scripts/tuolumne/run_oem_o2_threads.flux`, `run_oem_o2_fail.flux` —
+   they verified O2, which is reverted. Kept: they are the scripts of the jobs
+   the O2 section's **Jobs:** line cites, their headers name the O2 steps they
+   ran, and they run only existing tests (the failure build is a manual edit,
+   not part of the script), so they do nothing wrong on the current code.
+2. [follow-up] `optimizations.md` holds none of this feature's opportunities.
+   The O3 section's (build `m_by_key` without the $O(n \log n)$ sort; the
+   hash-driven `result` fill and `_cell_owner_map` lookups in the supplier
+   loop) applies to kept code and belongs there; the O2 one is moot. The file
+   is outside this loop's writable paths.
+3. [follow-up] O1 review item 1 stands: `sort_particles_by_leaf`'s size check
+   (`Canopy_TreePartitioner.hpp:1336`) throws only on ranks whose counts differ.
+
+**Affects:** none
