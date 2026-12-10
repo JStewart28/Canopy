@@ -32,7 +32,6 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
-#include <utility>
 #include <vector>
 
 namespace Canopy
@@ -381,22 +380,6 @@ class TreePartitioner
 // Implementation
 // ============================================================================
 
-namespace impl
-{
-// Value paired with key k in sorted_keys (sorted by key, keys distinct), or -1
-// when k is absent.
-inline int
-find_sorted_key( const std::vector<std::pair<MortonKey, int>>& sorted_keys,
-                 MortonKey k )
-{
-    const auto it = std::lower_bound(
-        sorted_keys.begin(), sorted_keys.end(), k,
-        []( const std::pair<MortonKey, int>& e, MortonKey v )
-        { return e.first < v; } );
-    return ( it != sorted_keys.end() && it->first == k ) ? it->second : -1;
-}
-} // namespace impl
-
 template <class MemorySpace, class ExecutionSpace>
 std::unordered_map<MortonKey, int>
 TreePartitioner<MemorySpace, ExecutionSpace>::partition_cells(
@@ -429,15 +412,14 @@ TreePartitioner<MemorySpace, ExecutionSpace>::partition_cells(
                 deepest = std::max( deepest, c.depth );
             }
         }
-        std::vector<MortonKey> shifted( cells.size() ); // indexed like cells
-        for ( int i : vtx )
-            shifted[i] = cells[i].key << ( 3 * ( deepest - cells[i].depth ) );
         std::sort( vtx.begin(), vtx.end(),
                    [&]( int a, int b )
                    {
-                       return shifted[a] != shifted[b]
-                                  ? shifted[a] < shifted[b]
-                                  : cells[a].depth < cells[b].depth;
+                       const MortonKey ka = cells[a].key
+                                            << ( 3 * ( deepest - cells[a].depth ) );
+                       const MortonKey kb = cells[b].key
+                                            << ( 3 * ( deepest - cells[b].depth ) );
+                       return ka != kb ? ka < kb : cells[a].depth < cells[b].depth;
                    } );
         n = static_cast<int>( vtx.size() );
 
@@ -526,12 +508,10 @@ TreePartitioner<MemorySpace, ExecutionSpace>::partition_cells(
                 m_of_gid[g] = m;
             }
         }
-        // (key, m) of every vertex, sorted by key. Keys are distinct (the
-        // sentinel bit encodes the depth), so the order has no ties.
-        std::vector<std::pair<MortonKey, int>> m_by_key( n );
+        std::unordered_map<MortonKey, int> m_of_key;
+        m_of_key.reserve( n );
         for ( int m = 0; m < n; ++m )
-            m_by_key[m] = { cells[vtx[m]].key, m };
-        std::sort( m_by_key.begin(), m_by_key.end() );
+            m_of_key[cells[vtx[m]].key] = m;
 
         // Local rows: parent-child edges between non-shared cells (M2M and L2L
         // traffic), and same-depth face/edge/corner neighbours (near-field and
@@ -547,10 +527,10 @@ TreePartitioner<MemorySpace, ExecutionSpace>::partition_cells(
         vwgt.assign( n_local * ncon, 0 );
         auto add_edge = [&]( MortonKey k, idx_t w )
         {
-            const int m = impl::find_sorted_key( m_by_key, k );
-            if ( m >= 0 )
+            auto it = m_of_key.find( k );
+            if ( it != m_of_key.end() )
             {
-                adjncy.push_back( gid_of_m[m] );
+                adjncy.push_back( gid_of_m[it->second] );
                 adjwgt.push_back( w );
             }
         };
