@@ -529,3 +529,52 @@ its `partition` hashes differ from O0's.
 **Affects:** V1 — `partition_graph` and `partition_parmetis` (level 2) exist
 under `partition`/`repartition`, from `[O3-timers]` (`b378eb4`); a REJECT
 reverts `[O3]` (`56b53aa`) alone and must leave `[O3-timers]` in place.
+
+## O3 review
+
+**Verdict:** Passed
+**Reviewed:** `b378eb4^..39deb12` (code: `b378eb4` `[O3-timers]`, `56b53aa`
+`[O3]`; `db36861` adds the step 4 batch script; `39deb12` is docs only)
+**Evidence:** implementing session's jobs, output read in full. Gate
+`f3qAWUDdyRJ7`, `scripts/tuolumne/run_ctest_opt_exact_maintain.flux o3 'TreePartitioner|MultiSolve|LaplaceSolve'`,
+log `build-tuolumne/canopy-ctest-opt-exact-maintain.f3qAWUDdyRJ7.log`: Flux
+COMPLETED, returncode 0, queue wait under 1 s, run time 5.4 min. Provenance HEAD
+`db36861` (src equal to `56b53aa`; every later commit touches only `tasks/`),
+empty `git status --porcelain -- src examples tests`, all 6 binaries built
+after `56b53aa`. SERIAL `0 tests failed out of 18` (3 stems × np 1-6), HIP
+`0 tests failed out of 12` (3 × np 1-4), both `rc=0`, so every entry that
+passed in O0 for these stems passes; `LaplaceSolve.bitForBitArtifacts` `OK` on
+np 1 and both np 2 ranks. Tagged lines recomputed with
+`build-tuolumne/oem_tagged_compare.sh`: O0 vs O3 on `TreePartitioner` 97 = 97,
+multisets equal; O1 vs O3 on `MultiSolve|LaplaceSolve` 1425 = 1425, multisets
+equal (O1's review accepted its 25 extra lines over O0), so every `partition`
+and `refresh_ownership` hash is unchanged. Failure direction, step 4
+`f3qAPJbtX2By` (`scripts/tuolumne/run_oem_o3_fail.flux`, log
+`build-tuolumne/canopy-oem-o3-fail.f3qAPJbtX2By.log`): COMPLETED, queue wait
+under 1 s, run 3.3 min; provenance prints the one-line neighbour-weight
+`1` → `2` diff on top of `db36861`; recomputed: 47 of O0's 77 np 3 MultiSolve
+`[Canopy diag] partition` lines are absent from the run's 79, as **Met.**
+states. `-Wall -Wextra` lists `build-tuolumne/oem_o3_wextra_{before,after}.txt`:
+the same 4 warnings.
+
+Diff: `src/Canopy_Profiling.hpp` (two added keys) and
+`src/Canopy_TreePartitioner.hpp`, both in **Fill in**, plus the step 4 batch
+script under `scripts/tuolumne/`. `[O3-timers]` read with `git diff -w`: the
+same statements in the same order, locals hoisted before the two brace blocks
+and assigned inside them, the `_comm_size == 1` early return inside the
+`partition_graph` block, `partition_parmetis` spanning `MPI_Comm_split`
+through `MPI_Allgatherv`; no collective moved relative to any branch. `[O3]`:
+`shifted` computed once per vertex and the comparator orders by
+`(shifted, depth)` exactly as before; `m_by_key` holds `(cells[vtx[m]].key, m)`
+sorted, keys distinct, and `impl::find_sorted_key` returns the same `m` that
+`m_of_key.find` did, so edge order and weights are unchanged. **Removes**
+checked: `git grep m_of_key` empty outside `tasks/`; the vertex comparator
+reads only `shifted`. Convention greps against `5c0363b`: no
+`KOKKOS_ENABLE_`/`MPI_COMM_WORLD`/`Kokkos::View` added in `src/`, no history
+words in the O3 diffs, `README.md` untouched, commits prefixed `[O3-timers]`
+and `[O3]` with no mixing, so V1 can revert `56b53aa` alone. `review_checks.py`
+raised one M3 candidate (`MPI_Allgatherv` of `local_parts`), a host
+`std::vector`, dismissed. No prompt file `tasks/opt-exact-maintain_O3.md`
+remains.
+
+**Affects:** none
