@@ -889,3 +889,30 @@ query. Pending: read by `T6`.
 
 **Affects:** T6 reads SHA `c175511`, `/p/lustre5/stewartj/Canopy/opt_ilist-build/runs_c175511`
 and the job log `canopy-opt-profile.f3q9okMa8qDZ.log`; none beyond that.
+
+## T6j review
+
+**Verdict:** Passed
+**Reviewed:** submit task, no code commits; the docs commit `b9aabde` (T6j's
+**Met.**, log section, and two cosmetic doc corrections) and the staged
+directory `/p/lustre5/stewartj/Canopy/opt_ilist-build/stage_c175511`.
+**Evidence:** submit-task evidence, no verification job. `flux jobs` knows
+`f3q9okMa8qDZ`, state `RUN` (submitted 11:04:10, started 11:04:13, so a
+3 s queue wait), on `tuolumne1025`. `stage_c175511/COMMIT` is
+`c17551169a1eca880a82f8a85d3549e84373496e`. The last code commit is
+`802d863`, and `git diff --stat 802d863 c175511` touches only `scripts/` and
+`tasks/` (no `src`, `examples`), so the staged binaries are built from the
+last code commit's sources. `DIRTY` is empty, `build_config.txt` shows
+RelWithDebInfo, profiling ON, level 2. The staged binaries (11:00–11:03) are
+newer than `802d863` (10:09). `run_opt_profile.flux` takes the stage directory
+as `$1`, runs binaries only from `${STAGE}/bin` and echoes `COMMIT`, `DIRTY`,
+the build config and each binary's md5. The job log's provenance block shows
+all of them, and its first launch, `lap_np01`, finished `rc=0`.
+`build-tuolumne/build_T6j.log` holds exactly the two known HIP `-Wpass-failed`
+occupancy notes (`run_m2m_at_depth`, `run_m2l_fallback_at_depth`) and no new
+warning. The doc corrections in `b9aabde` (the run-time estimate and the
+profiling-only Conventions row's grep) are cosmetic and recorded in the T6j
+section. No prompt file `tasks/opt-ilist-build_*.md` remains. Whether the
+suite passes is T6's question.
+
+**Affects:** none
