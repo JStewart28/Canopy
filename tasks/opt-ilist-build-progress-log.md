@@ -580,3 +580,58 @@ np 1). The CSRs, per-pair keys, op tables and total fallback counts matched.
 **Affects:** none. T5 edits stage 4 and the cache only; T6 should read
 `ilist_s3_remap` on profiling builds knowing it includes the three breakdown
 reductions.
+
+## T4 review
+
+**Verdict:** Passed
+**Reviewed:** `134a1c0^..e9943b4` (`134a1c0`, `e9943b4`: `src/Canopy_DownwardSweep.hpp`, `src/Canopy_CartesianTaylorBasis.hpp`, `src/Canopy_LaplaceKernel.hpp`, `src/Canopy_Solver.hpp`, `tests/CanopyTest_MonopoleBasis.hpp`, `tests/tstFarFieldContract.hpp`, `tests/tstDownwardSweep.hpp` (one comment), `README.md`; the following `1b751ad` touches only `tasks/` and the job script)
+**Evidence:** implementing session's job `f3q97fsXS1Lj`, output read —
+`scripts/tuolumne/run_ctest_ilist_T4.flux`, output
+`build-tuolumne/canopy-ctest-ilist-t4.f3q97fsXS1Lj.log`; flux `COMPLETED`,
+return code 0, queue wait 7.9 min (submit 09:36:16, start 09:44:10), run time
+12.4 min. Provenance: echoed HEAD `e9943b4` (last code commit),
+`git status --porcelain -- src tests` printed nothing; every changed source was
+last modified by 09:21:50 and the ten binaries are stamped 09:23–09:36, so
+all were built from the reviewed tree. SERIAL np 1–6 30/30 and HIP np 1–4
+20/20 passed under the anchored five-stem regexes, `rc_serial=0 rc_hip=0`,
+profiling build. Directions: on HIP `DownwardSweepCaching.denseKeyClassify*`
+compares the device dense path against the host hash-map path ("default cap",
+"rebuild on the same table", "count cap") and passed; the failure direction is
+shown live by the earlier job `f3q8tptvheK9` at `134a1c0`, which failed 8 HIP
+tests on exactly those comparisons (the count-cap breakdown counter) before
+`e9943b4`. `LaplaceSolve.bitForBitArtifacts` passed on Serial.
+By reading: the classify kernel reproduces the hash-map branch's arithmetic,
+range guards and slot encoding; slots are written only by `atomic_min` (after
+a plain-load test) during the classify and by per-distinct-slot writes after;
+the scan selects `table( pair_slot( p ) ) == p` in increasing `p`, i.e.
+first-occurrence order, and admission takes the first
+`min( n_distinct, effective_op_cap )`; the per-reason breakdown matches the
+hash-map remap's depth-first classification. Every kernel captures local
+copies only (`[&]` at `:2443` is the nested `TeamThreadRange` lambda inside a
+`KOKKOS_LAMBDA`, by design). Each stage-3 sub-timer ends in a host copy or a
+fence. Per build: four uploads (entry key/depth/offset, pair source key), and
+downloads of the key-outside flag, the distinct prefix and `pair_op_idx`, as
+the design says. The dirty flag is set before the classify and cleared after
+the reset. Timer keys unchanged (`src/Canopy_Profiling.hpp` untouched); the
+diff adds no `KOKKOS_ENABLE_(HIP|CUDA|SYCL)` or `MPI_`. The T3 review's nit 1
+(member comment on the upload) is resolved.
+**Removes:** `git grep` over `src tests README.md` finds no `_s3_key_slots`,
+`_s3_thread_new_slots`, `ilist_s3_classify_dense`, `ilist_s3_remap_dense`,
+`std::atomic` or `#include <atomic>`; `first_seen` is gone; no "Host-only" claim
+remains in the four `canonicalize_key` files. `S3_PER_THREAD_KEYMAP_RESERVE`
+keeps hash-map users. **R8:** SERIAL runtimes are recorded in the T4 section;
+no stem slowed. No prompt file `tasks/opt-ilist-build_T4.md` remains.
+Mechanical checks: one K2 candidate (dismissed above), K4 candidates are the
+designed transfers and capacity-growth mirrors, the S2 candidate is prose.
+
+1. [nit] `src/Canopy_DownwardSweep.hpp:33` — `#include <memory>` has no user in
+   the file now: it came in with `<atomic>` for the removed
+   `std::unique_ptr<std::atomic<int>[]> _s3_key_slots`, and nothing else in the
+   file uses `<memory>`. The T4 log's "`<memory>` stays (other users)" is
+   inaccurate. Rule: stale code made dead by the diff; harmless, and not in
+   **Removes**. Drop it at the next touch of the file's includes.
+2. [nit] `scripts/tuolumne/run_ctest_ilist_T4.flux` landed in the
+   `ilist-build docs:` commit `1b751ad`, as in T2 and T3; not optimization
+   code, so the revert-unit convention is unaffected; accepted.
+
+**Affects:** none
