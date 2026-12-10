@@ -1154,3 +1154,76 @@ prompt file `tasks/opt-ilist-build_*.md` remains.
    to add.
 
 **Affects:** none (T6 is the last task; the sweep reads findings 3 and 4).
+
+## Sweep
+
+**Verdict:** Passed
+**Reviewed:** `de9323c..0171eb7` (parent of T2's `0e34dc4` through C's revert
+`0171eb7`; later commits touch only `tasks/`, README prose and `scripts/`).
+The merge `c9c69b6` brings no `src`, `tests` or `examples` change. Net code
+change: `src/Canopy_DownwardSweep.hpp`, `Canopy_CartesianTaylorBasis.hpp`,
+`Canopy_LaplaceKernel.hpp`, `Canopy_Profiling.hpp` (one comment),
+`Canopy_Solver.hpp` (one comment), `tests/CanopyTest_MonopoleBasis.hpp`,
+`tests/tstDownwardSweep.hpp` (one comment), `tests/tstFarFieldContract.hpp`,
+`README.md`.
+**Evidence:** implementing session's job `f3qA9LWwS2Mm`, output read; it is
+the most recent full-tier run, the five stems at SERIAL np 1–6 and HIP np 1–4
+(`scripts/tuolumne/run_ctest_ilist_T6.flux`, output
+`build-tuolumne/canopy-ctest-ilist-t6.f3qA9LWwS2Mm.log`). Flux `COMPLETED`,
+return code 0, queue wait 0 s, run time 12.4 min. Provenance: echoed HEAD
+`0171eb7`, the last code commit; binaries 11:27–11:46, after the revert. The
+anchored regexes passed SERIAL 30/30 and HIP 20/20, `rc_serial=0 rc_hip=0`, in
+a profiling build. No test changed after T5's revert. The failure directions
+of the tests the Conventions table relies on were shown live earlier: in job
+`f3q8tptvheK9` (T4, 8 HIP `denseKeyClassify`/breakdown failures) and in job
+`f3q9PW4SMcQF` (T5; that retention test went with the C revert).
+
+Whole-feature checks:
+- Mechanical pass (`review_checks.py`) over the range, with every removed or
+  renamed name as `--old-names`. The K2 candidate (`:2442`, the nested
+  `TeamThreadRange` lambda inside a `KOKKOS_LAMBDA`) and the K4 candidates (the
+  designed per-build transfers and the capacity-growth mirrors) are the ones
+  T4 dismissed. S2 is prose. S4 `expect_retained` is the pre-C test field,
+  restored by the revert, as it should be.
+- Cross-task staleness. Every member T3/T4 added is still read
+  (`_s3_entry_key`, `_s3_entry_depth`, `_s3_entry_offset`,
+  `_s3_pair_source_key`, `_s3_entry_target_idx`, `_s3_entry_shared`,
+  `_s3_pair_source`, `_s3_slot_table`, `_s3_pair_slot`, `_s3_distinct`,
+  `_s3_key_outside`, `_s3_pair_op_idx`, `TargetRecord`, `PlanSources`,
+  `CsrTarget`, `grow_view`). T2's `first_seen` count was superseded by T4's
+  `n_distinct` count in the same scope, and `first_seen` is gone. No
+  `TargetEntry`, `pair_target_depth`, `pair_target_is_shared`, `_s3_key_slots`,
+  `_s3_thread_new_slots`, `ilist_s3_classify_dense`, `ilist_s3_remap_dense`,
+  `std::atomic`, `M2LCacheKey`, `_m2l_cache_key` or `_evict_m2l_ops_off_ladder`
+  remains in `src`/`tests`/README. No "Host-only" claim about
+  `canonicalize_key` remains. The one "Host-only" hit (`:1467`, `shared_slot`)
+  predates this design.
+- Consistency. Timer keys are unchanged since `5c0363b` (one comment
+  rewritten). The diff adds no `KOKKOS_ENABLE_(HIP|CUDA|SYCL)`, `MPI_` or
+  history wording. Every `"ilist_s3_*"` View label follows one scheme. The
+  demanded-key `std::unordered_set<M2LKey` is in the hash-map branch only. The
+  revert-unit prefixes held, which let C be reverted alone, cleanly. The job
+  scripts went into the docs commits in every task, as accepted in each review.
+- The doc. Current state still described C (T6 review follow-up 3) and had stale
+  stage-5 text from before T3. Corrected (below). Each Known risk now carries
+  its closing status. No prompt file `tasks/opt-ilist-build_*.md` remains.
+
+Doc changes applied through `design-doc-writer` (cosmetic, describing the
+code as it is): Status COMPLETE; the Current state bullets on stage 4, on
+`set_root_half_width` (clears the cache for a `key_needs_level` basis), on
+stage 5 (`_s3_entry_shared`, pair ranges), and the demanded-count line
+references; R1–R10 each marked closed by a task or open (R8, R10); T6
+**Met.** loses "again".
+
+1. [follow-up] The teardown segfault after `### CANOPY_SCALING done` in the
+   four 16-rank configs (T1 observation, T1 review finding 1) is not in README
+   "Known Issues". It predates this design (baseline `5c0363b` shows it). For
+   the user.
+2. [follow-up] The remaining host cost of the build after B (stage 1
+   collection 40 %, stage 5 CSR build 28 %, fallback table 11 %; log `## T6`)
+   is not in the repository's optimizations file, which is outside this loop's
+   writable paths. For the user to add.
+3. [nit] `README.md:646-648` "cross no octave with quantization on" (T6 review
+   nit 1) stands; accepted.
+
+**Affects:** none

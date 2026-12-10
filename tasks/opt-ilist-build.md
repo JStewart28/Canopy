@@ -1,6 +1,6 @@
 # Interaction-list build: device-side pair classification and the M2L operator cache
 
-**Status:** NOT STARTED
+**Status:** COMPLETE
 
 ## Problem
 
@@ -286,7 +286,7 @@ These designs run concurrently in other clones; expect merge conflicts here:
   (`src/Canopy_Profiling.hpp:137-158`, table `:350-366`). The hash-map branch
   (`:1951-2328`) runs on `DefaultHostExecutionSpace` threads. The dense
   branch (`:2330-2647`) runs in the sweep's `execution_space` against
-  `_s3_slot_table`, a `memory_space` View (`:855-869`) whose empty value is
+  `_s3_slot_table`, a `memory_space` View (`:854-868`) whose empty value is
   `INT_MAX`; a slot holds the smallest pair index that saw it during the
   classify, and the global op index or −1 from the remap's first kernel until
   its reset kernel. A `CANOPY_ENABLE_DEBUG` side-by-side FP check exists in
@@ -294,35 +294,28 @@ These designs run concurrently in other clones; expect merge conflicts here:
 - The demanded-key set is built in the hash-map merge only (`:2190-2214`);
   the dense merge reads the count off the distinct list's length
   (`:2545-2560`).
-  `M2L_DEMAND_COUNT_CAP` is $2^{20}$ (`:686-696`). Members
+  `M2L_DEMAND_COUNT_CAP` is $2^{20}$ (`:702`). Members
   `_m2l_demanded_op_count` (−1 outside profiling) and `_m2l_demand_saturated`
-  are at `:887-906`; accessors at `:1308-1332`.
-- Stage 4 (`:2859-3068`): `unit_w` is computed once, before 4a, whenever
-  `n_unique_ops > 0` (`:2898-2911`). The cache index is
-  `std::unordered_map<M2LCacheKey, int, M2LCacheKeyHash>` (`:894`), where
-  `M2LCacheKey{ unit_w_bits, dd, ii, jj, kk }` carries the bits of
-  `unit_w[max_d]` for a `key_needs_level` basis and 0 otherwise (`:775-827`);
-  `ops`, `_m2l_realized_keys` and the table stay `M2LKey`, converted by
-  `_m2l_cache_key( key, unit_w )`. 4a collects the missing cache keys
-  (deduplicated, `:2921-2935`) and builds them; 4b gathers the table by
-  `_m2l_op_cache_index.at( _m2l_cache_key( ops[i], unit_w ) )` (`:3013-3014`
-  device path, `:3051-3052` host path). The overflow rule clears and refills
-  when the cache cannot take the missing keys (`:2938-2947`). The
-  `ilist_s4_op_table_build` scope exists only when keys are missing.
-- `set_root_half_width` (`:492-545`) returns early on an unchanged value; on a
-  change, for a `key_needs_level` basis, it calls
-  `_evict_m2l_ops_off_ladder( w_root )` (`:1249-1332`), which keeps a column
-  iff its width's `std::frexp` mantissa equals `w_root`'s and the width is at
-  most `w_root`, compacting the survivors into a fresh host cache and marking
-  the device copy for re-upload, and marks the list dirty. A level-blind basis
-  is untouched. `Solver::_push_root_half_width`
-  (`src/Canopy_Solver.hpp:1175-1194`) calls it before every
-  `_downward.setup()`.
-- Stage 5 (`:2794-3030`) partitions targets by the shared flag read from
-  `pair_target_is_shared[begin]`, sorts each partition by (depth,
-  `target_idx`), gathers the CSRs from `pair_source`/`pair_op_idx`, builds
-  the fallback tables from `pair_op_idx`, `pair_target_depth`,
-  `pair_target`, and uploads eight CSR arrays.
+  are at `:944-951`; accessors at `:1371-1377`.
+- Stage 4 (`:2706-2895`): the cache index is
+  `std::unordered_map<M2LKey, int, M2LKeyHash>` (`:829`), keyed on the
+  canonical `M2LKey`, level included for a `key_needs_level` basis. 4a
+  collects the keys of `ops` the cache lacks and builds them; `unit_w` is
+  computed inside the `ilist_s4_op_table_build` scope, which opens only when
+  keys are missing (`:2772-2785`). 4b gathers the table by
+  `_m2l_op_cache_index.at( ops[i] )`. The overflow rule clears and refills
+  when the cache cannot take the missing keys (`:2755-2766`).
+- `set_root_half_width` (`:489-537`) returns early on an unchanged value; on a
+  change, for a `key_needs_level` basis, it calls `clear_m2l_op_cache()` and
+  marks the list dirty. A level-blind basis is untouched.
+  `Solver::_push_root_half_width` (`src/Canopy_Solver.hpp:1170-1195`) calls
+  it before every `_downward.setup()`. Keying the cache on the physical width
+  (C) measured −2.7 % on its metric and is not in the code (log `## T6`).
+- Stage 5 (`:2898-3101`) partitions targets by `_s3_entry_shared`, sorts
+  each partition by (depth, `target_idx`), gathers the CSRs from each
+  target's pair range of `_s3_pair_source` and `pair_op_idx`, builds the
+  fallback tables by walking targets with `entry_depth` and
+  `entry_target_idx`, and uploads eight CSR arrays.
 - The opt-profile scripts exist in the main checkout's working tree
   (`/g/g20/stewartj/research-bridges/canopy-dev/Canopy/scripts/tuolumne/opt_profile/`)
   and may be absent from this design's clone.
@@ -744,7 +737,7 @@ A `lap_*,ct_*:warmB:ilist_s3_instrumentation` +99.9 % KEEP, B
 no confounding subtraction. Seven `drv_call_wall` rows are at or below −5 %;
 each traces to comm-plan construction, M2L/M2M allreduces or sweep setup,
 none in A's or B's code (progress log `## T6`). C reverted as `0171eb7`
-(`set_root_half_width` calls `clear_m2l_op_cache()` again); A's and B's
+(`set_root_half_width` calls `clear_m2l_op_cache()`); A's and B's
 README entries deleted, both C entries keep their text plus one measured
 sentence citing `f3q9okMa8qDZ`. The ten targets rebuilt with only the 8
 baseline HIP `-Wpass-failed` notes; `run_ctest_ilist_T6.flux` job
@@ -759,51 +752,63 @@ on HIP while the merge and remap are small. Distinguish from transfer cost
 (**R3**) by timing the kernel alone between fences in a local run. Mitigation:
 the load-before-`atomic_min` test already skips the atomic for any pair later
 than the slot's holder; beyond that, a team-local pre-reduction of the
-minimum pair index per slot.
+minimum pair index per slot. **Closed by T6:** not seen; the device classify
+is 0.8–1.1 ms per config at warmB against 1.0–1.4 s on host.
 
 **R2 — First-occurrence order lost.** A compaction or remap error that keeps
 the key set but changes admission order presents as
 `denseKeyClassify` passing its "default cap" stage and failing "count cap",
 and as `LaplaceSolve.bitForBitArtifacts` hash mismatches. A wrong key
-presents as failures in every stage. Do not loosen either test.
+presents as failures in every stage. Do not loosen either test. **Closed by T4:** both tests pass on SERIAL and
+HIP; the count-cap stage caught a breakdown defect in `134a1c0`.
 
 **R3 — Transfers or stage 1 dominate after B.** Presents as
 `ilist_s3_classify_pairs` dropping but `dn_build_ilist` not, with
 `ilist_s1_collect_entries` or the classify-shard upload growing. T1 step 4
 gives the expected size; if exceeded, record it and the T6 numbers before
 proposing stage-5 or stage-1 work as a new Future Optimizations entry (asking
-first, per CLAUDE.md).
+first, per CLAUDE.md). **Closed by T6:** not seen; stages 1 and 5 and the
+upload all fell. Stage 1 (40 %) and stage 5's CSR build (28 %) are the
+build's remaining host cost.
 
 **R4 — Stale slot table after an exception.** A throw between the classify
 and the reset leaves claimed slots. Presents as wrong op indices on the next
 build (hash mismatches, `denseKeyClassify` "rebuild on the same table"). The
-dirty flag re-fills the table at the next build start.
+dirty flag re-fills the table at the next build start. **Closed by T4:**
+`_s3_slot_table_dirty` is set before the classify and cleared after the reset.
 
 **R5 — A column reused at the wrong width.** Presents as a plausible but
 wrong field: direct-sum comparisons drifting rather than failing hard. The
 bitwise op-table comparison against a fresh sweep (`memcmp`) separates this
 from a tolerance problem: any nonzero mismatch count is this defect.
+**Closed by T6:** C is not in the code, so the cache never holds a column
+across a width change.
 
 **R6 — C predicted REJECT.** The suite exercises no width recurrence
 (Approach, Measurement). A REJECT for C is the expected outcome and is not a
-defect; T6 reverts it and records the figure.
+defect; T6 reverts it and records the figure. **Closed by T6:** REJECT at
+−2.7 %, reverted as `0171eb7`.
 
 **R7 — Revert interactions.** B is built on A's dense-merge change; reverting
 A alone after B fails to apply cleanly. If A is rejected while B is kept,
 restore the set by hand in B's merge, as its own `ilist-build A:` commit.
 Sibling merges may conflict in stage 5 (opt-admissible-maintain) and in the
-basis headers (opt-basis-math).
+basis headers (opt-basis-math). **Closed by T6:** A and B kept, C reverted
+cleanly; the sibling-merge conflicts remain for whoever merges.
 
 **R8 — Host backends run the dense classify on the sweep's execution space.**
 A `Kokkos::Serial` sweep loses the host-thread parallelism of the hash-free
 classify. Presents as slower SERIAL test runtimes, not as failures; the suite
-does not measure it. Record the SERIAL stems' runtimes in T4's log section.
+does not measure it. Record the SERIAL stems' runtimes in T4's log section. **Open:** no SERIAL
+stem slowed at test scale (log `## T4`); the suite does not measure a host
+backend at production sizes.
 
 **R9 — Metric confounding.** See Approach, Confounding. Presents as B's
 improvement differing from the sum of its stage-timer changes by about A's and
-C's savings.
+C's savings. **Closed by T6:** B's +87.2 % is far from the threshold, so no
+subtraction was needed.
 
 **R10 — Device memory.** About 16 B/pair of persistent scratch on device
 (slot, source key, op index), plus the 3–4 M-entry slot table. At $5\times10^7$
 pairs per rank that is under 1 GB; presents as an allocation failure only far
-above the suite's sizes.
+above the suite's sizes. **Open:** not exercised beyond the suite's sizes.
