@@ -58,7 +58,7 @@ design names the flags.
 
 The job's own log goes to `/p/lustre5/stewartj/Canopy/opt_logs/`. Its last
 line is `### suite status=0` when every launch reached its done marker.
-Multi-node launches segfault at exit after finishing (README Known Issues);
+Multi-node launches segfault at exit after finishing (Known_issues.md);
 the suite judges a launch by its done marker, not by its exit code.
 
 ## Comparing

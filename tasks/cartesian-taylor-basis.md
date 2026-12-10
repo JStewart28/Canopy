@@ -102,7 +102,7 @@ nothing recombines them inside Canopy.
 - Repairing `tests/tstLaplaceKernel.hpp` or `Canopy_Test_P2P_*`, which do not
   compile; the `regression` suite's pre-existing failures and its intermittent
   np=3 hang; the partitioner's run-to-run non-determinism. All four are recorded
-  in `README.md` "Known Issues".
+  in `Known_issues.md`.
 - The per-source-cell storage gap in the M2L three-stage split: `m2l_pre_cell` is
   handed team scratch, which is per-target, so once-per-source-cell work that
   outlives the team has nowhere to live. **This basis has no per-source work to

@@ -265,7 +265,7 @@ does inside. No sibling is expected to touch `derivative_ladder`, `Ynm` or
 - `scripts/tuolumne/run_laplace_solve_regenerate.flux` and every existing
   `run_ctest_*.flux` hardcode the main checkout's paths, so none runs against
   the clone as written.
-- Known pre-existing defects that touch the gate stems (README Known Issues):
+- Known pre-existing defects that touch the gate stems (Known_issues.md):
   HIP solves are not bit-reproducible, so `LaplaceSolve.bitForBitArtifacts` is
   SERIAL np 1–2 only; `DownwardSweep.testIdempotentExecution` cannot fail on
   SERIAL; `SingleSolve` fails at np 4 and is not in any gate here.

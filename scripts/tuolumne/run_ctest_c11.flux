@@ -20,7 +20,7 @@
 #                     against whatever tests/data/laplace_solve_P6.txt holds.
 #   gate <backend>    serial: LaplaceKernel; LaplaceSolve, MultiSolve,
 #                     DownwardSweep np 1-6; SingleSolve np 1,2,3,5,6 last
-#                     (README Known Issues: its state can poison a later test).
+#                     (Known_issues.md: its state can poison a later test).
 #                     hip: LaplaceSolve, MultiSolve, DownwardSweep np 1-4.
 #
 #   jobid=$(flux batch scripts/tuolumne/run_ctest_c11.flux gate serial)

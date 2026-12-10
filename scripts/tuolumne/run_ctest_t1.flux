@@ -18,7 +18,7 @@
 #
 # KNOWN PRE-EXISTING FAILURE: six MultiSolve tests fail the 1e-8 multi-step
 # position/velocity check at every rank count, with errors of 3e-7 to 9e-6.
-# See README "Known Issues"; it predates this work and T1 does not touch that
+# See Known_issues.md; it predates this work and T1 does not touch that
 # bound. The DownwardSweep arm is the one T1 adds to.
 #
 #   jobid=$(flux batch scripts/tuolumne/run_ctest_t1_step1.flux)
@@ -57,7 +57,7 @@ cd ${CANOPY_BUILD}
 # DownwardSweep first, MultiSolve second, and --timeout 300 on both. Not a
 # narrowing of the criterion -- the same two stems at the same ranks 1-6 --
 # but MultiSolve_np_3 hangs intermittently until the scheduler wall kills it
-# (README "Known Issues"), and in one allocation an unbounded hang there takes
+# (Known_issues.md), and in one allocation an unbounded hang there takes
 # the DownwardSweep results with it. 300 s is ~20x the slowest rank count's
 # observed runtime, so it bounds a hang without failing a slow pass.
 # DownwardSweep TWICE, back to back: the tree and partition path is

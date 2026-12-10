@@ -2803,7 +2803,7 @@ TEST( SolveFusedM2L, sweepConvergence )
 // zero-init still works correctly -- a defect of that kind shows up as an
 // O(1) change. Agreement is to a tolerance, not bit-identity: a device
 // backend accumulates in a run-dependent order, so on HIP the solves differ
-// in round-off (README "Known Issues", HIP bit-reproducibility).
+// in round-off (Known_issues.md, HIP bit-reproducibility).
 //---------------------------------------------------------------------------//
 TEST( SolveFusedM2L, multipleSolvesIdempotent )
 {
@@ -2936,7 +2936,7 @@ TEST( SolveFusedM2L, multipleSolvesIdempotent )
 // ~0.277 at np 2 (0.339 at np 3) against its own 5.0e-2 budget -- 5.5x over,
 // not marginal, and identical to FP32 noise on Tuolumne and Dane. That
 // magnitude and its rank-count dependence point at a multi-rank FP32
-// accumulation defect in the fused-M2L solve, which README.md "Known Issues"
+// accumulation defect in the fused-M2L solve, which Known_issues.md
 // ("SolveFusedM2L.FP32_smokeTest is disabled ...") carries.
 //
 // DO NOT re-enable by widening the 5.0e-2 budget: a widened budget retires

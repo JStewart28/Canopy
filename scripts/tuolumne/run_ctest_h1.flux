@@ -16,7 +16,7 @@
 # 2. Up to 20 runs of MultiSolve np 3 under the watchdog, stopping at the first
 #    run the watchdog cancels. A run counts as a hang only when the watchdog
 #    cancelled it: the six MultiSolve sites fail the pre-existing 1e-8 check
-#    (README "Known Issues"), so ctest's exit code is non-zero either way.
+#    (Known_issues.md), so ctest's exit code is non-zero either way.
 #
 #   jobid=$(flux batch scripts/tuolumne/run_ctest_h1.flux)
 #   flux job status "$jobid"; echo "status rc=$?"

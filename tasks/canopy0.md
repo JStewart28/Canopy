@@ -566,7 +566,7 @@ time, though C11 is worth doing *before* C1's scan is interpreted.
 | Failure behavior | a violated precondition throws (`std::runtime_error`, as `src/Canopy_TreeBuilder.hpp:251-256`); never return a truncated or best-effort field |
 | Comments | state units, sign convention, and which side of a difference is which, on the declaration; the sign of the gradient output is the single most misread thing in this API |
 | Provenance | cite the paper, section or upstream code any new operator is derived from, on the routine |
-| Test tier | new correctness tests are `regression` and must pass at ranks 1–6; a test that cannot yet pass at all six is `unit` **and** its exclusion is recorded in `README.md` "Known Issues" with the rank counts that fail |
+| Test tier | new correctness tests are `regression` and must pass at ranks 1–6; a test that cannot yet pass at all six is `unit` **and** its exclusion is recorded in `Known_issues.md` with the rank counts that fail |
 | Accuracy claims | every stated tolerance names the distribution, the rank counts, `P_ORDER`, `ncrit`, `max_depth`, `mac_theta` and the softening it was measured at. A tolerance without that list is not a claim |
 
 ### Deliberate deviations
@@ -578,7 +578,7 @@ time, though C11 is worth doing *before* C1's scan is interpreted.
   mode would reach the same $\sim\!10^{-3}$ at $O(N\log N)$ instead of $O(N)$.
 - **No task makes HIP solves bitwise reproducible.** The partition is already
   deterministic (F3(c)); the remaining HIP spread comes from device reduction
-  order, which is recorded in `README.md` Known Issues and is not specific to
+  order, which is recorded in `Known_issues.md` and is not specific to
   this consumer. C4 states the guarantee per backend instead.
 - **The consumer's configuration surface is fixed and cannot absorb these
   gaps.** No task below may be closed by asking the consumer to add a knob.
@@ -1033,8 +1033,8 @@ that scan has two error sources to separate rather than three.
 header comment `:1313-1337`); `tests/tstLaplaceKernel.hpp`;
 `tests/data/laplace_solve_P6.txt`; the cross-reference comment at
 `src/Canopy_CartesianTaylorBasis.hpp:1463-1466`, which cites the
-finite difference by line; `README.md` (Known Issues, and any stated accuracy
-that changes).
+finite difference by line; `Known_issues.md`, and `README.md` (any stated
+accuracy that changes).
 
 **Reference:** `src/Canopy_LaplaceKernel.hpp:1388-1418` — the six-point central
 difference at $h = 10^{-5} w_{\rm self}$, its in-code
@@ -1048,7 +1048,7 @@ gradient and is the precedent for how the declaration states it.
 `tests/tstLaplaceKernel.hpp` does not compile: it calls `p2m_contribution`,
 `m2m_translate`, `m2l_translate`, `l2l_translate` and `l2p_evaluate` with
 argument lists that no longer match their declarations — e.g. `testL2PGradient`
-(`:795`) omits `w_self` — 35 errors, recorded in `README.md` Known Issues under
+(`:795`) omits `w_self` — 35 errors, recorded in `Known_issues.md` under
 "Two `unit` test targets do not compile".
 
 `tests/tstLaplaceSolve.hpp` drives a frozen configuration for 12 timesteps whose

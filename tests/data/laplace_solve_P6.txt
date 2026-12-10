@@ -25,8 +25,8 @@
 #
 # Only three bit-for-bit records are held — (nprocs, rank) of (1,0), (2,0)
 # and (2,1). The np 3-6 gate is cross-rank agreement against the np=1 `field`
-# record, plus the direct sum; the bitwise gate stays at np 1-2 (README
-# "Known Issues", the cell partition's reproducibility). The `field` record is np=1 only: that run is bit-reproducible,
+# record, plus the direct sum; the bitwise gate stays at np 1-2 (
+# Known_issues.md, the cell partition's reproducibility). The `field` record is np=1 only: that run is bit-reproducible,
 # which is what makes committing its output meaningful. The last-step
 # positions are NOT bit-identical across rank counts, which is why the drift
 # check hashes the INITIAL set instead.

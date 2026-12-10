@@ -57,7 +57,7 @@ more steeply than the floor ratio. The per-site figures are in
 
 **Out of scope.**
 - `SolveFusedM2L.FP32_smokeTest` (disabled; its own README entry).
-- The `SingleSolve`-coupled np-3 deadlock. README "Known Issues" records it as
+- The `SingleSolve`-coupled np-3 deadlock. Known_issues.md records it as
   occurring only when `SingleSolve` shares the ctest process. Every task here
   runs `MultiSolve` alone.
 - Pursuing partition determinism. H2 records whether the partition
@@ -145,7 +145,7 @@ ejected particle (mechanisms a and c) and says nothing about (b).
 | Batch preamble | copied verbatim from `scripts/tuolumne/run_ctest_v1.flux:40-65`, plus `flux_watchdog.sh` | Includes the static-TLS workaround, without which every binary aborts before `main`. Walltime option is `--time-limit` (≤ 60 min on pdebug); `--flags=waitable` is rejected; wait with `flux job status <id>`. |
 | Provenance | every job echoes `spack env status`, `CC --version`, commit SHA, `git status --porcelain`, submit command and the build's `Canopy_ENABLE_PROFILING` from `CMakeCache.txt` | A number with no provenance cannot be re-derived. |
 | Build directory | `build-tuolumne/` (profiling ON) for both backends; check the cache, not the script | A profiling-OFF build reads `-1` from every per-reason counter, indistinguishable from a reading. |
-| Determinism | report per `(nprocs, rank)` and per backend from **two** runs, and state whether they agree | The partition is nondeterministic at np >= 3 on a HIP node (README "Known Issues"); on the host node it reproduces (H2). Device reductions can also reorder floating-point sums run to run, so a HIP figure is never assumed bit-stable until H0c measures it. |
+| Determinism | report per `(nprocs, rank)` and per backend from **two** runs, and state whether they agree | The partition is nondeterministic at np >= 3 on a HIP node (Known_issues.md); on the host node it reproduces (H2). Device reductions can also reorder floating-point sums run to run, so a HIP figure is never assumed bit-stable until H0c measures it. |
 | Failure behavior | a violated precondition throws or aborts with a message naming it; never a silent repair, a retry, or a longer timeout | A hang "fixed" by retrying is still present. |
 | Formatting | never run clang-format | `CLAUDE.md`. |
 | Comments | units, signs and ranges on every declaration added | Probe quantities are relative or absolute depending on normalization. Say which. |
@@ -374,7 +374,7 @@ one `default` row per `(stem, np)` from the three completed passes. Job
 
 **Depends on:** H0a **DONE**, H0b **DONE**.
 **Fill in:** new `scripts/tuolumne/run_ctest_h0.flux`, which sources the
-watchdog; README "Known Issues", one entry per HIP target that does not compile
+watchdog; Known_issues.md, one entry per HIP target that does not compile
 or fails a case its SERIAL twin passes.
 **Reference:** `scripts/tuolumne/run_ctest_h1.flux` for the watchdog self-test
 and the batch preamble.
@@ -398,8 +398,8 @@ and the batch preamble.
 
 **Exit criterion:** the `run_ctest_h0.flux` log(s) show H0b's self-test
 passing and an outcome for every `(stem, np)` named in step 1, with every
-over-budget entry stacked on all its ranks. The log has the table and the `MultiSolve` two-pass comparison. README
-"Known Issues" has an entry for each HIP-only compile failure, case failure or
+over-budget entry stacked on all its ranks. The log has the table and the `MultiSolve` two-pass comparison. `Known_issues.md`
+has an entry for each HIP-only compile failure, case failure or
 over-budget entry.
 The log's **Affects** line names every task whose HIP arm a recorded failure
 blocks.
@@ -416,7 +416,7 @@ only on the HIP calls. Four entries went over budget:
   the sub-job inactive and no process left to stack.
 
 The log has the table and the `MultiSolve` two-pass comparison, which differs
-at every np. README "Known Issues" records the Zoltan2-on-HIP stall, the
+at every np. Known_issues.md records the Zoltan2-on-HIP stall, the
 `UpwardSweep` HIP idempotence failures, the `LaplaceSolve` HIP bit-level
 failures, and a SERIAL `UpwardSweep` failure found on the way.
 
@@ -426,7 +426,7 @@ failures, and a SERIAL `UpwardSweep` failure found on the way.
 **Fill in:** new `scripts/tuolumne/flux_watchdog.sh`;
 `scripts/tuolumne/run_ctest_v1.flux` (replace its inline loop at `:69-90` and
 `:107` with the sourced helper); new `scripts/tuolumne/run_ctest_h1.flux`;
-README "Known Issues", the np-3 hang entry.
+Known_issues.md, the np-3 hang entry.
 **Reference:** the inline loop at `scripts/tuolumne/run_ctest_v1.flux:69-90`.
 **Do:**
 1. Write `flux_watchdog.sh`. Every 15 s it lists running sub-jobs of the
@@ -487,7 +487,7 @@ partitioner arm follows them.
 **Fill in:** `src/Canopy_TreePartitioner.hpp`: the Zoltan2 adapter type at
 `:367`. New `scripts/tuolumne/run_ctest_h2.flux`, which sources the
 watchdog and runs against `build-tuolumne/`.
-README "Known Issues": remove the np-3 hang entry when fixed, and add an entry
+Known_issues.md: remove the np-3 hang entry when fixed, and add an entry
 for Zoltan2 still running on HIP under a HIP `ExecutionSpace`.
 **Reference:** the collectives on the rebuild path. These are the bounding-box
 `MPI_Allreduce`s (`src/Canopy_TreeBuilder.hpp:345-346`), the per-depth count
@@ -508,7 +508,7 @@ Tpetra for Serial and OpenMP nodes too (`HAVE_TPETRA_INST_SERIAL`,
    `Tpetra::KokkosCompat::KokkosDeviceWrapperNode<ExecutionSpace>`, so Zoltan2
    runs where the partitioner runs. `static_assert` that the node's execution
    space equals `ExecutionSpace`. A HIP `ExecutionSpace` still runs Zoltan2 on
-   HIP. That case is out of scope and goes in README "Known Issues".
+   HIP. That case is out of scope and goes in Known_issues.md.
 2. The stacks did not show these alternatives. Fall back to them only if the
    leading candidate fails its exit criterion:
    - **Ranks in different collectives, or one collective with different
@@ -565,7 +565,7 @@ before any change.
 - `docs/design.md`, "Load Balancing": rewrite it for the graph partition. It is
   the authoritative record of this interface.
 - Tests: see step 6.
-- README "Known Issues": the entries "Zoltan2 runs on HIP when the solver's
+- Known_issues.md: the entries "Zoltan2 runs on HIP when the solver's
   `ExecutionSpace` is HIP" and "The leaf partition is not reproducible
   run-to-run above two ranks". Remove the first; rewrite the second from step 7's
   measurement.
@@ -661,7 +661,7 @@ baseline in step 6.
   15 `canopy_ctest '^Canopy_Test_MultiSolve_MPI_SERIAL_np_3$'` runs. Stems
   `TreePartitioner`, `CommunicationPlan`, `UpwardSweep`, `DownwardSweep`,
   `LaplaceSolve` and `MultiSolve` pass through `canopy_ctest` at SERIAL np 1-6
-  and HIP np 1-4. `MultiSolve` carries only the failures README "Known Issues"
+  and HIP np 1-4. `MultiSolve` carries only the failures Known_issues.md
   already records. `nm -C` on every `*_MPI_HIP` binary shows no `AlgMJ` and no
   `KokkosDeviceWrapperNode<Kokkos::HIP` partitioner symbol.
 - **Checked:** the pre-change HIP stall is H0c's record (H1, **Met.**), and
@@ -803,8 +803,8 @@ error from at most `4.73e-8` to at most `6.78e-6`.
 **Depends on:** E1 **DONE**.
 **Fill in:** under (a), `tasks/tree-opt.md` V1 step 1, the derivation
 paragraph, and `tree-opt-progress-log.md`, with no `src/` and no bound change.
-Under (b) or (c), the `src/` path E1 names. Both branches update README
-"Known Issues", the `1e-8` entry.
+Under (b) or (c), the `src/` path E1 names. Both branches update
+`Known_issues.md`, the `1e-8` entry.
 **Reference:** E1's log section.
 **Do:**
 - **(a) amplification.** The far field is correct. Rewrite V1's derivation so
@@ -878,7 +878,7 @@ compares hashes against `tests/data`, and device reductions sum in a different
 order. Or it may fail through a HIP-only defect. Presentation: a task's HIP arm
 fails on a case its change does not touch. Distinguishing measurement: H0c's
 table, taken before any change. A failure that H0c recorded is carried and named
-in README "Known Issues", not attributed to the task that ran into it. A failure
+in Known_issues.md, not attributed to the task that ran into it. A failure
 that H0c did not record belongs to the change.
 
 **R7 — The test trees are too small to balance.** `MultiSolve` runs 11-268

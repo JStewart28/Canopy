@@ -34,7 +34,7 @@ The failures, measured in `fix-hang-rebalance` H0b and H0c (flux jobs
   H2's partitioner arm checks it.
 - `UpwardSweep`'s `extra_s` budget allowance is gone from
   `scripts/tuolumne/serial_runtimes.tsv`.
-- README "Known Issues" no longer lists the `UpwardSweep` and `LaplaceSolve`
+- Known_issues.md no longer lists the `UpwardSweep` and `LaplaceSolve`
   entries this document resolves.
 
 **Out of scope.**
@@ -104,7 +104,7 @@ carried, for H2's partitioner arm to check; (c) find and fix.
 | Tolerances | never widened to make a case pass; a new tolerance is measured first, and the measurement goes in the log with the margin it leaves | The `tstLaplaceSolve.hpp` rule (`:168-174`). |
 | `src/` | unchanged, except by F4 under mechanism (c) | Every other failure is in a test. |
 | Temporary instrumentation | F4's diagnostics live in the working tree only. The log records their diff, and `git status` shows them gone before the commit. | The precedent in `abstract-solver-backend-progress-log.md:505-508`. |
-| README | each task removes or rewrites the README "Known Issues" entry it resolves, in the same commit | `CLAUDE.md`. |
+| README | each task removes or rewrites the Known_issues.md entry it resolves, in the same commit | `CLAUDE.md`. |
 | Formatting and comments | never clang-format; comments state units and the normalization (absolute, relative, field-scale) of every tolerance | `CLAUDE.md`. |
 
 ### Deliberate deviations
@@ -178,7 +178,7 @@ signature, or reopening a question this document treats as settled.
   half-width of the `ROOT_KEY` entry of `builder.cells()` and fails the test
   with `ASSERT` if there is none.
 - The doc comment at `:122-137`, so it names the normalization.
-- README "Known Issues", the entry "`UpwardSweep`'s root-multipole checks fail
+- Known_issues.md, the entry "`UpwardSweep`'s root-multipole checks fail
   at every rank count": remove it.
 
 **Reference:** `p2m_contribution` (`src/Canopy_LaplaceKernel.hpp:399-433`),
@@ -216,7 +216,7 @@ runs the whole stem).
   doc comment (`:323-334`).
 - `scripts/tuolumne/serial_runtimes.tsv`: clear `extra_s` and `extra_reason` on
   the `UpwardSweep` np 1-4 rows.
-- README "Known Issues", the entry "`UpwardSweep`'s idempotence checks fail on
+- Known_issues.md, the entry "`UpwardSweep`'s idempotence checks fail on
   HIP, and their output overruns the budget": remove it.
 
 **Reference:** the field-scale rule in `field_scales`
@@ -267,7 +267,7 @@ had aliased `sweep.multipoles()` (log, section F2).
   `Kokkos::Serial`, naming the backend and that the reference data is
   SERIAL-generated.
 - The file header's gate table (`:20-26`).
-- README "Known Issues", the `bitForBitArtifacts` bullet of "`LaplaceSolve`
+- Known_issues.md, the `bitForBitArtifacts` bullet of "`LaplaceSolve`
   fails two bit-level checks on HIP": remove it, and keep the
   `crossRankAgreement` bullet for F4.
 
@@ -293,7 +293,7 @@ was restored with `git checkout`. In the same pass run, HIP np 2
 **Depends on:** F3 (its criterion runs the whole `LaplaceSolve` stem).
 
 **Fill in:** depends on the classification.
-- Every branch: README "Known Issues", the remaining `crossRankAgreement`
+- Every branch: Known_issues.md, the remaining `crossRankAgreement`
   bullet.
 - Mechanism (b): the `fix-hang-rebalance-progress-log.md` H2 note below.
 - Mechanism (c): the `src/` path the measurement names.

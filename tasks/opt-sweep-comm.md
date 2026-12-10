@@ -306,8 +306,8 @@ Keep every diff inside the functions named in each task's **Fill in**.
   `CartesianTaylorSolve` and `MultiSolve`. All are `MPI` stems: SERIAL
   registers np 1–6 and HIP np 1–4 (`run_cmake_tuolumne.sh`).
   `DownwardSweep.testIdempotentExecution`'s locals half is vacuous on SERIAL
-  (README Known Issues), so do not rely on it. `SingleSolve` and `P2P` are
-  excluded (README Known Issues).
+  (Known_issues.md), so do not rely on it. `SingleSolve` and `P2P` are
+  excluded (Known_issues.md).
 - ctest on Tuolumne runs inside a flux batch script, as
   `$MAIN/scripts/tuolumne/run_ctest_cheap_sweep.flux` does: SERIAL first, then
   HIP with the GPU-aware MPICH variables exported, copying
@@ -784,9 +784,9 @@ order that pack and unpack rely on (`:664-680`).
 **R5 — Pre-existing test failures.**
 - *What goes wrong:* a gate stem fails for a reason the change did not
   introduce.
-- *What to do:* check README Known Issues. Rebuild that target at `5c0363b`
+- *What to do:* check Known_issues.md. Rebuild that target at `5c0363b`
   in a separate build directory and rerun the failing ctest entry. Record it
-  in Known Issues if it reproduces there. Do not loosen a tolerance.
+  in `Known_issues.md` if it reproduces there. Do not loosen a tolerance.
 
 **R6 — Baseline not finished when T3 runs.**
 - *How it presents:* `compare` exits with "no <config>.log files" or
@@ -796,7 +796,7 @@ order that pack and unpack rely on (`:664-680`).
 
 **R7 — Multi-node exit segfault.**
 - *How it presents:* `np16` and `w16` launches exit rc 139 after their done
-  marker (README Known Issues).
+  marker (Known_issues.md).
 - *What to do:* the suite judges by the marker. Only a missing marker is a
   failure.
 

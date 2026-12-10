@@ -21,7 +21,7 @@
 #
 # CartesianTaylorSolve runs FIRST and both ctest invocations carry
 # --timeout 300: MultiSolve_np_3 hangs intermittently until the scheduler
-# wall kills it (README "Known Issues"), and in one allocation an unbounded
+# wall kills it (Known_issues.md), and in one allocation an unbounded
 # hang there takes the other results with it. 300 s is ~20x the slowest rank
 # count's observed runtime, so it bounds a hang without failing a slow pass.
 #

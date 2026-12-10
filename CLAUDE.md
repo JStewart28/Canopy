@@ -111,9 +111,11 @@ repository, not the default plan location.
   reference to the task where this otimization opportunity was observed. If
   an optimization is implemented, remove it from `Optimizations.md`.
 - **Record known issues.** Known defects deferred to a later session are
-  tracked in the "Known Issues" section of `README.md`. When a test failure or
-  bug is confirmed but not fixed this session, note it there (what fails, how it
-  reproduces, and whether it predates the current work).
+  tracked in `Known_issues.md`. When a test failure or bug is confirmed but not
+  fixed this session, add it to the task's progress log and record it in
+  `Known_issues.md` (what fails, how it reproduces, and whether it predates the
+  current work) with reference to the task where it was observed. When an
+  issue is fixed, remove it from `Known_issues.md`.
 - **Comments in code.** Keep comments succinct. Do not comment code whose
   behavior is obvious. 
 - **Describe the code as it is now, never how it used to be.** Comments,

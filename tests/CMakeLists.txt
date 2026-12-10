@@ -42,7 +42,7 @@ set(UNIT_SERIAL_TESTS
 # SingleSolve is a full single-tree solve but is labeled `unit`, not
 # `regression`: it currently fails an accuracy check at np=4 and, when run in
 # the same ctest process as other solves, leaves state behind that deadlocks a
-# later test's Kokkos::initialize. See README "Known Issues".
+# later test's Kokkos::initialize. See Known_issues.md.
 set(UNIT_MPI_TESTS
   CartesianTaylorSolve
   CommunicationPlan

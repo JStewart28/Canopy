@@ -280,12 +280,12 @@ edited only in the two Future Optimizations entries, the `FmmConfig` and
 - `mac_satisfied` computes `SQRT3 * (a.half_width + b.half_width)` itself
   (`src/Canopy_CommunicationPlan.hpp:434-435`); its only callers are
   `:821` (legacy) and `:1433` (indexed).
-- `tests/tstP2P.hpp` does not compile (README Known Issues), so its call sites
+- `tests/tstP2P.hpp` does not compile (Known_issues.md), so its call sites
   are updated in T1 but not built; P2P's `Potential` and `Gradient` paths are
   covered through `Solver` by T1's `MultiSolve` test and through
   `tests/tstSingleSolve.hpp`.
 - `SingleSolve` fails two cases at exactly np 4 and can deadlock later tests in
-  the same `ctest` run (README Known Issues); the exit criteria run it alone and
+  the same `ctest` run (Known_issues.md); the exit criteria run it alone and
   skip np 4.
 - `scripts/tuolumne/opt_profile/` exists in the main checkout
   (`/g/g20/stewartj/research-bridges/canopy-dev/Canopy`), uncommitted; the
@@ -707,7 +707,7 @@ the two modes; that presents as $e_{cell} \approx e_{part} \approx 5\times10^{-4
 Rerun the reference at θ 0.1 before reading anything into it.
 
 **R5 — HIP round-off is mistaken for an output-selection defect.** HIP solves
-are not bit-reproducible (README Known Issues), so `Gradient` against `Both`
+are not bit-reproducible (Known_issues.md), so `Gradient` against `Both`
 differs at the $10^{-13}$ level on HIP (the idempotence test measured
 6.4e-14 to 5.4e-13, `tests/tstMultiSolve.hpp:2519-2523`). A defect in
 the skip is $O(1)$; a drift between $10^{-11}$ and $10^{-6}$ means the

@@ -742,7 +742,7 @@ is `ROOT_KEY`.
   `tree_balance_max_level_delta` row's sentence on balancing with
   `complete_octants` rewritten to say balancing keeps complete octants.
 
-**Removes:** the README Known Issues entry "Tree balancing does not keep
+**Removes:** the Known_issues.md entry "Tree balancing does not keep
 complete octants" (`README.md:744-755`).
 
 **Reference:**
@@ -1069,7 +1069,7 @@ not lower at np 1, so the defaults are unchanged, no gate was run, and
 `src/Canopy_Solver.hpp` and `tests/tstLaplaceSolve.hpp` are untouched.
 README states the defaults and the measurement. Job `f3po4qi1KLiT` (np 16,
 4 nodes, admissible) gives 12 × Migrate/None. It prints `REPLAY_DONE`, then
-exits 139 in teardown: README Known Issues, the multi-node exit segfault.
+exits 139 in teardown: Known_issues.md, the multi-node exit segfault.
 
 ## Known risks
 

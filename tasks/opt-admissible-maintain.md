@@ -492,7 +492,7 @@ Record the built extents in bytes in the log at T3; if it becomes a problem,
 compact the built lists into a smaller allocation at build time instead.
 
 **R4 — HIP noise mistaken for a defect.** HIP solves are not bit-reproducible
-(README Known Issues). In T5, launch b measures the floor on the same
+(Known_issues.md). In T5, launch b measures the floor on the same
 particles; a `rel` in d or e within 10 × b's is noise, one far above it with b
 small is a defect. In the unit tests, a HIP difference above $10^{-12}$ in T2
 step 6 or T3 with zero difference on Serial at the same rank count points at a

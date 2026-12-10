@@ -50,7 +50,7 @@ echo "driver log: ${LOG}"
 echo "=================="
 } | tee ${OUTDIR}/provenance.${JOBID}.txt
 
-# Core files from the multi-node exit segfault (README Known Issues) land here.
+# Core files from the multi-node exit segfault (Known_issues.md) land here.
 cd ${OUTDIR}
 set -o pipefail
 flux run --ntasks=16 --nodes=4 --exclusive \

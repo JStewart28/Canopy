@@ -14,7 +14,7 @@
 //
 // One frozen FMM configuration is driven for 12 timesteps and the state
 // after the 12th solve is gated three ways, split by rank count; the bitwise
-// gate stays at np 1-2 (README "Known Issues", the cell partition's
+// gate stays at np 1-2 (Known_issues.md, the cell partition's
 // reproducibility):
 //
 //   bitForBitArtifacts  np 1-2  four internal artifacts, on their *bit
@@ -1225,8 +1225,8 @@ void testBitForBitArtifacts()
                         "records, and cell ownership — and with it locals(), "
                         "the M2L operator table and the realized key set — "
                         "is the ParMETIS cell partition's, whose "
-                        "reproducibility above two ranks README.md "
-                        "\"Known Issues\" records. crossRankAgreement and "
+                        "reproducibility above two ranks Known_issues.md "
+                        "records. crossRankAgreement and "
                         "matchesDirectSum cover np >= 3.";
 
     with_laplace_solve<MemorySpace, ExecutionSpace>(

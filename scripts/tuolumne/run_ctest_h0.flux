@@ -143,7 +143,7 @@ for stem in ${STEMS}; do
 done
 
 # UpwardSweep's SERIAL entries exit 8 at every np (H0b calibration); record
-# which cases fail, for README "Known Issues".
+# which cases fail, for Known_issues.md.
 if [[ " ${STEMS} " == *" UpwardSweep "* ]]; then
     echo "### SERIAL UpwardSweep np 1-6 (--output-on-failure) ###"
     canopy_ctest '^Canopy_Test_UpwardSweep_MPI_SERIAL_np_[1-6]$' --output-on-failure

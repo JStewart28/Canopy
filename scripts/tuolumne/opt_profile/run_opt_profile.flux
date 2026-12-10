@@ -63,7 +63,7 @@ echo "=================="
 cd ${OUT}
 status=0
 # launch <config> <np> <done marker regex> <exe> <args...>
-# Multi-node runs segfault at exit after finishing (README Known Issues), so a
+# Multi-node runs segfault at exit after finishing (Known_issues.md), so a
 # launch is judged by its done marker, not by its exit code.
 launch() {
     local cfg=$1 np=$2 marker=$3

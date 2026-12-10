@@ -248,7 +248,7 @@ rank-*count*-dependent indexing in the MPI packing loops, and the cross-rank
 check of T1 covers that at a tolerance far tighter than any accuracy bound.
 
 Making the partitioner reproducible run-to-run is a recorded limitation under
-`README.md` "Known Issues", **not** a prerequisite for any task here. It is not
+`Known_issues.md`, **not** a prerequisite for any task here. It is not
 a task in this document.
 
 ### Conventions
@@ -813,7 +813,7 @@ the same every time; at three and above it does not. Measurements are in
 [the progress log](abstract-solver-backend-progress-log.md#t1--the-golden-bit-for-bit-harness).
 
 Making the partitioner deterministic is **not** a prerequisite for any task
-here. It is a recorded limitation, documented under `README.md` "Known Issues",
+here. It is a recorded limitation, documented under `Known_issues.md`,
 and the gate is built around it instead:
 
 - **np 1-2 — bit-for-bit.** Bitwise identity of the four internal artifacts.
@@ -975,8 +975,8 @@ count, confirming it.
    summation order, which is the one quantity step 6 exists to bound.
 
 5. **`LaplaceSolve.bitForBitArtifacts` — np 1-2.** `GTEST_SKIP` at np ≥ 3 with a
-   message naming the partitioner non-determinism and pointing at `README.md`
-   "Known Issues", so `ctest` output shows the gate was skipped rather than
+   message naming the partitioner non-determinism and pointing at
+   `Known_issues.md`, so `ctest` output shows the gate was skipped rather than
    passed. Four artifacts, taken from the last solve, are dumped to host
    and compared on their bit patterns — as `uint64_t` via `memcpy`, never as
    `double`, since `EXPECT_DOUBLE_EQ` has a tolerance and `NaN != NaN`:
