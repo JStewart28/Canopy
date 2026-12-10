@@ -263,3 +263,83 @@ Scheduler state at submission: `S` (pending), 4 nodes, 1 h limit, flux ETA 13.3 
 The design-doc edit in `d9428ba` is the DONE mark, the **Met.** paragraph and the run-time estimate in **Submits:** (18–25 min, from the baseline job's 17.5 min); no criterion, tolerance or scale changed. Submitting through the loop wrapper rather than bare `flux batch`, after the user approved the 4-node size, is recorded in the T6j section. **Removes** is nothing; no prompt file `tasks/opt-admissible-maintain_T6j.md` remains. No code was touched, so the mechanical pass has nothing to check.
 
 **Affects:** none
+
+## T6
+
+**Commits:** reverts: none. README/doc commit: the commit adding this section (`README.md`, `tasks/opt-admissible-maintain.md`, this log).
+**Jobs:** `f3q9JSYriP6o` (the suite, read) — INACTIVE, exit code 0, job log `/p/lustre5/stewartj/Canopy/opt_logs/canopy-opt-profile.f3q9JSYriP6o.log`, output `$D/runs_1509ab0/<config>.log`; both metrics KEEP. No gate or replay-check job (nothing reverted).
+
+Decisions (made by the prompt, recorded here):
+- `SHA=1509ab0` throughout (`$D/runs_1509ab0`, `$D/compare_1509ab0.csv`), `$D` = `/p/lustre5/stewartj/Canopy/opt_admissible-maintain`.
+- The suite run is complete and not rerun: log ends `### suite status=0` with all twelve `### <config> done` lines. `lap_np16`, `lap_w16`, `ct_np16`, `ct_w16` show `rc=139` (known multi-node segfault at exit, `$OP/README.md:61-62`, also in the baseline); a launch is judged by its done marker. Core files left in place.
+- The `awk` column mapping (`$3` key, `$6` improvement) matches `compare`'s CSV header `config,state,key,base_max_s,new_max_s,improvement_pct`.
+- Neither metric is mostly communication, so each KEEP is final on this one run.
+- HEAD `4d00222` (merge of `origin/develop` plus a `CLAUDE.md`/`optimizations.md`-only commit) has the same `src tests examples` as `1509ab0`, so the suite measured HEAD's code.
+
+Provenance: `$D/stage_1509ab0/COMMIT` = `1509ab0b9577375cdb703dda603c7af16ad34590`; the job log echoes the same commit, empty `uncommitted:`, RelWithDebInfo, profiling level 2, and the binary md5s recorded in T6j. `$D/runs_1509ab0` and `/p/lustre5/stewartj/Canopy/opt_baseline/runs` each hold twelve config logs.
+
+`compare` output (`python3 $OP/opt_profile.py compare /p/lustre5/stewartj/Canopy/opt_baseline/runs $D/runs_1509ab0 --csv $D/compare_1509ab0.csv --metric 'rep_adm_*:maintain:maint_sweep_setup' --metric 'rep_adm_*:solve:m2l_kernel+dn_build_ilist+p2p_total'`, rc 0, job `f3q9JSYriP6o`):
+```
+KEEP rep_adm_*:maintain:maint_sweep_setup: base 8.305378e-01 s  new 1.323255e-04 s  improvement +100.0% (threshold 5%)
+KEEP rep_adm_*:solve:m2l_kernel+dn_build_ilist+p2p_total: base 1.922503e+00 s  new 9.294008e-01 s  improvement +51.7% (threshold 5%)
+```
+
+Per-config values of the metric keys (base → new, seconds, improvement %):
+
+| config | state | key | base | new | % |
+|---|---|---|---|---|---|
+| rep_adm_np01 | maintain | maint_sweep_setup | 6.859116e-01 | 5.784500e-05 | 100.0 |
+| rep_adm_np04 | maintain | maint_sweep_setup | 1.446261e-01 | 7.448050e-05 | 99.9 |
+| rep_adm_np01 | solve | m2l_kernel | 7.164792e-01 | 9.486645e-02 | 86.8 |
+| rep_adm_np01 | solve | dn_build_ilist | 1.230000e-06 | 7.734494e-03 | -628720.7 |
+| rep_adm_np01 | solve | p2p_total | 4.760930e-01 | 3.972177e-01 | 16.6 |
+| rep_adm_np04 | solve | m2l_kernel | 2.546010e-01 | 2.806059e-02 | 89.0 |
+| rep_adm_np04 | solve | dn_build_ilist | 9.800001e-07 | 7.363056e-03 | -751232.1 |
+| rep_adm_np04 | solve | p2p_total | 4.753273e-01 | 3.941585e-01 | 17.1 |
+
+`dn_build_ilist` rises from ~1 µs (the dirty-flag check on the kept list) to ~7.5 ms: that is O2's `compact_m2l_lists`, placed inside the timer's scope as R6 requires, and it is counted in the metric. The O1 metric's near-zero value means the kept path's refresh does far less than the full setups; `drv_call_wall` of `rep_adm_*` confirms the saving is real and not moved outside the timers (below).
+
+`drv_call_wall` per config and state (improvement %; negative is slower):
+
+| config | cold | maintain | setup | tsolve | warmA | warmB | solve |
+|---|---|---|---|---|---|---|---|
+| lap_np01 | -0.5 | 0.0 | -0.0 | -2.1 | -2.4 | -4.2 | |
+| lap_np04 | -0.9 | -14.6 | -15.8 | -3.6 | 0.1 | -0.2 | |
+| lap_np16 | -0.3 | -5.7 | -6.1 | -0.6 | -5.6 | -4.6 | |
+| lap_w16 | -0.3 | -15.0 | -13.0 | -0.2 | -25.2 | -3.5 | |
+| ct_np01 | 0.5 | 2.8 | 1.8 | 0.2 | 0.1 | -0.2 | |
+| ct_np04 | 2.4 | -4.7 | -3.5 | 0.4 | -5.6 | -0.4 | |
+| ct_np16 | -8.4 | -7.8 | -7.5 | -3.1 | 7.9 | -4.6 | |
+| ct_w16 | -2.6 | -11.1 | -21.1 | -7.3 | 18.9 | 2.5 | |
+| rep_exact_np01 | | 3.0 | | | | | -0.6 |
+| rep_exact_np04 | | 1.3 | | | | | 0.9 |
+| rep_adm_np01 | | 99.0 (695.3 → 6.6 ms) | | | | | 57.3 (1207.9 → 515.3 ms) |
+| rep_adm_np04 | | 95.5 (151.8 → 6.9 ms) | | | | | 38.2 (773.3 → 477.8 ms) |
+
+`awk -F, '$3=="drv_call_wall" && $6+0 <= -5' $D/compare_1509ab0.csv` output:
+```
+ct_np04,warmA,drv_call_wall,3.959564e-02,4.181053e-02,-5.6
+ct_np16,cold,drv_call_wall,2.585072e-01,2.801527e-01,-8.4
+ct_np16,maintain,drv_call_wall,5.882524e-01,6.339566e-01,-7.8
+ct_np16,setup,drv_call_wall,5.708733e-01,6.136504e-01,-7.5
+ct_w16,maintain,drv_call_wall,4.871068e+00,5.409427e+00,-11.1
+ct_w16,setup,drv_call_wall,3.954390e+00,4.790196e+00,-21.1
+ct_w16,tsolve,drv_call_wall,2.039752e+00,2.188771e+00,-7.3
+lap_np04,maintain,drv_call_wall,1.258830e+00,1.442827e+00,-14.6
+lap_np04,setup,drv_call_wall,1.229777e+00,1.424080e+00,-15.8
+lap_np16,maintain,drv_call_wall,6.110081e-01,6.457649e-01,-5.7
+lap_np16,setup,drv_call_wall,5.850342e-01,6.206573e-01,-6.1
+lap_np16,warmA,drv_call_wall,1.919365e-01,2.027161e-01,-5.6
+lap_w16,maintain,drv_call_wall,4.776661e+00,5.493603e+00,-15.0
+lap_w16,setup,drv_call_wall,4.043932e+00,4.570587e+00,-13.0
+lap_w16,warmA,drv_call_wall,1.722817e+00,2.157745e+00,-25.2
+```
+Every row is in a `lap_*` or `ct_*` config, none in `rep_*`. Those run `scaling_breakdown`/`scaling_breakdown_ct`, which never enable `complete_octants` (`grep -l 'complete_octants\|AdmissibleTopology' examples/` finds only `06_maintain_replay`). There `Solver` never calls `set_cell_occupancy` (`src/Canopy_Solver.hpp:461-465`, gated on `_builder.complete_octants()`), so `compact_m2l_lists` and `compact_neighbor_lists` return at their first line (`_has_cell_occupancy` false), and `_sort_and_refresh_kept` is reached only from `_auto_maintain_admissible`. The rows (mostly `setup`/`maintain` at 16 ranks across nodes, and `warmA` swinging both ways, e.g. `ct_w16 warmA` +18.9) are run-to-run variance of code neither optimization changed; they reject nothing. Between the baseline commit `5c0363b` and `1509ab0`, `src examples` changed only by T1's accessors and O1/O2.
+
+Decisions:
+- O1: KEEP (+100.0 %, no attributable regression). README entry "Cheaper sweep setups on a kept complete-octant tree" deleted.
+- O2: KEEP (+51.7 %, no attributable regression). README entry "Skip empty live cells in the M2L and P2P kernels" deleted.
+- No revert, so **Do** step 4 (rebuild, gate, replay check) did not apply; nothing built or submitted. `refresh_particles`, `_sort_and_refresh_kept`, `set_cell_occupancy`, `compact_m2l_lists`, `compact_neighbor_lists` stay, as the rule requires.
+- Design-doc corrections: the Problem table's README citations (`README.md:802-812`, `:786-800`) replaced by "deleted in T6, kept", since both entries are gone; the top-level **Status:** line (stale `NOT STARTED`) now reads DONE (T1–T6; review and sweep pending). Current state bullets unchanged (no code reverted).
+
+**Affects:** none

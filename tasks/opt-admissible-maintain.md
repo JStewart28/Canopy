@@ -1,6 +1,6 @@
 # Cheaper kept-tree maintenance and empty-cell skipping under `AdmissibleTopology`
 
-**Status:** NOT STARTED
+**Status:** DONE (T1–T6; review and sweep pending)
 
 ## Problem
 
@@ -34,8 +34,8 @@ by one metric of the optimization profiling suite
 
 | ID | Optimization | Metric (`opt_profile.py` form) | README Future Optimizations entry |
 |---|---|---|---|
-| O1 | Refresh only the particle-dependent sweep state on the kept path | `rep_adm_*:maintain:maint_sweep_setup` | "Cheaper sweep setups on a kept complete-octant tree" (`README.md:802-812`) |
-| O2 | Compact the kept M2L lists and P2P neighbour lists to occupied cells | `rep_adm_*:solve:m2l_kernel+dn_build_ilist+p2p_total` | "Skip empty live cells in the M2L and P2P kernels" (`README.md:786-800`) |
+| O1 | Refresh only the particle-dependent sweep state on the kept path | `rep_adm_*:maintain:maint_sweep_setup` | "Cheaper sweep setups on a kept complete-octant tree" (deleted in T6, kept) |
+| O2 | Compact the kept M2L lists and P2P neighbour lists to occupied cells | `rep_adm_*:solve:m2l_kernel+dn_build_ilist+p2p_total` | "Skip empty live cells in the M2L and P2P kernels" (deleted in T6, kept) |
 
 An optimization is kept only if its metric improves by at least 5 % and no
 `drv_call_wall` of any config and state regresses by 5 % or more; otherwise
@@ -438,7 +438,7 @@ gate is waited on in the session.
 
 **Met.** `make -j 32 scaling_breakdown scaling_breakdown_ct maintain_replay` in `build-tuolumne` exited 0; its only warnings are the two usual `amdgpu-waves-per-eu` occupancy warnings (`-Wpass-failed`, `UpwardSweep::run_m2m_at_depth` and `DownwardSweep::run_m2l_fallback_at_depth` via `Kokkos_HIP_KernelLaunch.hpp`), none new. Staged into `$D/stage_1509ab0`: `COMMIT` is `1509ab0b9577375cdb703dda603c7af16ad34590`, equal to `git rev-parse HEAD`; `DIRTY` is empty (0 bytes); `build_config.txt` shows `CMAKE_BUILD_TYPE:STRING=RelWithDebInfo`, `Canopy_ENABLE_PROFILING:BOOL=ON`, `Canopy_PROFILING_LEVEL:STRING=2`. Submitted through the loop wrapper (after the user approved the 4-node size) as system-queue job `f3q9JSYriP6o`; `flux jobs` listed it in state `S` (pending) on `pdebug`, 4 nodes, 1 h limit.
 
-### T6 — Judge each optimization against the baseline and apply the acceptance rule — **NOT STARTED**
+### T6 — Judge each optimization against the baseline and apply the acceptance rule — **DONE**
 **Depends on:** T6j
 **Fill in:** `README.md` (the two Future Optimizations entries only); `git revert` commits where the rule rejects; the progress log.
 **Removes:** for a kept optimization, its README Future Optimizations entry. For a rejected one, its `opt(O…)` commits (by `git revert`); if both are rejected, also T1's commit and the gate and replay-check scripts' commits, which would then be unused.
@@ -459,6 +459,8 @@ gate is waited on in the session.
 5. Record in the log: both metric lines, the per-config values of every key in both metrics, `drv_call_wall` per config and state, each decision, the reverted SHAs, and the follow-up jobs.
 
 **Exit criterion:** the log holds the `compare` output for both metrics with job ID; each optimization is either kept with its README entry deleted, or reverted with its entry carrying one sentence of measured result and job ID; `git log` shows exactly the reverts the rule requires; the `awk` regression check's output is recorded (empty, or each row explained); and, if a revert happened, the rerun gate and replay check passed. The failure direction is built into the rule: a REJECT line leads to a revert, and the log shows which.
+
+**Met.** Suite job `f3q9JSYriP6o` ended INACTIVE with exit code 0; its log ends `### suite status=0` with all twelve `### <config> done` lines, `$D/runs_1509ab0` and the baseline's `runs` each hold twelve config logs, and `$D/stage_1509ab0/COMMIT` is `1509ab0b9577375cdb703dda603c7af16ad34590` (`git diff --stat 1509ab0 4d00222 -- src tests examples` is empty). The four 16-rank launches' `rc=139` is the known multi-node segfault at exit; each has its done marker. `compare` printed `KEEP rep_adm_*:maintain:maint_sweep_setup` at +100.0 % (830.5 → 0.13 ms) and `KEEP rep_adm_*:solve:m2l_kernel+dn_build_ilist+p2p_total` at +51.7 % (1922.5 → 929.4 ms). The `awk` regression check printed 15 `drv_call_wall` rows, all in `lap_*` and `ct_*` configs, whose `scaling_breakdown` drivers never enable `complete_octants`, so O1's kept path and O2's compaction (both early-return without cell occupancy) do not run there; no `rep_adm_*` or `rep_exact_*` row regressed, and `rep_adm_*` `drv_call_wall` fell 99.0/95.5 % (maintain) and 57.3/38.2 % (solve) at np 1/4, the R6 cross-check. Both optimizations are kept: both README entries are deleted and nothing is reverted, so no gate or replay check was rerun.
 
 ## Known risks
 
