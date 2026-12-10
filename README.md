@@ -765,34 +765,6 @@ communication. Add an `m2m_comm` timer around the coalesced exchange, matching
 `m2l_comm`, so the comm and host parts can be told apart and optimized
 separately.
 
-### Skip empty live cells in the M2L and P2P kernels
-
-With `complete_octants` on, the empty leaves stay in the M2L and P2P pair
-lists unless `empty_leaf_pairs = NearOccupied` drops them, and `NearOccupied`
-keeps every empty leaf touching an occupied one. On the recorded
-deforming-sheet trajectory (`examples/06_maintain_replay`, `dense/`) it drops
-the pairs of only 163 of about 14,180 empty leaves. The rest contribute exact
-zeros but cost kernel time: under `AdmissibleTopology` the median
-`m2l_kernel` is 704 ms against 92 ms on the tree without empty leaves at np 1
-(179 ms against 26 ms at np 4), and `p2p_total` 475 ms against 371 ms
-(`tasks/cheap-maintain-progress-log.md`, `## T6`). Filtering empty sources out
-of the device CSR, or an occupancy mask the kernels test before a pair's work,
-would remove that cost without changing the plan. With the next entry, this
-is what keeps `AdmissibleTopology` slower than `ExactTopology` at np 1 and so
-off by default.
-
-### Cheaper sweep setups on a kept complete-octant tree
-
-On `AdmissibleTopology`'s kept path, the upward, downward and P2P setups
-(`maint_sweep_setup`) run over the complete tree at every evaluation. They are
-the largest maintenance cost there: 537 ms at np 1 and 126 ms at np 4, against
-130 ms and 38 ms under `ExactTopology` on the tree without empty leaves
-(same measurement as above). The kept path keeps the communication plan and
-the device interaction list, so most of what the setups derive from the tree
-is unchanged; only the particle-dependent parts need redoing. Restricting the
-setups to those parts, or skipping work for empty cells, would cut the cost of
-every kept evaluation.
-
 ### Build the rebin mirrors only when `rebin` needs them
 
 `TreeBuilder::build()` ends with `build_rebin_mirrors()`

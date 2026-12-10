@@ -25,6 +25,8 @@
 
 #include <mpi.h>
 
+#include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
@@ -143,6 +145,37 @@ class UpwardSweep
                 const std::unordered_map<MortonKey, int>& owner_map,
                 const Kokkos::View<MortonKey*, memory_space>& particle_keys,
                 int num_local_particles );
+
+    // -----------------------------------------------------------------------
+    // refresh_particles()
+    //
+    // Replace the particle-cell index after the particles moved on a cell
+    // list, ownership and communication plan unchanged since the last
+    // setup(). Borrows `particle_leaf_cell_idx`: entry p is the index into
+    // that setup's `cells` of particle p's leaf, in the AoSoA's current
+    // order. Every entry must name a leaf; unlike setup(), this path never
+    // stores -1.
+    //
+    // Throws std::invalid_argument if the view's extent is not
+    // `num_local_particles`, std::logic_error if setup() never ran.
+    // -----------------------------------------------------------------------
+    void refresh_particles(
+        const Kokkos::View<int*, memory_space>& particle_leaf_cell_idx,
+        int num_local_particles )
+    {
+        if ( _device_cells.extent( 0 ) == 0 )
+            throw std::logic_error(
+                "UpwardSweep::refresh_particles: setup() has not run" );
+        if ( static_cast<long long>( particle_leaf_cell_idx.extent( 0 ) ) !=
+             static_cast<long long>( num_local_particles ) )
+            throw std::invalid_argument(
+                "UpwardSweep::refresh_particles: index extent " +
+                std::to_string( particle_leaf_cell_idx.extent( 0 ) ) +
+                " != num_local_particles " +
+                std::to_string( num_local_particles ) );
+        _particle_cell_idx = particle_leaf_cell_idx;
+        _num_local_particles = num_local_particles;
+    }
 
     // -----------------------------------------------------------------------
     // execute()

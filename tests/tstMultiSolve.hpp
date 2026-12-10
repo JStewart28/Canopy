@@ -29,6 +29,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 namespace Test
@@ -2053,6 +2054,406 @@ TEST( MultiSolve, OutsideLiveSet_Rebalances )
     EXPECT_EQ( near.after.reason, Reason::OutsideLiveSet );
     EXPECT_EQ( near.after.occupied_outside_live, 1 );
     EXPECT_NE( all.after.reason, Reason::OutsideLiveSet );
+}
+
+//---------------------------------------------------------------------------//
+// AdmissibleKeptRefresh: auto_maintain's Migrate branch under
+// AdmissibleTopology refreshes only the particle-dependent sweep and P2P
+// state. Check A: the refreshed particle-cell index equals the host lookup
+// of the particle keys in the cell list. Check B: it differs from the
+// pre-move index for some particle, so a stale index would fail. The
+// gradient after the refresh equals the one after rerunning the three full
+// setups on the same state. The refreshes refuse a mismatched sweep and a
+// short index.
+//---------------------------------------------------------------------------//
+TEST( MultiSolve, AdmissibleKeptRefresh )
+{
+    using namespace MultiSolveTest;
+    using DataTypes = Cabana::MemberTypes<double[3], double[1], int>;
+    using AoSoA_t = Cabana::AoSoA<DataTypes, TEST_MEMSPACE>;
+    using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
+    using Solver_t =
+        Solver<TEST_MEMSPACE, TEST_EXECSPACE, double, P_ORDER, /*NComps=*/1>;
+    using Action = Solver_t::MaintenanceAction;
+    using Reason = Solver_t::MaintenanceReport::Reason;
+
+    int rank, nprocs;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+    constexpr int npp = 400;
+    const int n_global = npp * nprocs;
+
+    AoSoA_ht h( "kept_refresh_h", npp );
+    {
+        auto hp = Cabana::slice<0>( h );
+        auto hq = Cabana::slice<1>( h );
+        auto hid = Cabana::slice<2>( h );
+        std::mt19937 gen( 4242 + 7919 * rank );
+        std::uniform_real_distribution<double> u( 0.2, 0.8 );
+        for ( int i = 0; i < npp; ++i )
+        {
+            for ( int d = 0; d < 3; ++d )
+                hp( i, d ) = u( gen );
+            hq( i, 0 ) = 1.0;
+            hid( i ) = rank * npp + i;
+        }
+    }
+    AoSoA_t particles( "kept_refresh", npp );
+    Cabana::deep_copy( particles, h );
+
+    Canopy::FmmConfig cfg;
+    cfg.ncrit = 16;
+    cfg.max_depth = 8;
+    cfg.xmin_tol = cfg.xmax_tol = cfg.ymin_tol = cfg.ymax_tol =
+        cfg.zmin_tol = cfg.zmax_tol = 0.1;
+    cfg.replication_depth = 2;
+    cfg.softening = 0.0;
+    cfg.complete_octants = true;
+    cfg.maintain_policy = Canopy::MaintainPolicy::AdmissibleTopology;
+    cfg.max_leaf_occupancy_factor = 8.0;
+    cfg.rebalance_imbalance_tolerance = 1.0;
+    Solver_t solver( MPI_COMM_WORLD, cfg );
+    solver.template setup<0, 1>( particles, npp );
+    solver.template solve<0, 1>( particles, /*compute_gradient=*/true );
+
+    auto local_ids = [&]()
+    {
+        auto id_h = Canopy::create_mirror_view_and_copy(
+            Kokkos::HostSpace(), Cabana::slice<2>( particles ), "kept_id" );
+        std::vector<int> ids( solver.num_local_particles() );
+        for ( std::size_t i = 0; i < ids.size(); ++i )
+            ids[i] = id_h( i );
+        return ids;
+    };
+    auto cell_idx_by_id = [&]()
+    {
+        const auto ids = local_ids();
+        auto idx_h = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace(), solver.upward().particle_cell_idx() );
+        std::unordered_map<int, int> m;
+        for ( std::size_t i = 0; i < ids.size(); ++i )
+            m[ids[i]] = idx_h( i );
+        return m;
+    };
+    // Rank 0 gets 3 gradient components per particle, indexed by id.
+    auto gather_grad = [&]()
+    {
+        const auto ids = local_ids();
+        const int n_loc = static_cast<int>( ids.size() );
+        auto g_h = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                        solver.gradient() );
+        std::vector<double> loc( 4 * n_loc );
+        for ( int i = 0; i < n_loc; i++ )
+        {
+            loc[4 * i] = ids[i];
+            for ( int d = 0; d < 3; d++ )
+                loc[4 * i + 1 + d] = g_h( i, 0, d );
+        }
+        const int len = 4 * n_loc;
+        std::vector<int> lens( nprocs ), displs( nprocs, 0 );
+        MPI_Gather( &len, 1, MPI_INT, lens.data(), 1, MPI_INT, 0,
+                    MPI_COMM_WORLD );
+        for ( int r = 1; r < nprocs; r++ )
+            displs[r] = displs[r - 1] + lens[r - 1];
+        std::vector<double> all( rank == 0 ? 4 * n_global : 0 );
+        MPI_Gatherv( loc.data(), len, MPI_DOUBLE, all.data(), lens.data(),
+                     displs.data(), MPI_DOUBLE, 0, MPI_COMM_WORLD );
+        std::vector<double> g( rank == 0 ? 3 * n_global : 0, 0.0 );
+        if ( rank == 0 )
+            for ( int i = 0; i < n_global; i++ )
+                for ( int d = 0; d < 3; d++ )
+                    g[3 * static_cast<int>( all[4 * i] ) + d] =
+                        all[4 * i + 1 + d];
+        return g;
+    };
+
+    const auto idx_before = cell_idx_by_id();
+
+    // Displace every particle by up to 0.02 per axis, inside the root box.
+    {
+        auto m = Cabana::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                      particles );
+        auto mp = Cabana::slice<0>( m );
+        std::mt19937 gen( 4242 + 7919 * rank + 104729 );
+        std::uniform_real_distribution<double> du( -0.02, 0.02 );
+        for ( int i = 0; i < solver.num_local_particles(); ++i )
+            for ( int d = 0; d < 3; ++d )
+                mp( i, d ) = std::clamp( mp( i, d ) + du( gen ), 0.15, 0.85 );
+        Cabana::deep_copy( particles, m );
+    }
+    Kokkos::fence();
+    const Action action = solver.template auto_maintain<0, 1>( particles );
+    ASSERT_EQ( action, Action::Migrate );
+    ASSERT_EQ( solver.last_maintenance().reason, Reason::None );
+    const int n = solver.num_local_particles();
+
+    // Check A: the refreshed index is the host lookup of the keys.
+    long long mismatches = 0;
+    {
+        const auto& cells = solver.builder().cells();
+        std::unordered_map<MortonKey, int> key_to_idx;
+        for ( int i = 0; i < static_cast<int>( cells.size() ); ++i )
+            key_to_idx[cells[i].key] = i;
+        auto keys_h = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace(), solver.builder().particle_keys() );
+        auto idx_h = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace(), solver.upward().particle_cell_idx() );
+        EXPECT_EQ( static_cast<int>( idx_h.extent( 0 ) ), n );
+        for ( int i = 0; i < n; ++i )
+        {
+            auto it = key_to_idx.find( keys_h( i ) );
+            const int expect = it != key_to_idx.end() ? it->second : -1;
+            if ( expect < 0 || idx_h( i ) != expect )
+                ++mismatches;
+        }
+    }
+    MPI_Allreduce( MPI_IN_PLACE, &mismatches, 1, MPI_LONG_LONG, MPI_SUM,
+                   MPI_COMM_WORLD );
+    EXPECT_EQ( mismatches, 0 );
+
+    // Check B: some particle's leaf changed, so a stale index is detectable.
+    long long changed = 0;
+    for ( const auto& kv : cell_idx_by_id() )
+    {
+        auto it = idx_before.find( kv.first );
+        if ( it != idx_before.end() && it->second != kv.second )
+            ++changed;
+    }
+    MPI_Allreduce( MPI_IN_PLACE, &changed, 1, MPI_LONG_LONG, MPI_SUM,
+                   MPI_COMM_WORLD );
+    ASSERT_GT( changed, 0 ) << "no particle changed leaf: the check is void";
+
+    solver.template solve<0, 1>( particles, /*compute_gradient=*/true );
+    const auto g1 = gather_grad();
+
+    // Full setups on the same state, as _sort_and_setup_kept runs them.
+    auto& up = const_cast<Solver_t::upward_type&>( solver.upward() );
+    auto& dn = const_cast<Solver_t::downward_type&>( solver.downward() );
+    auto& pp = const_cast<Solver_t::p2p_type&>( solver.p2p() );
+    up.setup( solver.builder().cells(), solver.partitioner().cell_owner_map(),
+              solver.builder().particle_keys(), n );
+    dn.setup( up, n, TopologyChange::None );
+    pp.setup( solver.builder(), solver.partitioner(), solver.comm_plan() );
+    solver.template solve<0, 1>( particles, /*compute_gradient=*/true );
+    const auto g2 = gather_grad();
+
+    if ( rank == 0 )
+    {
+        constexpr bool serial =
+            std::is_same_v<TEST_EXECSPACE, Kokkos::Serial>;
+        double max_rel = 0.0;
+        for ( int i = 0; i < n_global; ++i )
+        {
+            double dg2 = 0.0, gg = 0.0;
+            for ( int d = 0; d < 3; ++d )
+            {
+                const double a = g1[3 * i + d], b = g2[3 * i + d];
+                if ( serial )
+                    EXPECT_EQ( a, b ) << "particle " << i << " dim " << d;
+                dg2 += ( a - b ) * ( a - b );
+                gg += b * b;
+            }
+            const double rel = gg > 0.0 ? std::sqrt( dg2 / gg ) : std::sqrt( dg2 );
+            max_rel = std::max( max_rel, rel );
+            if ( !serial )
+                EXPECT_LE( rel, 1e-12 ) << "particle " << i;
+        }
+        std::printf( "[AdmissibleKeptRefresh] nprocs %d action %s reason %d "
+                     "checkA_mismatches %lld checkB_changed %lld "
+                     "g1_g2_max_rel %.3e\n",
+                     nprocs, action == Action::Migrate ? "Migrate" : "other",
+                     static_cast<int>( solver.last_maintenance().reason ),
+                     mismatches, changed, max_rel );
+        std::fflush( stdout );
+    }
+
+    // Refusals.
+    {
+        Solver_t::upward_type other( MPI_COMM_WORLD );
+        other.setup( solver.builder().cells(),
+                     solver.partitioner().cell_owner_map(),
+                     solver.builder().particle_keys(), n );
+        EXPECT_THROW( dn.refresh_particles( other, n ), std::logic_error );
+
+        Solver_t::upward_type::particle_cell_idx_view_type short_idx(
+            "short_idx", n > 0 ? n - 1 : 1 );
+        EXPECT_THROW( up.refresh_particles( short_idx, n ),
+                      std::invalid_argument );
+    }
+}
+
+//---------------------------------------------------------------------------//
+// P2POccupancyCompaction: P2P with every leaf marked occupied (F_all) and
+// with the true occupancy (F_occ) gives identical potentials and gradients
+// while the true occupancy runs fewer neighbour entries. Marking one
+// occupied neighbour leaf empty (F_bad) changes the result, so a
+// compaction that dropped occupied entries would fail.
+//---------------------------------------------------------------------------//
+TEST( MultiSolve, P2POccupancyCompaction )
+{
+    using namespace MultiSolveTest;
+    using DataTypes = Cabana::MemberTypes<double[3], double[1], int>;
+    using AoSoA_t = Cabana::AoSoA<DataTypes, TEST_MEMSPACE>;
+    using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
+    using Solver_t =
+        Solver<TEST_MEMSPACE, TEST_EXECSPACE, double, P_ORDER, /*NComps=*/1>;
+    using p2p_t = Solver_t::p2p_type;
+
+    int rank, nprocs;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+    constexpr int npp = 400;
+
+    AoSoA_ht h( "p2p_occ_h", npp );
+    {
+        auto hp = Cabana::slice<0>( h );
+        auto hq = Cabana::slice<1>( h );
+        auto hid = Cabana::slice<2>( h );
+        std::mt19937 gen( 4242 + 7919 * rank );
+        std::uniform_real_distribution<double> u( 0.2, 0.45 );
+        for ( int i = 0; i < npp; ++i )
+        {
+            for ( int d = 0; d < 3; ++d )
+                hp( i, d ) = u( gen );
+            hq( i, 0 ) = 1.0;
+            hid( i ) = rank * npp + i;
+        }
+    }
+    AoSoA_t particles( "p2p_occ", npp );
+    Cabana::deep_copy( particles, h );
+
+    Canopy::FmmConfig cfg;
+    cfg.ncrit = 16;
+    cfg.max_depth = 8;
+    cfg.xmin_tol = cfg.xmax_tol = cfg.ymin_tol = cfg.ymax_tol =
+        cfg.zmin_tol = cfg.zmax_tol = 0.1;
+    cfg.replication_depth = 2;
+    cfg.softening = 0.0;
+    cfg.complete_octants = true;
+    Solver_t solver( MPI_COMM_WORLD, cfg );
+    solver.template setup<0, 1>( particles, npp );
+    solver.template solve<0, 1>( particles, /*compute_gradient=*/true );
+
+    const int n = solver.num_local_particles();
+    const auto& cells = solver.builder().cells();
+    auto& p2p = const_cast<p2p_t&>( solver.p2p() );
+    auto positions = Cabana::slice<0>( particles );
+    auto charges = Cabana::slice<1>( particles );
+
+    // Potential then gradient components, per local particle.
+    auto run = [&]( const std::vector<CellInfo>& occ_cells )
+    {
+        p2p.set_cell_occupancy( occ_cells );
+        p2p_t::potential_view_type pot( "p2p_occ_pot", n );
+        p2p_t::gradient_view_type grad( "p2p_occ_grad", n );
+        p2p.execute( positions, charges, pot, grad, true );
+        Kokkos::fence();
+        auto pot_h =
+            Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), pot );
+        auto grad_h =
+            Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), grad );
+        std::vector<double> f( 4 * n );
+        for ( int i = 0; i < n; ++i )
+        {
+            f[4 * i] = pot_h( i, 0 );
+            for ( int d = 0; d < 3; ++d )
+                f[4 * i + 1 + d] = grad_h( i, 0, d );
+        }
+        return f;
+    };
+
+    // (a) every cell occupied: the built lists.
+    std::vector<CellInfo> all_cells( cells );
+    for ( auto& c : all_cells )
+        c.global_count = 1;
+    const auto f_all = run( all_cells );
+    long long e_all = p2p.active_neighbor_entry_count();
+
+    // (b) the true occupancy.
+    const auto f_occ = run( cells );
+    long long e_occ = p2p.active_neighbor_entry_count();
+
+    long long occ_mismatch = 0;
+    for ( std::size_t i = 0; i < f_all.size(); ++i )
+        if ( f_occ[i] != f_all[i] )
+            ++occ_mismatch;
+    MPI_Allreduce( MPI_IN_PLACE, &occ_mismatch, 1, MPI_LONG_LONG, MPI_SUM,
+                   MPI_COMM_WORLD );
+    EXPECT_EQ( occ_mismatch, 0 );
+
+    int fewer = e_occ < e_all ? 1 : 0;
+    MPI_Allreduce( MPI_IN_PLACE, &fewer, 1, MPI_INT, MPI_MAX,
+                   MPI_COMM_WORLD );
+    EXPECT_EQ( fewer, 1 ) << "no rank dropped an empty neighbour";
+
+    // (c) rank 0 picks an occupied leaf that neighbours one of its leaves.
+    int bad_cell = -1;
+    if ( rank == 0 )
+    {
+        std::unordered_map<MortonKey, int> key_to_idx;
+        for ( int i = 0; i < static_cast<int>( cells.size() ); ++i )
+            key_to_idx[cells[i].key] = i;
+        for ( const auto& [target, nbrs] :
+              solver.comm_plan().p2p_plan().neighbor_lists )
+        {
+            for ( MortonKey nk : nbrs )
+            {
+                auto it = key_to_idx.find( nk );
+                if ( nk != target && it != key_to_idx.end() &&
+                     cells[it->second].global_count > 0 )
+                {
+                    bad_cell = it->second;
+                    break;
+                }
+            }
+            if ( bad_cell >= 0 )
+                break;
+        }
+    }
+    MPI_Bcast( &bad_cell, 1, MPI_INT, 0, MPI_COMM_WORLD );
+    ASSERT_GE( bad_cell, 0 ) << "rank 0 has no occupied neighbour leaf";
+    std::vector<CellInfo> bad_cells( cells );
+    bad_cells[bad_cell].global_count = 0;
+    const auto f_bad = run( bad_cells );
+
+    double bad_rel = 0.0;
+    for ( int i = 0; i < n; ++i )
+    {
+        double dd = 0.0, ff = 0.0;
+        for ( int k = 0; k < 4; ++k )
+        {
+            const double a = f_bad[4 * i + k], b = f_all[4 * i + k];
+            dd += ( a - b ) * ( a - b );
+            ff += b * b;
+        }
+        bad_rel = std::max( bad_rel,
+                            ff > 0.0 ? std::sqrt( dd / ff ) : std::sqrt( dd ) );
+    }
+    MPI_Allreduce( MPI_IN_PLACE, &bad_rel, 1, MPI_DOUBLE, MPI_MAX,
+                   MPI_COMM_WORLD );
+    EXPECT_GT( bad_rel, 0.0 ) << "dropping an occupied leaf changed nothing";
+
+    // Refusals.
+    {
+        std::vector<CellInfo> short_cells( cells.begin(), cells.end() - 1 );
+        EXPECT_THROW( p2p.set_cell_occupancy( short_cells ),
+                      std::invalid_argument );
+        p2p_t fresh( MPI_COMM_WORLD );
+        EXPECT_THROW( fresh.set_cell_occupancy( cells ), std::logic_error );
+    }
+    p2p.set_cell_occupancy( cells );
+
+    long long sums[2] = { e_all, e_occ };
+    MPI_Allreduce( MPI_IN_PLACE, sums, 2, MPI_LONG_LONG, MPI_SUM,
+                   MPI_COMM_WORLD );
+    if ( rank == 0 )
+    {
+        std::printf( "[P2POccupancyCompaction] nprocs %d E_all %lld E_occ %lld "
+                     "f_occ_mismatch %lld bad_cell %d f_bad_max_rel %.3e\n",
+                     nprocs, sums[0], sums[1], occ_mismatch, bad_cell,
+                     bad_rel );
+        std::fflush( stdout );
+    }
 }
 
 //---------------------------------------------------------------------------//
