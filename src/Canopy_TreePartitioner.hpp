@@ -385,247 +385,267 @@ std::unordered_map<MortonKey, int>
 TreePartitioner<MemorySpace, ExecutionSpace>::partition_cells(
     const std::vector<CellInfo>& cells, bool adaptive )
 {
-    // Vertices: every non-shared cell, in Morton pre-order (each key shifted
-    // to the deepest depth, ancestors first on ties). cells is identical on
-    // every rank (TreeBuilder builds the full topology from all-reduced
-    // counts), so this list is too.
     std::vector<int> vtx; // index into cells, per Morton position m
-    int deepest = 0;
-    for ( int i = 0; i < static_cast<int>( cells.size() ); ++i )
-    {
-        const auto& c = cells[i];
-        if ( c.is_leaf || c.depth > _replication_depth )
-        {
-            vtx.push_back( i );
-            deepest = std::max( deepest, c.depth );
-        }
-    }
-    std::sort( vtx.begin(), vtx.end(),
-               [&]( int a, int b )
-               {
-                   const MortonKey ka = cells[a].key
-                                        << ( 3 * ( deepest - cells[a].depth ) );
-                   const MortonKey kb = cells[b].key
-                                        << ( 3 * ( deepest - cells[b].depth ) );
-                   return ka != kb ? ka < kb : cells[a].depth < cells[b].depth;
-               } );
-    const int n = static_cast<int>( vtx.size() );
-
-    // Bands: the non-shared depths replication_depth+1 .. deepest, split into
-    // min(3, count) contiguous groups of near-equal depth count. A band with
-    // fewer than 4 cells per rank is dropped: ParMETIS cannot balance it, and
-    // trying costs every other constraint, the particle one included
-    // (fix-hang-rebalance-progress-log.md, H2 partitioner arm).
-    _bands.clear();
+    int n = 0;
     std::vector<int> band_cells;
+    int num_bands = 0;
+    int ncon = 0;
+    std::unordered_map<MortonKey, int> result;
+    std::vector<idx_t> vtxdist;
+    std::vector<int> gid_of_m, m_of_gid;
+    idx_t n_local = 0;
+    std::vector<idx_t> xadj, adjncy, adjwgt, vwgt;
     {
-        const int n_depths = std::max( 0, deepest - _replication_depth );
-        const int n_groups = std::min( 3, n_depths );
-        for ( int g = 0, lo = _replication_depth + 1; g < n_groups; ++g )
+        CANOPY_SCOPED_TIMER_DETAILED(
+            Canopy::Profiling::TIMER_PARTITION_GRAPH );
+        // Vertices: every non-shared cell, in Morton pre-order (each key shifted
+        // to the deepest depth, ancestors first on ties). cells is identical on
+        // every rank (TreeBuilder builds the full topology from all-reduced
+        // counts), so this list is too.
+        int deepest = 0;
+        for ( int i = 0; i < static_cast<int>( cells.size() ); ++i )
         {
-            const int width =
-                n_depths / n_groups + ( g < n_depths % n_groups ? 1 : 0 );
-            const PartitionBand band{ lo, lo + width - 1 };
-            lo += width;
-            int count = 0;
-            for ( int i : vtx )
-                count += ( cells[i].depth >= band.depth_lo &&
-                           cells[i].depth <= band.depth_hi );
-            if ( count >= 4 * _comm_size )
+            const auto& c = cells[i];
+            if ( c.is_leaf || c.depth > _replication_depth )
             {
-                _bands.push_back( band );
-                band_cells.push_back( count );
+                vtx.push_back( i );
+                deepest = std::max( deepest, c.depth );
             }
         }
-    }
-    const int num_bands = static_cast<int>( _bands.size() );
-    const int ncon = 1 + num_bands;
+        std::sort( vtx.begin(), vtx.end(),
+                   [&]( int a, int b )
+                   {
+                       const MortonKey ka = cells[a].key
+                                            << ( 3 * ( deepest - cells[a].depth ) );
+                       const MortonKey kb = cells[b].key
+                                            << ( 3 * ( deepest - cells[b].depth ) );
+                       return ka != kb ? ka < kb : cells[a].depth < cells[b].depth;
+                   } );
+        n = static_cast<int>( vtx.size() );
 
-    std::unordered_map<MortonKey, int> result;
-    result.reserve( n );
-    if ( _comm_size == 1 )
-    {
-        for ( int m = 0; m < n; ++m )
-            result[cells[vtx[m]].key] = 0;
-        return result;
-    }
-
-    long long n_minmax[2] = { n, -static_cast<long long>( n ) };
-    MPI_Allreduce( MPI_IN_PLACE, n_minmax, 2, MPI_LONG_LONG, MPI_MAX, _comm );
-    if ( n_minmax[0] != -n_minmax[1] )
-        throw std::runtime_error(
-            "TreePartitioner::partition_cells: ranks disagree on the vertex "
-            "count (max " +
-            std::to_string( n_minmax[0] ) + ", min " +
-            std::to_string( -n_minmax[1] ) + ")" );
-
-    // Supplier rank of each vertex. partition: rank r supplies the r-th
-    // contiguous block of the Morton list. repartition: a cell's previous
-    // owner supplies it; cells new to the tree follow the block rule.
-    std::vector<long long> block_start( _comm_size + 1 );
-    for ( int r = 0; r <= _comm_size; ++r )
-        block_start[r] = static_cast<long long>( r ) * n / _comm_size;
-    std::vector<int> supplier( n );
-    for ( int m = 0; m < n; ++m )
-    {
-        supplier[m] = static_cast<int>(
-            std::upper_bound( block_start.begin(), block_start.end() - 1, m ) -
-            block_start.begin() - 1 );
-        if ( adaptive )
+        // Bands: the non-shared depths replication_depth+1 .. deepest, split into
+        // min(3, count) contiguous groups of near-equal depth count. A band with
+        // fewer than 4 cells per rank is dropped: ParMETIS cannot balance it, and
+        // trying costs every other constraint, the particle one included
+        // (fix-hang-rebalance-progress-log.md, H2 partitioner arm).
+        _bands.clear();
         {
-            auto it = _cell_owner_map.find( cells[vtx[m]].key );
-            if ( it != _cell_owner_map.end() && it->second >= 0 &&
-                 it->second < _comm_size )
-                supplier[m] = it->second;
-        }
-    }
-
-    // ParMETIS global IDs must be contiguous per rank: number vertices by
-    // (supplier, Morton position).
-    std::vector<idx_t> vtxdist( _comm_size + 1, 0 );
-    for ( int m = 0; m < n; ++m )
-        vtxdist[supplier[m] + 1]++;
-    for ( int r = 0; r < _comm_size; ++r )
-        vtxdist[r + 1] += vtxdist[r];
-    std::vector<int> gid_of_m( n ), m_of_gid( n );
-    {
-        std::vector<idx_t> cursor( vtxdist.begin(), vtxdist.end() - 1 );
-        for ( int m = 0; m < n; ++m )
-        {
-            const int g = static_cast<int>( cursor[supplier[m]]++ );
-            gid_of_m[m] = g;
-            m_of_gid[g] = m;
-        }
-    }
-    std::unordered_map<MortonKey, int> m_of_key;
-    m_of_key.reserve( n );
-    for ( int m = 0; m < n; ++m )
-        m_of_key[cells[vtx[m]].key] = m;
-
-    // Local rows: parent-child edges between non-shared cells (M2M and L2L
-    // traffic), and same-depth face/edge/corner neighbours (near-field and
-    // M2L proximity). A parent-child edge weighs 27 and a neighbour edge 1, so
-    // one parent-child edge outweighs all 26 neighbours of a cell; with unit
-    // weights ParMETIS cuts more parent-child pairs than the vote rule
-    // (fix-hang-rebalance-progress-log.md, H2 partitioner arm). Symmetric by
-    // construction.
-    constexpr idx_t parent_child_weight = 27;
-    const idx_t g_lo = vtxdist[_rank];
-    const idx_t n_local = vtxdist[_rank + 1] - g_lo;
-    std::vector<idx_t> xadj( 1, 0 ), adjncy, adjwgt, vwgt( n_local * ncon, 0 );
-    auto add_edge = [&]( MortonKey k, idx_t w )
-    {
-        auto it = m_of_key.find( k );
-        if ( it != m_of_key.end() )
-        {
-            adjncy.push_back( gid_of_m[it->second] );
-            adjwgt.push_back( w );
-        }
-    };
-    for ( idx_t l = 0; l < n_local; ++l )
-    {
-        const CellInfo& c = cells[vtx[m_of_gid[g_lo + l]]];
-        if ( c.depth > 0 )
-            add_edge( parent_key( c.key ), parent_child_weight );
-        if ( !c.is_leaf )
-            for ( int oct = 0; oct < MAX_CHILDREN; ++oct )
-                add_edge( child_key( c.key, oct ), parent_child_weight );
-        uint64_t ijk[3];
-        key_to_lattice( c.key, c.depth, ijk );
-        const int64_t side = int64_t( 1 ) << c.depth;
-        for ( int dx = -1; dx <= 1; ++dx )
-            for ( int dy = -1; dy <= 1; ++dy )
-                for ( int dz = -1; dz <= 1; ++dz )
+            const int n_depths = std::max( 0, deepest - _replication_depth );
+            const int n_groups = std::min( 3, n_depths );
+            for ( int g = 0, lo = _replication_depth + 1; g < n_groups; ++g )
+            {
+                const int width =
+                    n_depths / n_groups + ( g < n_depths % n_groups ? 1 : 0 );
+                const PartitionBand band{ lo, lo + width - 1 };
+                lo += width;
+                int count = 0;
+                for ( int i : vtx )
+                    count += ( cells[i].depth >= band.depth_lo &&
+                               cells[i].depth <= band.depth_hi );
+                if ( count >= 4 * _comm_size )
                 {
-                    const int64_t nb[3] = { static_cast<int64_t>( ijk[0] ) + dx,
-                                            static_cast<int64_t>( ijk[1] ) + dy,
-                                            static_cast<int64_t>( ijk[2] ) + dz };
-                    if ( ( dx == 0 && dy == 0 && dz == 0 ) || nb[0] < 0 ||
-                         nb[1] < 0 || nb[2] < 0 || nb[0] >= side ||
-                         nb[1] >= side || nb[2] >= side )
-                        continue;
-                    const uint64_t nbu[3] = { static_cast<uint64_t>( nb[0] ),
-                                              static_cast<uint64_t>( nb[1] ),
-                                              static_cast<uint64_t>( nb[2] ) };
-                    add_edge( lattice_to_key( nbu, c.depth ), 1 );
+                    _bands.push_back( band );
+                    band_cells.push_back( count );
                 }
-        xadj.push_back( static_cast<idx_t>( adjncy.size() ) );
-
-        // Constraint 0: particles (P2P, P2M, L2P work). Constraint 1 + b: one
-        // per cell in band b (M2M, M2L, L2L work).
-        vwgt[l * ncon] = c.is_leaf ? c.global_count : 0;
-        for ( int b = 0; b < num_bands; ++b )
-            if ( c.depth >= _bands[b].depth_lo && c.depth <= _bands[b].depth_hi )
-                vwgt[l * ncon + 1 + b] = 1;
-    }
-
-    // ParMETIS rejects a rank with no vertices: solve on the ranks that have
-    // some, ordered as in vtxdist.
-    MPI_Comm pm_comm;
-    MPI_Comm_split( _comm, n_local > 0 ? 0 : MPI_UNDEFINED, _rank, &pm_comm );
-    std::vector<idx_t> pm_vtxdist( 1, 0 );
-    for ( int r = 0; r < _comm_size; ++r )
-        if ( vtxdist[r + 1] > vtxdist[r] )
-            pm_vtxdist.push_back( vtxdist[r + 1] );
-    const int n_keep = static_cast<int>( pm_vtxdist.size() ) - 1;
-
-    std::vector<idx_t> part( n_local, _rank );
-    int pm_status = METIS_OK;
-    if ( pm_comm != MPI_COMM_NULL )
-    {
-        idx_t wgtflag = 3; // vertex and edge weights
-        idx_t numflag = 0;
-        idx_t pm_ncon = ncon;
-        idx_t nparts = _comm_size;
-        idx_t edgecut = 0;
-        std::vector<real_t> tpwgts( static_cast<size_t>( ncon ) * _comm_size,
-                                    real_t( 1 ) / real_t( _comm_size ) );
-        std::vector<real_t> ubvec( ncon,
-                                   static_cast<real_t>( _imbalance_tolerance ) );
-        // use options, no debug output, fixed seed, and part[] on input is the
-        // current partition (sub-domains need not match processes).
-        idx_t options[4] = { 1, 0, 15, PARMETIS_PSR_UNCOUPLED };
-        idx_t dummy_adj = 0, dummy_wgt = 1;
-        idx_t* adj = adjncy.empty() ? &dummy_adj : adjncy.data();
-        idx_t* adj_w = adjwgt.empty() ? &dummy_wgt : adjwgt.data();
-        if ( adaptive && n_keep >= 2 )
-        {
-            std::vector<idx_t> vsize( n_local, 1 );
-            real_t itr = 100.0; // inter-processor comm vs. redistribution cost
-            pm_status = ParMETIS_V3_AdaptiveRepart(
-                pm_vtxdist.data(), xadj.data(), adj, vwgt.data(), vsize.data(),
-                adj_w, &wgtflag, &numflag, &pm_ncon, &nparts, tpwgts.data(),
-                ubvec.data(), &itr, options, &edgecut, part.data(), &pm_comm );
+            }
         }
-        else
-        {
-            pm_status = ParMETIS_V3_PartKway(
-                pm_vtxdist.data(), xadj.data(), adj, vwgt.data(), adj_w,
-                &wgtflag, &numflag, &pm_ncon, &nparts, tpwgts.data(),
-                ubvec.data(), options, &edgecut, part.data(), &pm_comm );
-        }
-        MPI_Comm_free( &pm_comm );
-    }
-    int pm_failed = ( pm_status != METIS_OK ) ? 1 : 0;
-    MPI_Allreduce( MPI_IN_PLACE, &pm_failed, 1, MPI_INT, MPI_MAX, _comm );
-    if ( pm_failed )
-        throw std::runtime_error(
-            std::string( "TreePartitioner::partition_cells: ParMETIS_V3_" ) +
-            ( adaptive && n_keep >= 2 ? "AdaptiveRepart" : "PartKway" ) +
-            " did not return METIS_OK on at least one rank" );
+        num_bands = static_cast<int>( _bands.size() );
+        ncon = 1 + num_bands;
 
-    // Every rank gets the full key -> rank map its consumers read.
-    std::vector<int> counts( _comm_size ), displs( _comm_size );
-    for ( int r = 0; r < _comm_size; ++r )
-    {
-        displs[r] = static_cast<int>( vtxdist[r] );
-        counts[r] = static_cast<int>( vtxdist[r + 1] - vtxdist[r] );
+        result.reserve( n );
+        if ( _comm_size == 1 )
+        {
+            for ( int m = 0; m < n; ++m )
+                result[cells[vtx[m]].key] = 0;
+            return result;
+        }
+
+        long long n_minmax[2] = { n, -static_cast<long long>( n ) };
+        MPI_Allreduce( MPI_IN_PLACE, n_minmax, 2, MPI_LONG_LONG, MPI_MAX, _comm );
+        if ( n_minmax[0] != -n_minmax[1] )
+            throw std::runtime_error(
+                "TreePartitioner::partition_cells: ranks disagree on the vertex "
+                "count (max " +
+                std::to_string( n_minmax[0] ) + ", min " +
+                std::to_string( -n_minmax[1] ) + ")" );
+
+        // Supplier rank of each vertex. partition: rank r supplies the r-th
+        // contiguous block of the Morton list. repartition: a cell's previous
+        // owner supplies it; cells new to the tree follow the block rule.
+        std::vector<long long> block_start( _comm_size + 1 );
+        for ( int r = 0; r <= _comm_size; ++r )
+            block_start[r] = static_cast<long long>( r ) * n / _comm_size;
+        std::vector<int> supplier( n );
+        for ( int m = 0; m < n; ++m )
+        {
+            supplier[m] = static_cast<int>(
+                std::upper_bound( block_start.begin(), block_start.end() - 1, m ) -
+                block_start.begin() - 1 );
+            if ( adaptive )
+            {
+                auto it = _cell_owner_map.find( cells[vtx[m]].key );
+                if ( it != _cell_owner_map.end() && it->second >= 0 &&
+                     it->second < _comm_size )
+                    supplier[m] = it->second;
+            }
+        }
+
+        // ParMETIS global IDs must be contiguous per rank: number vertices by
+        // (supplier, Morton position).
+        vtxdist.assign( _comm_size + 1, 0 );
+        for ( int m = 0; m < n; ++m )
+            vtxdist[supplier[m] + 1]++;
+        for ( int r = 0; r < _comm_size; ++r )
+            vtxdist[r + 1] += vtxdist[r];
+        gid_of_m.assign( n, 0 );
+        m_of_gid.assign( n, 0 );
+        {
+            std::vector<idx_t> cursor( vtxdist.begin(), vtxdist.end() - 1 );
+            for ( int m = 0; m < n; ++m )
+            {
+                const int g = static_cast<int>( cursor[supplier[m]]++ );
+                gid_of_m[m] = g;
+                m_of_gid[g] = m;
+            }
+        }
+        std::unordered_map<MortonKey, int> m_of_key;
+        m_of_key.reserve( n );
+        for ( int m = 0; m < n; ++m )
+            m_of_key[cells[vtx[m]].key] = m;
+
+        // Local rows: parent-child edges between non-shared cells (M2M and L2L
+        // traffic), and same-depth face/edge/corner neighbours (near-field and
+        // M2L proximity). A parent-child edge weighs 27 and a neighbour edge 1, so
+        // one parent-child edge outweighs all 26 neighbours of a cell; with unit
+        // weights ParMETIS cuts more parent-child pairs than the vote rule
+        // (fix-hang-rebalance-progress-log.md, H2 partitioner arm). Symmetric by
+        // construction.
+        constexpr idx_t parent_child_weight = 27;
+        const idx_t g_lo = vtxdist[_rank];
+        n_local = vtxdist[_rank + 1] - g_lo;
+        xadj.assign( 1, 0 );
+        vwgt.assign( n_local * ncon, 0 );
+        auto add_edge = [&]( MortonKey k, idx_t w )
+        {
+            auto it = m_of_key.find( k );
+            if ( it != m_of_key.end() )
+            {
+                adjncy.push_back( gid_of_m[it->second] );
+                adjwgt.push_back( w );
+            }
+        };
+        for ( idx_t l = 0; l < n_local; ++l )
+        {
+            const CellInfo& c = cells[vtx[m_of_gid[g_lo + l]]];
+            if ( c.depth > 0 )
+                add_edge( parent_key( c.key ), parent_child_weight );
+            if ( !c.is_leaf )
+                for ( int oct = 0; oct < MAX_CHILDREN; ++oct )
+                    add_edge( child_key( c.key, oct ), parent_child_weight );
+            uint64_t ijk[3];
+            key_to_lattice( c.key, c.depth, ijk );
+            const int64_t side = int64_t( 1 ) << c.depth;
+            for ( int dx = -1; dx <= 1; ++dx )
+                for ( int dy = -1; dy <= 1; ++dy )
+                    for ( int dz = -1; dz <= 1; ++dz )
+                    {
+                        const int64_t nb[3] = { static_cast<int64_t>( ijk[0] ) + dx,
+                                                static_cast<int64_t>( ijk[1] ) + dy,
+                                                static_cast<int64_t>( ijk[2] ) + dz };
+                        if ( ( dx == 0 && dy == 0 && dz == 0 ) || nb[0] < 0 ||
+                             nb[1] < 0 || nb[2] < 0 || nb[0] >= side ||
+                             nb[1] >= side || nb[2] >= side )
+                            continue;
+                        const uint64_t nbu[3] = { static_cast<uint64_t>( nb[0] ),
+                                                  static_cast<uint64_t>( nb[1] ),
+                                                  static_cast<uint64_t>( nb[2] ) };
+                        add_edge( lattice_to_key( nbu, c.depth ), 1 );
+                    }
+            xadj.push_back( static_cast<idx_t>( adjncy.size() ) );
+
+            // Constraint 0: particles (P2P, P2M, L2P work). Constraint 1 + b: one
+            // per cell in band b (M2M, M2L, L2L work).
+            vwgt[l * ncon] = c.is_leaf ? c.global_count : 0;
+            for ( int b = 0; b < num_bands; ++b )
+                if ( c.depth >= _bands[b].depth_lo && c.depth <= _bands[b].depth_hi )
+                    vwgt[l * ncon + 1 + b] = 1;
+        }
     }
-    std::vector<int> local_parts( part.begin(), part.end() );
-    std::vector<int> all_parts( n );
-    MPI_Allgatherv( local_parts.data(), static_cast<int>( n_local ), MPI_INT,
-                    all_parts.data(), counts.data(), displs.data(), MPI_INT,
-                    _comm );
+
+    int n_keep = 0;
+    std::vector<int> all_parts;
+    {
+        CANOPY_SCOPED_TIMER_DETAILED(
+            Canopy::Profiling::TIMER_PARTITION_PARMETIS );
+        // ParMETIS rejects a rank with no vertices: solve on the ranks that have
+        // some, ordered as in vtxdist.
+        MPI_Comm pm_comm;
+        MPI_Comm_split( _comm, n_local > 0 ? 0 : MPI_UNDEFINED, _rank, &pm_comm );
+        std::vector<idx_t> pm_vtxdist( 1, 0 );
+        for ( int r = 0; r < _comm_size; ++r )
+            if ( vtxdist[r + 1] > vtxdist[r] )
+                pm_vtxdist.push_back( vtxdist[r + 1] );
+        n_keep = static_cast<int>( pm_vtxdist.size() ) - 1;
+
+        std::vector<idx_t> part( n_local, _rank );
+        int pm_status = METIS_OK;
+        if ( pm_comm != MPI_COMM_NULL )
+        {
+            idx_t wgtflag = 3; // vertex and edge weights
+            idx_t numflag = 0;
+            idx_t pm_ncon = ncon;
+            idx_t nparts = _comm_size;
+            idx_t edgecut = 0;
+            std::vector<real_t> tpwgts( static_cast<size_t>( ncon ) * _comm_size,
+                                        real_t( 1 ) / real_t( _comm_size ) );
+            std::vector<real_t> ubvec( ncon,
+                                       static_cast<real_t>( _imbalance_tolerance ) );
+            // use options, no debug output, fixed seed, and part[] on input is the
+            // current partition (sub-domains need not match processes).
+            idx_t options[4] = { 1, 0, 15, PARMETIS_PSR_UNCOUPLED };
+            idx_t dummy_adj = 0, dummy_wgt = 1;
+            idx_t* adj = adjncy.empty() ? &dummy_adj : adjncy.data();
+            idx_t* adj_w = adjwgt.empty() ? &dummy_wgt : adjwgt.data();
+            if ( adaptive && n_keep >= 2 )
+            {
+                std::vector<idx_t> vsize( n_local, 1 );
+                real_t itr = 100.0; // inter-processor comm vs. redistribution cost
+                pm_status = ParMETIS_V3_AdaptiveRepart(
+                    pm_vtxdist.data(), xadj.data(), adj, vwgt.data(), vsize.data(),
+                    adj_w, &wgtflag, &numflag, &pm_ncon, &nparts, tpwgts.data(),
+                    ubvec.data(), &itr, options, &edgecut, part.data(), &pm_comm );
+            }
+            else
+            {
+                pm_status = ParMETIS_V3_PartKway(
+                    pm_vtxdist.data(), xadj.data(), adj, vwgt.data(), adj_w,
+                    &wgtflag, &numflag, &pm_ncon, &nparts, tpwgts.data(),
+                    ubvec.data(), options, &edgecut, part.data(), &pm_comm );
+            }
+            MPI_Comm_free( &pm_comm );
+        }
+        int pm_failed = ( pm_status != METIS_OK ) ? 1 : 0;
+        MPI_Allreduce( MPI_IN_PLACE, &pm_failed, 1, MPI_INT, MPI_MAX, _comm );
+        if ( pm_failed )
+            throw std::runtime_error(
+                std::string( "TreePartitioner::partition_cells: ParMETIS_V3_" ) +
+                ( adaptive && n_keep >= 2 ? "AdaptiveRepart" : "PartKway" ) +
+                " did not return METIS_OK on at least one rank" );
+
+        // Every rank gets the full key -> rank map its consumers read.
+        std::vector<int> counts( _comm_size ), displs( _comm_size );
+        for ( int r = 0; r < _comm_size; ++r )
+        {
+            displs[r] = static_cast<int>( vtxdist[r] );
+            counts[r] = static_cast<int>( vtxdist[r + 1] - vtxdist[r] );
+        }
+        std::vector<int> local_parts( part.begin(), part.end() );
+        all_parts.assign( n, 0 );
+        MPI_Allgatherv( local_parts.data(), static_cast<int>( n_local ), MPI_INT,
+                        all_parts.data(), counts.data(), displs.data(), MPI_INT,
+                        _comm );
+    }
+
     for ( int g = 0; g < n; ++g )
         if ( all_parts[g] < 0 || all_parts[g] >= _comm_size )
             throw std::runtime_error(

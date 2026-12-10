@@ -96,6 +96,8 @@ namespace Profiling
 static constexpr const char* TIMER_SETUP_TOTAL    = "setup_total";
 static constexpr const char* TIMER_BUILDER_BUILD  = "builder_build";
 static constexpr const char* TIMER_PARTITION      = "partition";
+static constexpr const char* TIMER_PARTITION_GRAPH    = "partition_graph";
+static constexpr const char* TIMER_PARTITION_PARMETIS = "partition_parmetis";
 static constexpr const char* TIMER_SORT_BY_LEAF   = "sort_by_leaf";
 static constexpr const char* TIMER_COMM_PLAN_BUILD = "comm_plan_build";
 
