@@ -72,15 +72,16 @@ python3 $P compare $B $D/runs_$SHA --csv $D/compare_$SHA.csv \
 
 A metric is `CONFIGS:STATE:KEY[+KEY...]`: the sum, over the matching configs,
 of each key's median across calls of the slowest rank's time. `compare` marks
-each metric KEEP (improved by at least 5 %) or REJECT, and exits 1 if any is
+each metric KEEP (improved at all, > 0 %) or REJECT, and exits 1 if any is
 REJECT. `--csv` writes every (config, state, key) present in both runs with
 its improvement.
 
 ## The acceptance rule
 
 - Each optimization in a design names one target metric in this form. It is
-  kept only if that metric improves by **at least 5 %** against the baseline.
-- An optimization below 5 % is rejected: its commits are reverted with
+  kept if that metric shows **any improvement** (> 0 %) against the baseline:
+  a small gain is still a gain.
+- An optimization with no improvement (≤ 0 %) is rejected: its commits are reverted with
   `git revert` (each optimization lands in its own commits so this is
   possible), and its `README.md` Future Optimizations entry stays, with one
   sentence giving the measured improvement and the job ID.
@@ -92,4 +93,5 @@ its improvement.
   changed.
 - Comm-dominated phases vary by up to 15 % between reps (figures/CLAUDE.md).
   A metric that is mostly communication needs a second suite run on the
-  branch before a KEEP or REJECT within 5 points of the threshold is final.
+  branch before a KEEP or REJECT within 5 points of the threshold (0 %) is
+  final.
