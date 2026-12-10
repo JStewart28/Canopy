@@ -683,3 +683,130 @@ baseline `f3pyUehLtCaK`.
 **Affects:** V1 — O3 is KEEP; undo revert `8cc17df` and write O3's README
 entry as kept. The prompt `tasks/opt-exact-maintain_V1.md` is updated to
 match.
+
+## V1
+
+**Commits:** `[V1]` README commits `ae1f106` (O1 kept, O2 rejected) and
+`e1353c8` (O3 kept); O2 revert `ee647b8` (of `66edec0`); O3 revert `8cc17df`
+(of `56b53aa`, made under the 5 % rule) and its undo `ecf6a35` (`[O3]`,
+restores `56b53aa`); the docs commit that records this section.
+**Jobs:**
+- `f3qAcudUXfZ9` (V1j), `scripts/tuolumne/opt_profile/run_opt_profile.flux`,
+  stage `/p/lustre5/stewartj/Canopy/opt_exact-maintain/stage_b7a915f`, output
+  `/p/lustre5/stewartj/Canopy/opt_exact-maintain/runs_b7a915f`, log
+  `/p/lustre5/stewartj/Canopy/opt_logs/canopy-opt-profile.f3qAcudUXfZ9.log`:
+  `INACTIVE`, exit 0; provenance `commit:` `b7a915f3b9860b93a6553b0cb957d0c1a99db9a3`
+  = `stage_b7a915f/COMMIT`, empty uncommitted list; all twelve launches have
+  done markers (the four 16-rank ones `rc=139`), ends `### suite status=0`.
+- `f3qAsWEVeaeK` (step 4, second run), same script and stage, output
+  `/p/lustre5/stewartj/Canopy/opt_exact-maintain/runs_b7a915f_r2`, log
+  `/p/lustre5/stewartj/Canopy/opt_logs/canopy-opt-profile.f3qAsWEVeaeK.log`:
+  `INACTIVE`, exit 0, ran 13:19:38-13:34:57; same provenance commit; twelve
+  done markers (the same four `rc=139`), ends `### suite status=0`.
+- `f3qBJZHwmsKd` (step 7, gate `v`),
+  `scripts/tuolumne/run_ctest_opt_exact_maintain.flux v 'TreeBuilder|TreePartitioner|CommunicationPlan|DownwardSweep|FarFieldContract|LaplaceSolve|CartesianTaylorSolve|MultiSolve'`;
+  log `build-tuolumne/canopy-ctest-opt-exact-maintain.f3qBJZHwmsKd.log`,
+  `build-tuolumne/ctest-oem-v-{serial,hip}.f3qBJZHwmsKd.LastTest.log`:
+  `INACTIVE`, exit 0, 14:14:35-14:30:23; provenance `git HEAD`
+  `e1353c8` (O2 reverted, O3 restored), binaries built from 13:50 on, after
+  `ecf6a35`. SERIAL `100% tests passed, 0 tests failed out of 48`
+  (`ctest SERIAL rc=0`), HIP `… out of 32` (`ctest HIP rc=0`): every entry
+  that passed in O0 passes.
+
+- **Decisions (from the prompt).** README for a kept O2 or O3 is a rewrite,
+  not a delete; only O1's own entry is deleted on KEEP. A REJECT reverts code
+  commits only (O1 `7122ffc`, `f316097`; O2 `66edec0`; O3 `56b53aa`), never
+  `[O0]`, `[O3-timers]` `b378eb4` or the `tasks/`/`scripts/`-only `[O<k>]`
+  commits. `rc=139` on `lap_np16`, `lap_w16`, `ct_np16`, `ct_w16` is README
+  Known Issues "Multi-node HIP runs of `scaling_breakdown` segfault at exit"
+  (the baseline `f3pyUehLtCaK` shows the same four); the `*.core` files in
+  the run directories stay. Step 4: O3's first-run improvement (+5.0 %) is in
+  the second-run window, so the second run was submitted first and O1/O2
+  settled while it ran. Acceptance threshold is > 0 % (user decision, section
+  "V1 — acceptance rule changed" above); the 5 % `drv_call_wall` rule is
+  unchanged. O3 is judged on the mean of its two runs.
+- **`compare`, run 1** (`python3 scripts/tuolumne/opt_profile/opt_profile.py
+  compare /p/lustre5/stewartj/Canopy/opt_baseline/runs $D/runs_b7a915f --csv
+  $D/compare_b7a915f.csv` with the three `--metric` specs of **Do** 3), rc 0:
+  ```
+  KEEP rep_exact_*:maintain:builder_build: base 3.518570e-02 s  new 1.299450e-03 s  improvement +96.3% (threshold 0%)
+  KEEP rep_exact_*:maintain:comm_plan_build: base 7.598148e-01 s  new 6.975446e-01 s  improvement +8.2% (threshold 0%)
+  KEEP rep_exact_*:maintain:repartition: base 4.112169e-02 s  new 3.907286e-02 s  improvement +5.0% (threshold 0%)
+  ```
+  Under the earlier 5 % default the same run printed the same numbers with
+  `repartition` REJECT (rc 1).
+- **`compare`, run 2** (same, `$D/runs_b7a915f_r2`, `--csv
+  $D/compare_b7a915f_r2.csv`), rc 0:
+  ```
+  KEEP rep_exact_*:maintain:builder_build: base 3.518570e-02 s  new 1.360008e-03 s  improvement +96.1% (threshold 0%)
+  KEEP rep_exact_*:maintain:comm_plan_build: base 7.598148e-01 s  new 6.935333e-01 s  improvement +8.7% (threshold 0%)
+  KEEP rep_exact_*:maintain:repartition: base 4.112169e-02 s  new 4.021702e-02 s  improvement +2.2% (threshold 0%)
+  ```
+- **`drv_call_wall` rows at or below −5 %.**
+  - `rep_exact_np04 maintain` −10.2 % (run 1), −11.5 % (run 2). Attributable
+    to O2: in the same rows `commplan_finalize_p2p` goes 23.1 → 100.0 ms
+    (−333 %) and `comm_plan_build` 202.6 → 247.5 ms (−22.2 %), while O1's
+    `builder_build` improves 93.7 % and O3's `repartition` 2.8 % (run 1). The
+    maintain call runs O1 (`_rekey_migrated`), O2 (indexed finalizers) and O3
+    (`partition_cells`); only O2's code regresses.
+  - `lap_w16 warmA` −8.8 % (run 1; −3.6 % in run 2): a solve (immediate
+    second solve), no maintenance; the deltas are `m2l_allreduce` (−34 %),
+    `dn_pre_m2l`, `dn_post_m2l`. None of O1 (`_finish_topology_*`), O2 (plan
+    build) or O3 (`partition_cells`) runs in it. Not attributable.
+  - `lap_np01 warmB` −8.1 % (run 2; −4.5 % in run 1): a solve after step 5;
+    deltas in `dn_build_ilist` and `downward_total`. No changed code runs.
+    Not attributable.
+  - `lap_np04 cold` −9.3 % (run 2; −0.4 % in run 1): the first solve after
+    setup; deltas in `m2l_comm`, `m2l_allreduce`, `ilist_s5_csr_build`. No
+    changed code runs. Not attributable.
+- **Verdicts.**
+  - **O1 KEEP**: `builder_build` +96.3 % (35.19 → 1.30 ms), +96.1 % in run 2;
+    no attributable regression. Commits `f316097`, `7122ffc` present. README:
+    "Replace the second tree build of a maintenance call with `rebin`"
+    deleted; "Build the rebin mirrors only when `rebin` needs them" rewritten
+    to the residual (`_full_setup`'s first build, once per `setup()`,
+    `rebuild()` or escape; not measured) (`ae1f106`).
+  - **O2 REJECT**: `comm_plan_build` +8.2 % (759.8 → 697.5 ms; +8.7 % in run
+    2) clears the threshold, but the attributable `rep_exact_np04 maintain`
+    `drv_call_wall` regression (−10.2 %) rejects it. Reverted `ee647b8`.
+    README "Rebuild the communication plan incrementally, or into flat arrays"
+    keeps its text and ends with the measured sentence and job IDs.
+  - **O3 KEEP**: `repartition` +5.0 % and +2.2 %, mean +3.6 % > 0 %; no
+    attributable regression. `56b53aa` present again via `ecf6a35`. README
+    "Partition cost on small trees" holds only the serial-METIS candidate
+    (noting it changes the partition and the np 2
+    `LaplaceSolve.bitForBitArtifacts` references), one sentence that the graph
+    uses a key-sorted lookup, and the measured sentence (`e1353c8`).
+- **`partition_graph` / `partition_parmetis`** (new keys, no baseline row, so
+  from `opt_profile.py summary`, `maintain` median of the slowest rank): run 1
+  `rep_exact_np01` `partition_graph` 1.453 ms; `rep_exact_np04`
+  `partition_graph` 8.859 ms, `partition_parmetis` 7.493 ms. Run 2: 1.544 ms;
+  9.028 ms, 7.652 ms. At np 1 `partition_cells` returns after the vertex sort,
+  so there is no `partition_parmetis` row.
+- **Rekey fallback count.** 0 `[Canopy diag] rekey fallback` lines in
+  `$D/runs_b7a915f/rep_*.log` (and 0 in `runs_b7a915f_r2`). `maintain_replay`
+  calls `Profiling::set_reporting(false)`
+  (`examples/06_maintain_replay/maintain_replay.cpp:627`), and the line prints
+  only when reporting is enabled, so this zero is not evidence on its own; O1's
+  gate count is 0 (`ctest-oem-o1-serial.fKyyveeb1.LastTest.log` and the HIP
+  log).
+- **Build.** The 16 targets `Canopy_Test_<S>_MPI_{SERIAL,HIP}` of the eight
+  stems, `nohup bash build-tuolumne/oem_o3_make.sh build-tuolumne/v1_make.log
+  …`, at HEAD `e1353c8` (`src` = `56b53aa` with `66edec0` reverted): log ends
+  `BUILD_RC=0`; no warning names `Canopy_Solver.hpp`,
+  `Canopy_CommunicationPlan.hpp` or `Canopy_TreePartitioner.hpp`; every warning
+  is a Kokkos HIP `-Wpass-failed` occupancy one. Two earlier attempts were
+  stopped by hand, not failed: the first when O3 was reverted under the 5 %
+  rule, the second when the rule changed (logs
+  `build-tuolumne/v1_make_aborted{,2}.log`).
+- **README scope.** `git diff 5c0363b -- README.md` has four hunks: the three
+  Future Optimizations regions of the four named entries, and `:425` (the
+  `opt_profile/` pointer), which comes from `5902fb6`, a commit before O0, not
+  from V1.
+- **Design doc.** "Current state" bullets on the indexed finalizers (O2
+  reverted) and on `partition_cells` (O3 restored, line numbers of the
+  restored file) rewritten.
+
+**Affects:** the sweep — O2's code is reverted (`ee647b8`), so the O2-only
+items (`_key_rank`, `group_by_target_ranked`, the O2 scripts' targets) are no
+longer in `src/`; O3's `b378eb4` timers and `56b53aa` are in.

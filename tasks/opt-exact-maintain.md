@@ -263,18 +263,17 @@ acceptance rule per optimization and reverts any rejected one alone.
   it. O2's presorted, parallel finalize is not applied (V1 REJECT, revert
   `ee647b8`).
 - `partition_cells` times its vertex list, sort, bands, suppliers and graph
-  under the level-2 key `partition_graph` (`TreePartitioner.hpp:399`), and the
+  under the level-2 key `partition_graph` (`TreePartitioner.hpp:417`), and the
   communicator split, ParMETIS, failure `MPI_Allreduce` and `MPI_Allgatherv`
-  under `partition_parmetis` (`:578`), each in its own brace block
-  (`[O3-timers]` `b378eb4`). It sorts the vertices with a comparator that
-  shifts both keys per comparison, and `add_edge` finds a key's Morton
-  position through the `std::unordered_map` `m_of_key` (`:511`). It returns
-  early at `_comm_size == 1` after the vertex sort, inside the
-  `partition_graph` block (`:456`). O3's sorted-key lookup is not applied at
-  `HEAD`: a V1 session reverted it (`8cc17df`) under a 5 % threshold, but under
-  this design's rule (V1 step 6, any improvement) O3 is KEEP (mean +3.6 % over
-  two runs), so V1 restores it with `git revert 8cc17df`.
-  Its profiling block (`:660`, rank 0, `reporting_enabled()` only) is off
+  under `partition_parmetis` (`:599`), each in its own brace block
+  (`[O3-timers]` `b378eb4`). It sorts the vertices on keys shifted once per
+  vertex, and `add_edge` finds a key's Morton position with
+  `impl::find_sorted_key` (`:389`, called at `:550`) in a key-sorted
+  `(key, m)` vector (O3, kept by V1: `56b53aa`, reverted as `8cc17df` and
+  restored as `ecf6a35`). It returns early at `_comm_size == 1` after the
+  vertex sort, inside the `partition_graph` block (`:474`), so at np 1 only the
+  sort is on O3's path.
+  Its profiling block (`:680`, rank 0, `reporting_enabled()` only) is off
   in the suite: `maintain_replay` calls `set_reporting(false)`
   (`maintain_replay.cpp:627`).
 - The baseline for all metrics is `/p/lustre5/stewartj/Canopy/opt_baseline/runs`
@@ -596,7 +595,7 @@ than Kokkos HIP occupancy ones. `stage_b7a915f/COMMIT` is
 `DIRTY` is empty. The wrapper printed job `f3qAcudUXfZ9`, which was running
 (`R`, `tuolumne[1018-1021]`) at the confirming query.
 
-### V1 — Judge each optimization against the baseline and settle README — **NOT STARTED**
+### V1 — Judge each optimization against the baseline and settle README — **DONE**
 **Depends on:** V1j
 **Fill in:** `README.md` Future Optimizations entries "Replace the second tree
 build of a maintenance call with `rebin`", "Rebuild the communication plan
@@ -689,6 +688,26 @@ rejected: revert commits present, entry ends with the measured sentence and
 job ID); no
 kept optimization has an attributable `drv_call_wall` regression of 5 % or
 more; if step 7 ran, gate `v` passes every entry that passed in O0.
+
+**Met.** Both suite runs (`f3qAcudUXfZ9`, `f3qAsWEVeaeK`, stage
+`stage_b7a915f`) end `### suite status=0` with provenance commit equal to
+`stage_b7a915f/COMMIT`; only the four 16-rank launches exit `rc=139` (Known
+Issues). `compare` with exactly the three metrics against `opt_baseline/runs`
+(threshold 0 %): `builder_build` +96.3 % / +96.1 %, `comm_plan_build` +8.2 % /
++8.7 %, `repartition` +5.0 % / +2.2 % (mean +3.6 %); output in the log. O1
+KEEP: `f316097`, `7122ffc` present, its README entry deleted, rebin-mirrors
+entry rewritten to the residual. O2 REJECT on its attributable
+`rep_exact_np04 maintain` `drv_call_wall` regression (−10.2 % / −11.5 %, from
+`commplan_finalize_p2p`): reverted `ee647b8`, entry ends with the measured
+sentence and job ID. O3 KEEP: `56b53aa` present (revert `8cc17df` undone by
+`ecf6a35`), entry holds the serial-METIS candidate, the sorted-lookup sentence
+and the measured sentence. The other `drv_call_wall` rows at or below −5 %
+(`lap_w16` warmA, `lap_np01` warmB, `lap_np04` cold, each in one run only) are
+solves that run no changed code. The 16-target rebuild (`v1_make.log`,
+`BUILD_RC=0`) has no warning naming the three changed headers. Gate `v`
+`f3qBJZHwmsKd` at `e1353c8`: SERIAL 48/48, HIP 32/32, both `rc=0`.
+`git diff 5c0363b -- README.md` touches only the four entries plus the
+`:425` pointer from the earlier commit `5902fb6`.
 
 ## Known risks
 
