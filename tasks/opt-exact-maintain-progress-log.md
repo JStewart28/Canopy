@@ -262,3 +262,109 @@ remains.
    replaces a segfault, so it is not charged to O1.
 
 **Affects:** none
+
+## O2
+
+**Commits:** `66edec0` `[O2] presorted, parallel finalize of the indexed communication plan`;
+`75aebbb` `[O2] scripts` (step 6 and step 7 batch scripts); the `[O2]` docs
+commit that follows (design doc DONE + this section).
+**Jobs:** gate `f3q9qEnWxQ9m`,
+`scripts/tuolumne/run_ctest_opt_exact_maintain.flux o2 'CommunicationPlan|DownwardSweep|FarFieldContract|LaplaceSolve|MultiSolve'`;
+log `build-tuolumne/canopy-ctest-opt-exact-maintain.f3q9qEnWxQ9m.log`,
+`build-tuolumne/ctest-oem-o2-{serial,hip}.f3q9qEnWxQ9m.LastTest.log`. Passing
+direction: HEAD `66edec0`, empty `git status --porcelain -- src examples tests`,
+SERIAL 30/30 (299 s), HIP 20/20 (175 s), both `rc=0`, job exit 0, 8.2 min.
+Step 6 `f3q9hzr1jUWs`, `scripts/tuolumne/run_oem_o2_threads.flux` (no
+arguments); log `build-tuolumne/canopy-oem-o2-threads.f3q9hzr1jUWs.log`. Passing
+direction: HEAD `66edec0`, clean `src`, `OMP_NUM_THREADS=8`,
+`*IndexedMatchesLegacy*` (`testIndexedMatchesLegacyDeep`, `…Basic`,
+`liveSetIndexedMatchesLegacy`) `PASSED 3 tests` on every rank, `N=1 rc=0`,
+`N=4 rc=0`. Step 7 `f3q9cu1SmdzP`, `scripts/tuolumne/run_oem_o2_fail.flux` (no
+arguments); log `build-tuolumne/canopy-oem-o2-fail.f3q9cu1SmdzP.log`. Failing
+direction, as intended: the log's provenance shows the one-line broken diff,
+`testIndexedMatchesLegacyBasic` `FAILED` on both ranks, `np=2 rc=1`.
+
+- **Decisions (from the task prompt).** The hash-driven finalizers
+  (`finalize_m2l_plan`, `finalize_p2p_plan`) and `sort_interaction_lists` are
+  untouched; only the declaration comment of `sort_interaction_lists` changes,
+  "(both builds)" → "(hash-driven build)". Map entries are created serially in
+  ascending target order with `try_emplace`, no `reserve`. A target key already
+  in the map throws `std::logic_error` ("… two target cells share key <k>"),
+  the guard against two fill iterations writing one list (R4); the code before
+  O2 merged such lists silently.
+- **Members and helper.** `std::vector<int> _key_rank` (per cell of the last
+  `build()`, position in ascending `(key, index)` order) and its scratch
+  `_key_order`, filled at the end of `build_index_tables` by `std::iota` and a
+  `std::sort` with the comparator key, then index: a strict order (R3).
+  Grouping scratch, reused per build: `_group_offsets` (`n_cells + 1`),
+  `_group_sources`, `_group_scratch` (`std::vector<std::pair<int,int>>`),
+  `_group_targets`, and the list-pointer arrays `_m2l_fill_lists`,
+  `_p2p_fill_lists`. No `Kokkos::View`. The helper is
+  `inline void impl::group_by_target_ranked( const std::vector<std::pair<int,int>>& pairs, const std::vector<int>& source_rank, int n_cells, std::vector<int>& offsets, std::vector<int>& sources, std::vector<std::pair<int,int>>& scratch )`:
+  counting sort by `source_rank[p.second]` into `scratch`, then a stable
+  counting sort of `scratch` by `p.first` into `sources`. Each scatter advances
+  `offsets[k]` in place and the final one shifts `offsets` back by one, so it
+  needs no per-call cursor vector (the old helper allocated one). The fill is
+  one `Kokkos::parallel_for` per finalizer
+  (`"finalize_m2l_fill_lists"`, `"finalize_p2p_fill_lists"`) over
+  `RangePolicy<DefaultHostExecutionSpace>`, capturing raw pointers by value;
+  iteration `i` resizes and writes only `*lists[i]`.
+- **`<numeric>`** is added to the header's includes for `std::iota`.
+- **Why rank order equals the old sort.** `MortonKey` is `uint64_t`, and both
+  `std::sort` on `(key, index)` pairs and the unsigned radix sort order by key;
+  a target never lists one source key twice, so ties never arise in a list.
+  The gate's `testIndexedMatchesLegacy*` and the step 6 run confirm it.
+- **Step 7 failure text.** With
+  `list[list.size() - 1 - j] = { cell[s].key, s };` in the M2L fill,
+  `Canopy_Test_CommunicationPlan_MPI_SERIAL --gtest_filter='*IndexedMatchesLegacyBasic*'`
+  at np 2: `tests/tstCommunicationPlan.hpp:135: Failure  Expected equality of
+  these values:  sources … it->second … m2l list of 2126061` (and 1475 more
+  "m2l list of <key>" failures across both ranks, none "p2p list of"), ending
+  `[  FAILED  ] CommunicationPlan.testIndexedMatchesLegacyBasic`. The broken
+  build reversed only the M2L fill, so the P2P lists stayed equal. Source
+  restored (`git status --porcelain -- src` empty, `src` equal to `66edec0`)
+  and all ten targets rebuilt before steps 6 and the gate ran.
+- **Tagged lines.** Helper `build-tuolumne/oem_tagged_compare.sh <base> <new> '<stems>'`
+  keeps a `LastTest.log`'s output of the ctest entries `^Canopy_Test_(<stems>)_MPI_SERIAL_np_[1-6]$`
+  (by its `N/M Testing:` headers), applies the design's `sed`/`grep`, sorts
+  and diffs. O0 vs O2 for the five stems: 1700 vs 1725 lines, no O0 line
+  missing, and the 25 extra lines equal, line for line, the 25 that O0 vs O1
+  gives for `MultiSolve|LaplaceSolve` (O1's `MigrateRekeyMatchesBuild`, which
+  is at HEAD). O1 vs O2 on `MultiSolve|LaplaceSolve`: 1425 = 1425, multisets
+  equal. So with O1's test lines removed, O2's tagged lines match O0's.
+- **`-Wall -Wextra`, `tstCommunicationPlan` SERIAL.** Helper
+  `build-tuolumne/wextra_commplan.sh <tag> [srcroot]` (adapted from
+  `wextra_multisolve.sh`; compiles `build-tuolumne/tests/SERIAL/tstCommunicationPlan_SERIAL.cpp`).
+  Before: `git archive 2cd4167` (`src`/`tests` equal to `5c0363b`); after:
+  `git archive 66edec0`. Both give the same 6 warnings: `CommunicationPlan.hpp`
+  unused parameter `ownership` ×2, `TreeBuilder.hpp` `-Wreorder-ctor` ×2 and
+  unused variable `inf` ×2 (host and gfx942 passes). O2 adds none. Lists:
+  `build-tuolumne/oem_o2_wextra_{before,after}.txt`.
+- **Build.** Only the ten `Canopy_Test_<S>_MPI_{SERIAL,HIP}` targets, each pass
+  `timeout 540 make -j 32 <targets>` until rc 0 (three passes for the first
+  build, three for the rebuild after step 7; the cut passes ended at the
+  timeout, never on an error). No warning names `Canopy_CommunicationPlan.hpp`
+  (only Kokkos HIP occupancy warnings). Log of the first build:
+  `build-tuolumne/oem_o2_build.log`.
+- **Removes, checked.** `git grep -n for_each_target_group` hits only `tasks/`;
+  neither indexed finalizer contains `sort_interaction_lists` or `std::sort`;
+  "both builds" appears nowhere in `src/`. The indexed-build section comment
+  above `build_index_tables` now says the hash-driven build sorts its lists and
+  the indexed build orders sources by `_key_rank` while grouping. Convention
+  greps against `5c0363b`: no `KOKKOS_ENABLE_`/`MPI_COMM_WORLD` added in `src/`,
+  no history words in `src tests examples`, `src/Canopy_Profiling.hpp`
+  unchanged, `README.md` untouched by O2.
+- **Design doc.** "Current state" bullet on the indexed finalizers rewritten to
+  describe the O2 grouping (it said they sort every list).
+- **Optimization opportunity.** `build_index_tables` now runs an
+  $O(n \log n)$ `std::sort` of the cell indices on every `build()`, timed under
+  `commplan_cell_map_fill`. If the `cells` vector handed to `build()` is
+  already in key order (not verified here), a `std::is_sorted` check could set
+  `_key_rank[i] = i` in $O(n)$. V1's `comm_plan_build` delta should be read
+  with this cost included. Not added to `Optimizations.md` (outside this
+  loop's writable paths).
+
+**Affects:** V1 — `comm_plan_build` after O2 includes the new `_key_rank` sort
+in `commplan_cell_map_fill` and loses the per-list sorts in
+`commplan_finalize_m2l` / `commplan_finalize_p2p`; judge the sum, not the
+finalize keys alone.

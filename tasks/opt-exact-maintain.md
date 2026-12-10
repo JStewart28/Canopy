@@ -254,10 +254,10 @@ acceptance rule per optimization and reverts any rejected one alone.
 - `rebin` sets every cell's `global_count` and the particle keys, reallocating
   `_particle_keys` only when its extent differs (`:1180-1181`). A stray's key
   is `ROOT_KEY`; strays count in no cell.
-- The indexed plan build is the default (`FmmConfig::indexed_comm_plan = true`)
-  and its finalizers sort every list after grouping
-  (`CommunicationPlan.hpp:1516`, `:1546`). `impl::for_each_target_group` has no
-  caller outside those two finalizers.
+- The indexed plan build is the default (`FmmConfig::indexed_comm_plan = true`).
+  Its finalizers group emissions with `impl::group_by_target_ranked` (by
+  `_key_rank`, then by target), create map entries serially and fill the lists
+  in a host `parallel_for`, with no per-list sort (O2).
 - `partition_cells` returns early at `_comm_size == 1` after the vertex sort
   (`TreePartitioner.hpp:444-449`), so at np 1 only the sort is on O3's path.
   Its profiling block (`:637-724`, rank 0, `reporting_enabled()` only) is off
@@ -430,7 +430,7 @@ changed file. No post-migration `build` is left in `_finish_topology_*`
 outside `_rekey_migrated`'s fallback, and the "Rebuild particle_keys" comment
 is gone.
 
-### O2 — Presorted, parallel finalize of the indexed communication plan — **NOT STARTED**
+### O2 — Presorted, parallel finalize of the indexed communication plan — **DONE**
 **Depends on:** O0
 **Fill in:** `src/Canopy_CommunicationPlan.hpp` — `build_index_tables`
 (adds `_key_rank`), `finalize_m2l_plan_indexed`, `finalize_p2p_plan_indexed`,
@@ -479,6 +479,24 @@ plan comparison at `:96-150`.
 **Exit criterion:** gate `o2` passes every entry that passed in O0; tagged lines
 match O0; step 6 passes at N = 1 and 4; the log records step 7's failure text
 and the `-Wall -Wextra` comparison for `tstCommunicationPlan` SERIAL.
+
+**Met.** Gate `f3q9qEnWxQ9m` (tag `o2`, HEAD `66edec0`, clean `git status` for
+`src examples tests`): SERIAL 30/30 and HIP 20/20 passed, as in O0. Tagged
+lines of the five stems: all 1700 of O0's appear in the O2 SERIAL log with the
+same multiplicity; the 25 extra lines are exactly those O1's
+`MigrateRekeyMatchesBuild` adds (O2's multiset equals O1's on the shared
+stems `MultiSolve|LaplaceSolve`). Step 6 (`f3q9hzr1jUWs`, HIP binary,
+`OMP_NUM_THREADS=8`, one APU per rank): `*IndexedMatchesLegacy*` passes, 3
+tests on every rank, at N = 1 and 4. Step 7 (`f3q9cu1SmdzP`, M2L lists filled
+in descending order): `testIndexedMatchesLegacyBasic` fails on both ranks at
+`tstCommunicationPlan.hpp:135` with "m2l list of <key>" (1476 such failures, no
+"p2p list of"). `-Wall -Wextra` for `tstCommunicationPlan` SERIAL gives the
+same 6 warnings before (`2cd4167`, source equal to `5c0363b`) and after
+(`66edec0`), including the 2 unused-`ownership` ones in
+`CommunicationPlan.hpp`; the build of the ten targets shows no warning from
+that header. `impl::for_each_target_group`, the `sort_interaction_lists()` call
+and the per-list `std::sort` in the indexed finalizers, and "both builds" are
+gone.
 
 ### O3 — Partition graph without per-edge hashing — **NOT STARTED**
 **Depends on:** O0
