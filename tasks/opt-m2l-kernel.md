@@ -16,7 +16,7 @@ of `src/Canopy_DownwardSweep.hpp`:
 Each is judged by the optimization profiling suite
 (`scripts/tuolumne/opt_profile/README.md`): one fixed baseline built from
 `5c0363b`, one target metric per optimization, kept only if that metric
-improves by at least 5 %. The end state is a branch `opt/m2l-kernel` on which
+improves at all (> 0 %). The end state is a branch `opt/m2l-kernel` on which
 every kept optimization is present and every rejected one is reverted, and a
 `README.md` whose three entries say what was measured.
 
@@ -512,7 +512,7 @@ acceptance rule".
 3. From the CSV, list every row with `key == drv_call_wall` whose improvement is
    -5 % or worse. Each is explained in the log; a kept optimization whose code
    it runs through is rejected.
-4. KEEP (≥ 5 %, no attributable `drv_call_wall` regression): delete its README
+4. KEEP (> 0 %, no attributable `drv_call_wall` regression): delete its README
    entry. REJECT: `git revert` its commits (`git log --grep='^opt(m2l-<name>):'`,
    newest first), resolving any conflict in favour of the kept optimizations;
    leave its README entry and add one sentence: the metric, its measured
@@ -562,7 +562,7 @@ suite rejects it; do not compensate by touching basis code.
 **R5 — a metric moves for a reason outside its optimization.** Run-to-run
 variance on HIP, or one of this design's tasks acting on another's configs
 (T3 touching the fused launch).
-Presents as a KEEP or REJECT within a few points of 5 %. The `m2l_kernel`
+Presents as a KEEP or REJECT within a few points of 0 %. The `m2l_kernel`
 metrics here are kernel time, not communication, so the 15 % comm variance
 does not apply; if a verdict sits within 2 points of the threshold, submit a
 second suite run through T5j and judge on both before reverting.

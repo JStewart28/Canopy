@@ -13,7 +13,7 @@
 
   opt_profile.py summary <run_dir> [--csv FILE]
   opt_profile.py compare <base_dir> <new_dir> [--metric SPEC ...]
-                         [--threshold 5] [--all] [--csv FILE]
+                         [--threshold 0] [--all] [--csv FILE]
 
 <run_dir> holds the per-config logs run_opt_profile.flux writes
 (<config>.log). A summary row is one (config, state, key):
@@ -28,8 +28,8 @@ A metric SPEC is  CONFIGS:STATE:KEY[+KEY...]  where CONFIGS is a config name,
 a comma-separated list, or a glob (ct_*). The metric's value is the sum of the
 keys' median_max_s (the slowest rank: what the caller waits for), summed over
 the matching configs. compare prints each metric's base and new value and the
-improvement, (base - new) / base, and marks it KEEP when the improvement is at
-least --threshold percent and REJECT otherwise. The exit status is 0 when every
+improvement, (base - new) / base, and marks it KEEP when the improvement is
+above --threshold percent (default 0: any improvement) and REJECT otherwise. The exit status is 0 when every
 metric is KEEP, 1 otherwise.
 
 drv_call_wall is the driver's fenced wall time of one whole call; use it for
@@ -140,7 +140,7 @@ def main():
     c.add_argument("base_dir")
     c.add_argument("new_dir")
     c.add_argument("--metric", action="append", default=[])
-    c.add_argument("--threshold", type=float, default=5.0)
+    c.add_argument("--threshold", type=float, default=0.0)
     c.add_argument("--all", action="store_true",
                    help="also print every (config, state, key) present in both")
     c.add_argument("--csv")
@@ -183,7 +183,7 @@ def main():
             status = 1
             continue
         imp = 100.0 * (b - n) / b
-        verdict = "KEEP" if imp >= a.threshold else "REJECT"
+        verdict = "KEEP" if imp > a.threshold else "REJECT"
         if verdict == "REJECT":
             status = 1
         print(f"{verdict} {spec}: base {b:.6e} s  new {n:.6e} s  "

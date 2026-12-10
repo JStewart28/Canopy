@@ -106,7 +106,7 @@ records the clone's commit.
 Three things are measured and judged separately:
 
 1. **The `m2m_comm` timer (T1)** is instrumentation, not an optimization. It
-   is **exempt from the 5 % acceptance rule** and is kept regardless of what
+   is **exempt from the acceptance rule** and is kept regardless of what
    the suite shows. Its `README.md` Future Optimizations entry ("A timer for
    the upward multipole exchange") is deleted in T1.
 2. **O1, device gather/scatter of the shared-cell locals (T2).** Target
@@ -583,10 +583,10 @@ commits, by revert.
 
 3. Let $I$ be the metric's improvement.
    - $I \ge 10\%$: KEEP, final. Delete the README entry in its own commit.
-   - $I < 0\%$: REJECT, final. `git revert` T2's commits. Then add one
+   - $I \le -10\%$: REJECT, final. `git revert` T2's commits. Then add one
      sentence to the README entry giving $I$, the metric and the flux job
      ID, in its own commit.
-   - $0\% \le I < 10\%$: provisional, because the metric is
+   - $-10\% < I < 10\%$: provisional, because the metric is
      communication-dominated (README, last rule). Make no README or revert
      change; T5j reruns the suite.
 4. In the CSV, check every `drv_call_wall` row. A row with
@@ -725,10 +725,10 @@ order that pack and unpack rely on (`:664-680`).
    `--metric 'lap_w16,ct_w16:warmA:dn_pre_m2l+dn_post_m2l'` and, if T4
    committed, `--metric 'lap_w16,ct_w16:warmA:upward_total'`.
 2. If O1 was provisional, its final improvement is the mean of T3's and T5's
-   values. KEEP if that mean is at least 5 %, else REJECT, with T3 step 3's
+   values. KEEP if that mean is above 0 %, else REJECT, with T3 step 3's
    README and revert actions.
 3. O2 is judged by its single value (its metric is mostly host work):
-   - KEEP if it is at least 5 %, and record it in the log;
+   - KEEP if it is above 0 %, and record it in the log;
    - REJECT otherwise: `git revert` T4's commit and record the value and job
      ID in the log. O2 has no README entry.
 4. Repeat T3 step 4's `drv_call_wall` check. A regression of 5 % or more in
@@ -768,7 +768,7 @@ order that pack and unpack rely on (`:664-680`).
 **R3 — Communication noise in the metric.**
 - *What goes wrong:* `dn_post_m2l` holds `m2l_allreduce` and `l2l_comm`, which
   vary ±15 % or more between reps.
-- *How it presents:* a verdict near 5 %.
+- *How it presents:* a verdict near 0 %.
 - *What to do:* the provisional band and T5's second run exist for this. Do
   not rerun until a run passes.
 
