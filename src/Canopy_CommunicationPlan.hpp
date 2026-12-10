@@ -24,7 +24,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
-#include <numeric>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -340,21 +339,6 @@ class CommunicationPlan
     std::vector<int> _parent_idx;  // -1 for the root and unreachable cells
     std::vector<int> _cell_owner;  // owner_of() per cell
     std::vector<char> _relevant;   // subtree relevance per cell (nprocs > 1)
-    // Position of each cell in ascending (key, index) order: a strict order,
-    // so sources ordered by rank are ordered by key. _key_order is its
-    // scratch (cell indices in that order).
-    std::vector<int> _key_rank;
-    std::vector<int> _key_order;
-
-    // Grouping scratch of the indexed finalizers, reused per build:
-    // impl::group_by_target_ranked's outputs and scratch, the targets with a
-    // non-empty group, and the plan list each of those targets fills.
-    std::vector<int> _group_offsets;                // n_cells + 1
-    std::vector<int> _group_sources;                // one per emission
-    std::vector<std::pair<int, int>> _group_scratch;  // one per emission
-    std::vector<int> _group_targets;
-    std::vector<std::vector<std::pair<MortonKey, int>>*> _m2l_fill_lists;
-    std::vector<std::vector<MortonKey>*> _p2p_fill_lists;
 
     // Emission buffers for the indexed DTT, consumed by the indexed
     // finalizers. Kept as members so their capacity survives across builds.
@@ -497,7 +481,7 @@ class CommunicationPlan
     void emit_m2l_pair( const CellInfo* A, const CellInfo* B );
     void emit_p2p_pair( MortonKey a, MortonKey b );
 
-    // Sort each per-target M2L source list by source key (hash-driven build).
+    // Sort each per-target M2L source list by source key (both builds).
     void sort_interaction_lists();
 
     // Indexed counterparts of the builders above (set_indexed_build). Each
@@ -1175,11 +1159,8 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::finalize_p2p_plan()
 //   - the finalizers group the pair buffers by target and sort the
 //     send/receive/ghost buffers, which yields exactly the ordered contents
 //     of the std::set scratch the hash-driven build fills.
-// The hash-driven build sorts each per-target list afterwards. The indexed
-// build orders each target's sources by _key_rank while grouping, which gives
-// the same lists, since a target never lists one source key twice. In
-// neither does the order in which a target's entries were emitted reach the
-// plan.
+// Each per-target list is sorted afterwards in both builds, so the order in
+// which a target's entries were emitted never reaches the plan.
 // --------------------------------------------------------------------------
 template <class MemorySpace, class ExecutionSpace>
 void CommunicationPlan<MemorySpace, ExecutionSpace>::build_index_tables(
@@ -1209,19 +1190,6 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::build_index_tables(
         _child_idx[static_cast<std::size_t>( p_it->second ) * 8 +
                    static_cast<int>( k & 7 )] = i;
     }
-
-    _key_order.resize( n );
-    std::iota( _key_order.begin(), _key_order.end(), 0 );
-    std::sort( _key_order.begin(), _key_order.end(),
-               [&]( int a, int b )
-               {
-                   return cells[a].key != cells[b].key
-                              ? cells[a].key < cells[b].key
-                              : a < b;
-               } );
-    _key_rank.resize( n );
-    for ( int r = 0; r < n; r++ )
-        _key_rank[_key_order[r]] = r;
 }
 
 template <class MemorySpace, class ExecutionSpace>
@@ -1495,39 +1463,29 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::
 
 namespace impl
 {
-// Group (target, source) cell-index pairs by target. On return, target t's
-// sources are sources[offsets[t], offsets[t + 1]), targets ascend, and within
-// a target the sources ascend by source_rank. offsets has n_cells + 1
-// entries; scratch holds pairs.size() entries; pairs and source_rank are
-// unchanged. Two counting sorts: by source rank into scratch, then a stable
-// one by target into sources.
-inline void group_by_target_ranked(
-    const std::vector<std::pair<int, int>>& pairs,
-    const std::vector<int>& source_rank, int n_cells,
-    std::vector<int>& offsets, std::vector<int>& sources,
-    std::vector<std::pair<int, int>>& scratch )
+// Group (target, payload) pairs by target with a stable counting sort and
+// call emit( target, first, last ) once per target that has entries, in
+// ascending target order. Stable, so each group keeps emission order.
+template <class Emit>
+void for_each_target_group( const std::vector<std::pair<int, int>>& pairs,
+                            int n_targets, std::vector<int>& offsets,
+                            std::vector<int>& payload, Emit&& emit )
 {
-    offsets.assign( n_cells + 1, 0 );
+    offsets.assign( n_targets + 1, 0 );
     for ( const auto& p : pairs )
-        ++offsets[source_rank[p.second] + 1];
-    for ( int k = 0; k < n_cells; k++ )
-        offsets[k + 1] += offsets[k];
-    scratch.resize( pairs.size() );
-    for ( const auto& p : pairs )
-        scratch[offsets[source_rank[p.second]]++] = p;
-
-    offsets.assign( n_cells + 1, 0 );
-    for ( const auto& p : scratch )
         ++offsets[p.first + 1];
-    for ( int t = 0; t < n_cells; t++ )
+    for ( int t = 0; t < n_targets; t++ )
         offsets[t + 1] += offsets[t];
-    sources.resize( pairs.size() );
-    for ( const auto& p : scratch )
-        sources[offsets[p.first]++] = p.second;
-    // The scatter left offsets[t] at group t + 1's start; shift it back.
-    for ( int t = n_cells; t > 0; t-- )
-        offsets[t] = offsets[t - 1];
-    offsets[0] = 0;
+    payload.resize( pairs.size() );
+    {
+        std::vector<int> cursor( offsets.begin(), offsets.end() - 1 );
+        for ( const auto& p : pairs )
+            payload[cursor[p.first]++] = p.second;
+    }
+    for ( int t = 0; t < n_targets; t++ )
+        if ( offsets[t + 1] > offsets[t] )
+            emit( t, payload.data() + offsets[t],
+                  payload.data() + offsets[t + 1] );
 }
 
 template <class T>
@@ -1545,51 +1503,17 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::finalize_m2l_plan_indexed(
     _m2l_plan.sends.clear();
     _m2l_plan.receives.clear();
 
-    const int n_cells = static_cast<int>( cells.size() );
-    impl::group_by_target_ranked( _m2l_emits, _key_rank, n_cells,
-                                  _group_offsets, _group_sources,
-                                  _group_scratch );
-
-    // Map entries serially in ascending target order; a duplicate key would
-    // let two fill iterations write one list.
-    _group_targets.clear();
-    _m2l_fill_lists.clear();
-    for ( int t = 0; t < n_cells; t++ )
-    {
-        if ( _group_offsets[t + 1] == _group_offsets[t] )
-            continue;
-        auto [it, inserted] =
-            _m2l_plan.interaction_lists.try_emplace( cells[t].key );
-        if ( !inserted )
-            throw std::logic_error(
-                "Canopy::CommunicationPlan::finalize_m2l_plan_indexed: two "
-                "target cells share key " +
-                std::to_string( cells[t].key ) );
-        _group_targets.push_back( t );
-        _m2l_fill_lists.push_back( &it->second );
-    }
-
-    const int* offsets = _group_offsets.data();
-    const int* sources = _group_sources.data();
-    const int* targets = _group_targets.data();
-    auto* const* lists = _m2l_fill_lists.data();
-    const CellInfo* cell = cells.data();
-    Kokkos::parallel_for(
-        "finalize_m2l_fill_lists",
-        Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(
-            0, static_cast<int>( _group_targets.size() ) ),
-        [=]( int i )
+    std::vector<int> offsets, payload;
+    impl::for_each_target_group(
+        _m2l_emits, static_cast<int>( cells.size() ), offsets, payload,
+        [&]( int t, const int* first, const int* last )
         {
-            const int t = targets[i];
-            auto& list = *lists[i];
-            const int first = offsets[t];
-            list.resize( offsets[t + 1] - first );
-            for ( std::size_t j = 0; j < list.size(); j++ )
-            {
-                const int s = sources[first + j];
-                list[j] = { cell[s].key, s };
-            }
+            auto& list = _m2l_plan.interaction_lists[cells[t].key];
+            list.reserve( list.size() + ( last - first ) );
+            for ( const int* s = first; s != last; ++s )
+                list.push_back( { cells[*s].key, *s } );
         } );
+    sort_interaction_lists();
 
     impl::sort_unique( _m2l_recv_buf );
     impl::sort_unique( _m2l_send_buf );
@@ -1609,47 +1533,16 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::finalize_p2p_plan_indexed(
     _p2p_plan.ghost_leaf_owners.clear();
     _p2p_plan.send_leaves.clear();
 
-    const int n_cells = static_cast<int>( cells.size() );
-    impl::group_by_target_ranked( _p2p_emits, _key_rank, n_cells,
-                                  _group_offsets, _group_sources,
-                                  _group_scratch );
-
-    // Map entries serially in ascending target order; a duplicate key would
-    // let two fill iterations write one list.
-    _group_targets.clear();
-    _p2p_fill_lists.clear();
-    for ( int t = 0; t < n_cells; t++ )
-    {
-        if ( _group_offsets[t + 1] == _group_offsets[t] )
-            continue;
-        auto [it, inserted] =
-            _p2p_plan.neighbor_lists.try_emplace( cells[t].key );
-        if ( !inserted )
-            throw std::logic_error(
-                "Canopy::CommunicationPlan::finalize_p2p_plan_indexed: two "
-                "target cells share key " +
-                std::to_string( cells[t].key ) );
-        _group_targets.push_back( t );
-        _p2p_fill_lists.push_back( &it->second );
-    }
-
-    const int* offsets = _group_offsets.data();
-    const int* sources = _group_sources.data();
-    const int* targets = _group_targets.data();
-    auto* const* lists = _p2p_fill_lists.data();
-    const CellInfo* cell = cells.data();
-    Kokkos::parallel_for(
-        "finalize_p2p_fill_lists",
-        Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(
-            0, static_cast<int>( _group_targets.size() ) ),
-        [=]( int i )
+    std::vector<int> offsets, payload;
+    impl::for_each_target_group(
+        _p2p_emits, static_cast<int>( cells.size() ), offsets, payload,
+        [&]( int t, const int* first, const int* last )
         {
-            const int t = targets[i];
-            auto& list = *lists[i];
-            const int first = offsets[t];
-            list.resize( offsets[t + 1] - first );
-            for ( std::size_t j = 0; j < list.size(); j++ )
-                list[j] = cell[sources[first + j]].key;
+            auto& list = _p2p_plan.neighbor_lists[cells[t].key];
+            list.reserve( list.size() + ( last - first ) );
+            for ( const int* s = first; s != last; ++s )
+                list.push_back( cells[*s].key );
+            std::sort( list.begin(), list.end() );
         } );
 
     impl::sort_unique( _p2p_ghost_buf );
