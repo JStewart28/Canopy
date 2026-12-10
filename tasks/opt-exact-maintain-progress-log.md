@@ -644,3 +644,42 @@ Whether the suite passes is V1's question (step 1).
 No findings. No prompt file `tasks/opt-exact-maintain_V1j.md` remains.
 
 **Affects:** none
+
+## V1 — acceptance rule changed to "any improvement"; O3 accepted
+
+**Commits:** none of code. The design-doc change is in the working tree with
+the V1 session's uncommitted `README.md` edits.
+
+**Jobs:** none new. The numbers below are the V1 session's, from
+`/p/lustre5/stewartj/Canopy/opt_exact-maintain/compare_b7a915f.csv` (job
+`f3qAcudUXfZ9`) and `compare_b7a915f_r2.csv` (job `f3qAsWEVeaeK`), against
+baseline `f3pyUehLtCaK`.
+
+- **Decision (user).** An optimization is kept when its target metric shows
+  any improvement (> 0 %), not only at 5 % or more: a smaller gain is still a
+  gain. `scripts/tuolumne/opt_profile/README.md` ("The acceptance rule") and
+  `opt_profile.py` (`--threshold` default 0, KEEP when the improvement is
+  above it) say so in this clone, on `develop`, and in the clones whose
+  designs are not yet implemented (basis-math, m2l-kernel, solve-modes,
+  sweep-comm), whose design docs were changed to match; admissible-maintain
+  and ilist-build are already merged and untouched, and no verdict of theirs
+  changes under the new rule. The 5 % `drv_call_wall` regression rule still
+  applies. The
+  design's V1 step 6, step 4 (second run now on $(-10, 10)$ %), the end-state
+  paragraph, Current state and R5 say so.
+- **Why O3 changes verdict.** The V1 session judged O3 REJECT and committed
+  the revert `8cc17df`: `rep_exact_*:maintain:repartition`, summed over np 1
+  and 4, went from 41.1 ms to 39.1 ms (+5.0 %, run 1) and 40.2 ms (+2.2 %,
+  run 2), mean +3.6 %, below 5 %. Under the new rule +3.6 % > 0, so **O3 is
+  KEEP**. No other verdict changes: O1 was kept above 5 %, and O2 (+8.2 %) is
+  rejected by its `drv_call_wall` regression (`rep_exact_np04` maintain
+  −10.2 %, from `commplan_finalize_p2p` at np 4 rising 23.1 → 100.0 ms), not
+  by the threshold.
+- **What V1 still has to do for O3.** `git revert 8cc17df` (prefix `[O3]`) to
+  restore `56b53aa`; rewrite README's "Partition cost on small trees" per V1
+  step 6 KEEP for O3 (the uncommitted draft currently says "not applied");
+  include O3's restoration in the step 7 gate `v`.
+
+**Affects:** V1 — O3 is KEEP; undo revert `8cc17df` and write O3's README
+entry as kept. The prompt `tasks/opt-exact-maintain_V1.md` is updated to
+match.

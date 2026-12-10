@@ -39,8 +39,8 @@ separately revertable optimization judged by the optimization profiling suite
   without a per-edge hash lookup and sorts its vertex list on precomputed keys.
 
 The end state: the three target metrics below are measured against the fixed
-baseline, each optimization is kept or reverted by the suite's acceptance rule,
-and `README.md`'s Future Optimizations entries for these items are settled by
+baseline, each optimization is kept or reverted by this design's acceptance
+rule (V1 step 6: kept on any improvement of its target metric), and `README.md`'s Future Optimizations entries for these items are settled by
 the verdict (V1 step 6): a kept O1's entry is deleted; a kept O2's or O3's
 entry is rewritten to the candidates this design leaves out of scope, with the
 measured result; a rejected optimization's entry gets the measured result.
@@ -178,8 +178,8 @@ sort, bands, suppliers, graph) and `partition_parmetis` (the communicator
 split, ParMETIS, the failure `MPI_Allreduce` and the `MPI_Allgatherv`), in a
 commit of their own that is kept whatever the verdict, so the suite shows
 where `repartition` goes. `repartition` also contains the particle migration
-and the ownership refresh, which O3 does not touch, so O3 may well fall short
-of 5 % (risk R5).
+and the ownership refresh, which O3 does not touch, so O3's improvement on that
+metric is small (risk R5).
 
 ### Ordering and measurement
 
@@ -257,19 +257,24 @@ acceptance rule per optimization and reverts any rejected one alone.
   `_particle_keys` only when its extent differs (`:1180-1181`). A stray's key
   is `ROOT_KEY`; strays count in no cell.
 - The indexed plan build is the default (`FmmConfig::indexed_comm_plan = true`).
-  Its finalizers group emissions with `impl::group_by_target_ranked` (by
-  `_key_rank`, then by target), create map entries serially and fill the lists
-  in a host `parallel_for`, with no per-list sort (O2).
+  Its finalizers group emissions by target with `impl::for_each_target_group`
+  (`CommunicationPlan.hpp:1470`); the M2L finalizer then calls
+  `sort_interaction_lists`, and the P2P finalizer sorts each list as it fills
+  it. O2's presorted, parallel finalize is not applied (V1 REJECT, revert
+  `ee647b8`).
 - `partition_cells` times its vertex list, sort, bands, suppliers and graph
-  under the level-2 key `partition_graph`, and the communicator split,
-  ParMETIS, failure `MPI_Allreduce` and `MPI_Allgatherv` under
-  `partition_parmetis`, each in its own brace block. It sorts the vertices on
-  keys shifted once per vertex, and `add_edge` finds a key's Morton position
-  with `impl::find_sorted_key` in a key-sorted `(key, m)` vector. It returns
+  under the level-2 key `partition_graph` (`TreePartitioner.hpp:399`), and the
+  communicator split, ParMETIS, failure `MPI_Allreduce` and `MPI_Allgatherv`
+  under `partition_parmetis` (`:578`), each in its own brace block
+  (`[O3-timers]` `b378eb4`). It sorts the vertices with a comparator that
+  shifts both keys per comparison, and `add_edge` finds a key's Morton
+  position through the `std::unordered_map` `m_of_key` (`:511`). It returns
   early at `_comm_size == 1` after the vertex sort, inside the
-  `partition_graph` block (`TreePartitioner.hpp:474-479`), so at np 1 only the
-  sort is on O3's path.
-  Its profiling block (`:679-766`, rank 0, `reporting_enabled()` only) is off
+  `partition_graph` block (`:456`). O3's sorted-key lookup is not applied at
+  `HEAD`: a V1 session reverted it (`8cc17df`) under a 5 % threshold, but under
+  this design's rule (V1 step 6, any improvement) O3 is KEEP (mean +3.6 % over
+  two runs), so V1 restores it with `git revert 8cc17df`.
+  Its profiling block (`:660`, rank 0, `reporting_enabled()` only) is off
   in the suite: `maintain_replay` calls `set_reporting(false)`
   (`maintain_replay.cpp:627`).
 - The baseline for all metrics is `/p/lustre5/stewartj/Canopy/opt_baseline/runs`
@@ -621,7 +626,7 @@ acceptance rule".
        --metric 'rep_exact_*:maintain:repartition'
    ```
 4. `repartition` holds the particle migration and ParMETIS, so it is
-   communication-heavy: if O3's improvement is in $[0, 10)$ %, submit a second
+   communication-heavy: if O3's improvement is in $(-10, 10)$ %, submit a second
    suite run from the same stage to `$D/runs_${SHA}_r2`, log its job, and end
    the session; the next V1 session judges O3 on the mean improvement of the two
    runs. O1 and O2 are host or device compute and take one run.
@@ -630,7 +635,13 @@ acceptance rule".
    log whether the regressed config and state run code a kept optimization
    changed; such a regression rejects that optimization.
 6. Per optimization:
-   - **KEEP** (≥ 5 %, no attributable regression). The measured sentence
+   An optimization is kept on **any** improvement of its target metric
+   (> 0 %), as `scripts/tuolumne/opt_profile/README.md`, "The acceptance
+   rule", states; the 5 % `drv_call_wall` regression rule of step 5 is
+   unchanged. `opt_profile.py compare` (threshold default 0) marks it so. The
+   `compare` output of the V1 session that ran before this rule (5 %
+   threshold) is re-read with it. O3 is judged on the mean of its two runs.
+   - **KEEP** (> 0 %, no attributable regression). The measured sentence
      below is: the metric, base and new seconds, improvement, and the flux job
      ID(s).
      - O1: delete "Replace the second tree build of a maintenance call with
@@ -654,13 +665,15 @@ acceptance rule".
        partition and with it the committed np 2 references of
        `LaplaceSolve.bitForBitArtifacts`; drop the sorted-key-lookup candidate
        and the `unordered_map` description; add one sentence saying the graph
-       uses a sorted-key lookup, plus the measured sentence.
-   - **REJECT**: `git revert` its code commits, newest first, one revert
-     commit each — O1: `7122ffc`, `f316097`; O2: `66edec0`; O3: `56b53aa`.
+       uses a sorted-key lookup, plus the measured sentence. O3's code is
+       reverted at `HEAD` (`8cc17df`, made under the 5 % threshold): restore
+       it with `git revert 8cc17df`, commit prefixed `[O3]`.
+   - **REJECT** (≤ 0 %, or an attributable regression): `git revert` its
+     code commits, newest first, one revert commit each — O1: `7122ffc`, `f316097`; O2: `66edec0`; O3: `56b53aa`.
      Never `[O0]`, `[O3-timers]` (`b378eb4`), or the `[O<k>]` commits that
      touch only `tasks/` or `scripts/`. Append to its README entry the
      measured sentence.
-7. If anything was reverted: rebuild the eight O0 stems' targets and run the
+7. If anything was reverted or restored: rebuild the eight O0 stems' targets and run the
    gate with tag `v`, all eight stems.
 8. Commit the README edits as `[V1] ...`. Record every metric line, the
    `drv_call_wall` rows, the `partition_graph`/`partition_parmetis` medians
@@ -704,11 +717,12 @@ thread, which ctest never uses; presents as step 6 failing intermittently, or
 as a suite-run crash in `commplan_finalize_*`. The duplicate-key throw in the
 serial pass is what rules out two iterations writing one list.
 
-**R5 — O3 falls short of 5 %.** `repartition` at np 1 is mostly migration
+**R5 — O3's improvement is small.** `repartition` at np 1 is mostly migration
 and ownership refresh (the graph is not built there), and at np 4 ParMETIS and
 the migration dominate. The `partition_graph` and `partition_parmetis` keys in
-the suite run show the split; a REJECT with a small `partition_graph` is the
-expected outcome, not a defect. The second-run rule (V1 step 4) covers noise.
+the suite run show the split; a small improvement with a small
+`partition_graph` is the expected outcome, not a defect. The second-run rule
+(V1 step 4) covers noise.
 
 **R6 — Run-to-run noise on the metrics.** `comm_plan_build` is host compute
 on one rank's lists and steady to a few percent; `builder_build` after O1 is
