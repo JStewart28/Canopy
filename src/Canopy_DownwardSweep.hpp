@@ -2590,57 +2590,6 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
                 table( distinct( i ) ) = ( i < op_cap ) ? i : -1;
             } );
 
-#ifdef CANOPY_ENABLE_PROFILING
-        // THE PER-REASON FALLBACK BREAKDOWN, as in the hash-map remap above,
-        // as a reduction over targets. A pair's slot is -1 exactly when the
-        // range guards refused it, so the three tests are the same.
-        long long fb_range_guard = 0;
-        long long fb_count_cap = 0;
-        long long fb_dropped = 0;
-        Kokkos::parallel_reduce(
-            "ilist_s3_remap_pairs",
-            team_policy( n_entries, Kokkos::AUTO ),
-            KOKKOS_LAMBDA( const team_member& member, long long& range_guard,
-                           long long& count_cap, long long& dropped ) {
-                const int ei = member.league_rank();
-                const int d = d_entry_depth( ei );
-                long long rg_team = 0;
-                long long cc_team = 0;
-                Kokkos::parallel_reduce(
-                    Kokkos::TeamThreadRange( member, d_entry_offset( ei ),
-                                             d_entry_offset( ei + 1 ) ),
-                    [&]( const int p, long long& rg, long long& cc ) {
-                        const int s = pair_slot( p );
-                        const int g = ( s >= 0 ) ? table( s ) : -1;
-                        d_pair_op_idx( p ) = g;
-                        if ( g < 0 )
-                        {
-                            if ( s < 0 )
-                                ++rg;
-                            else
-                                ++cc;
-                        }
-                    },
-                    rg_team, cc_team );
-                Kokkos::single( Kokkos::PerTeam( member ),
-                                [&]()
-                                {
-                                    // The depth test first, with the bounds
-                                    // the fallback-table assembly uses.
-                                    if ( d < 0 || d > max_depth )
-                                        dropped += rg_team + cc_team;
-                                    else
-                                    {
-                                        range_guard += rg_team;
-                                        count_cap += cc_team;
-                                    }
-                                } );
-            },
-            fb_range_guard, fb_count_cap, fb_dropped );
-        _m2l_fallback_pairs_range_guard = fb_range_guard;
-        _m2l_fallback_pairs_count_cap = fb_count_cap;
-        _m2l_fallback_pairs_depth_dropped = fb_dropped;
-#else
         Kokkos::parallel_for(
             "ilist_s3_remap_pairs",
             Kokkos::RangePolicy<execution_space>( 0, total_pairs ),
@@ -2648,6 +2597,42 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
                 const int s = pair_slot( p );
                 d_pair_op_idx( p ) = ( s >= 0 ) ? table( s ) : -1;
             } );
+
+#ifdef CANOPY_ENABLE_PROFILING
+        // THE PER-REASON FALLBACK BREAKDOWN, as in the hash-map remap above:
+        // one scalar reduction over targets per reason. The depth test comes
+        // first, with the bounds the fallback-table assembly uses; a pair's
+        // slot is -1 exactly when the range guards refused it.
+        enum : int { FB_DROPPED, FB_RANGE_GUARD, FB_COUNT_CAP, FB_REASONS };
+        long long fb_counts[FB_REASONS];
+        for ( int reason = 0; reason < FB_REASONS; ++reason )
+        {
+            long long n = 0;
+            Kokkos::parallel_reduce(
+                "ilist_s3_remap_breakdown",
+                Kokkos::RangePolicy<execution_space>( 0, n_entries ),
+                KOKKOS_LAMBDA( const int ei, long long& update ) {
+                    const int d = d_entry_depth( ei );
+                    const bool dropped = ( d < 0 || d > max_depth );
+                    if ( dropped != ( reason == FB_DROPPED ) )
+                        return;
+                    const int pend = d_entry_offset( ei + 1 );
+                    for ( int p = d_entry_offset( ei ); p < pend; ++p )
+                    {
+                        if ( d_pair_op_idx( p ) >= 0 )
+                            continue;
+                        if ( reason == FB_DROPPED ||
+                             ( pair_slot( p ) < 0 ) ==
+                                 ( reason == FB_RANGE_GUARD ) )
+                            ++update;
+                    }
+                },
+                n );
+            fb_counts[reason] = n;
+        }
+        _m2l_fallback_pairs_depth_dropped = fb_counts[FB_DROPPED];
+        _m2l_fallback_pairs_range_guard = fb_counts[FB_RANGE_GUARD];
+        _m2l_fallback_pairs_count_cap = fb_counts[FB_COUNT_CAP];
 #endif
 
         // Return every slot this build claimed to the empty sentinel.
