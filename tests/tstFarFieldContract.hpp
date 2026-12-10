@@ -900,8 +900,9 @@ struct LevelBlindBasis : public Basis
 {
     static constexpr bool key_needs_level = false;
 
+    // The dense classify calls it on the device.
     template <class Key>
-    static Key canonicalize_key( Key k )
+    KOKKOS_INLINE_FUNCTION static Key canonicalize_key( Key k )
     {
         k.max_d = 0;
         return k;

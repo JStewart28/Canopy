@@ -746,10 +746,10 @@ struct LaplaceKernel
     // A FUNCTION TEMPLATE ON THE KEY TYPE, deliberately. The key struct is a
     // nested type of DownwardSweep<..., KernelType>, so a basis cannot name
     // it without a circular dependency; the sweep passes its own M2LKey and
-    // deduces Key. Host-only, not KOKKOS_INLINE_FUNCTION: the classify pass
-    // that calls it runs on host.
+    // deduces Key. KOKKOS_INLINE_FUNCTION: the dense classify calls it on the
+    // device.
     template <class Key>
-    static Key canonicalize_key( Key k )
+    KOKKOS_INLINE_FUNCTION static Key canonicalize_key( Key k )
     {
         k.max_d = 0;
         return k;

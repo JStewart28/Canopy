@@ -171,10 +171,10 @@ struct MonopoleBasis
     //
     // A function template on the key type for the reason given there: the key
     // struct is a nested type of DownwardSweep<..., KernelType> and a basis
-    // cannot name it without a circular dependency. Host-only, not
-    // KOKKOS_INLINE_FUNCTION — the classify pass runs on host.
+    // cannot name it without a circular dependency. KOKKOS_INLINE_FUNCTION:
+    // the dense classify calls it on the device.
     template <class Key>
-    static Key canonicalize_key( Key k )
+    KOKKOS_INLINE_FUNCTION static Key canonicalize_key( Key k )
     {
         return k;
     }
