@@ -1689,8 +1689,8 @@ void testDenseKeyClassify( double softening )
     build_and_compare( "default cap" );
     const int n_keys = dense_path.m2l_n_unique_ops();
 
-    // The dense table returned its slots to 0; a stale slot would hand this
-    // build a previous build's op index.
+    // The dense table returned its slots to the empty sentinel (INT_MAX); a
+    // stale slot would hand this build a previous build's op index.
     build_and_compare( "rebuild on the same table" );
 
     const int default_cap = dense_path.m2l_op_count_cap();

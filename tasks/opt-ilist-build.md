@@ -1,6 +1,6 @@
 # Interaction-list build: device-side pair classification and the M2L operator cache
 
-**Status:** NOT STARTED
+**Status:** COMPLETE
 
 ## Problem
 
@@ -112,9 +112,9 @@ meets a key once per thread (`:2091-2118`).
 ### B: stage 3 in `execution_space`
 
 The pair order is fixed by stages 1–2: targets sorted by (depth,
-`target_idx`), each target's sources in plan order (`:1735-1741`). The
+`target_idx`), each target's sources in plan order (`:1774-1780`). The
 operator columns are admitted in **first-occurrence pair order** and the
-column cap is applied in that order (`:2372-2391`, `:2429-2483`); the op_idx
+column cap is applied in that order (`:2563-2580`); the op_idx
 of every pair, which keys get a column under a cap, and so the LaplaceSolve
 bit-for-bit hashes all depend on it. B preserves it exactly:
 
@@ -132,14 +132,15 @@ bit-for-bit hashes all depend on it. B preserves it exactly:
    fallback table read the per-target arrays and walk each target's pair
    range.
 2. **Device classify (T4).** A `TeamPolicy` over targets, `TeamThreadRange`
-   over the target's pairs, computes the same integer key as `:2297-2340`,
-   applies the same range guards, calls `KernelType::canonicalize_key`,
-   computes the same slot (`:2365-2370`) and lowers the slot's entry in a
+   over the target's pairs, computes the same integer key as the hash-map
+   branch (`:2018-2050`), applies the same range guards, calls
+   `KernelType::canonicalize_key`, computes the same slot (`:2494-2499`) and
+   lowers the slot's entry in a
    persistent `memory_space` table to the pair index with
    `Kokkos::atomic_min`, after a plain load shows the pair is earlier. It
    writes `pair_slot(p)` (slot, or $-1$ for a range-guard refusal). A key
    outside the table sets a device flag; the host throws the existing
-   `std::logic_error` (`:2408-2413`) after the kernel.
+   `std::logic_error` (`:2513-2517`) after the kernel.
 3. **Compaction in first-occurrence order.** A `parallel_scan` over pairs
    selects the pairs $p$ with `pair_slot(p) >= 0` and
    `table(pair_slot(p)) == p`; the scan writes their slots in increasing $p$,
@@ -149,8 +150,9 @@ bit-for-bit hashes all depend on it. B preserves it exactly:
 4. **Remap.** On device, `table(distinct(i)) = i < effective_op_cap ? i : -1`;
    then `pair_op_idx(p) = pair_slot(p) >= 0 ? table(pair_slot(p)) : -1`; then
    every claimed slot returns to the empty sentinel. Under
-   `CANOPY_ENABLE_PROFILING` the per-reason fallback counts (`:2511-2535`) are
-   a team reduction in the remap kernel, using `entry_depth`. `pair_op_idx` is
+   `CANOPY_ENABLE_PROFILING` the per-reason fallback counts (`:2602-2635`) are
+   one scalar reduction over targets per reason after the remap kernel,
+   using `entry_depth`. `pair_op_idx` is
    copied to host for stage 5.
 
 Per build B transfers host→device 8 B/pair (source keys) plus about 20 B per
@@ -166,8 +168,9 @@ execution space of the sweep (`Kokkos::Serial` in the SERIAL test builds).
 ### C: the cache keyed on the physical scale
 
 `CartesianTaylorBasis::build_m2l_operators` reads a key's level only as
-`unit_w[max_d]` (`src/Canopy_CartesianTaylorBasis.hpp:1206-1230`), and
-`unit_w[d] = w_root / 2^d` is exact in binary floating point (`:2672-2681`).
+`unit_w[max_d]` (`src/Canopy_CartesianTaylorBasis.hpp:1215-1235`), and
+`unit_w[d] = w_root / 2^d` is exact in binary floating point
+(`src/Canopy_DownwardSweep.hpp:2898-2911`).
 So the column for key $(d, 0, i, j, k)$ at root half-width $W$ is bitwise the
 column for $(d', 0, i, j, k)$ at root $W'$ whenever
 $W / 2^d = W' / 2^{d'}$. C makes the cache key
@@ -233,7 +236,7 @@ These designs run concurrently in other clones; expect merge conflicts here:
 | Fence before a host read of device output and before a stage-3 timer scope closes (`execution_space().fence()` or a `deep_copy` to host). | Timers do not fence (`src/Canopy_Profiling.hpp:545-547`); an unfenced timer measures a launch. | By reading each sub-timer scope's last statement. |
 | The slot table is written only through `Kokkos::atomic_min` during the classify, and by disjoint per-distinct-slot writes afterwards. | No unsynchronized write to a shared slot. | `grep -n "atomic_min" src/Canopy_DownwardSweep.hpp`. |
 | Fail loudly: a canonical key outside the table throws `std::logic_error` (existing text); a table over `INT_MAX` slots throws `std::runtime_error` (existing text); a build that threw leaves the table marked dirty and the next build re-fills it with the empty sentinel. | A lenient path would hand a later build stale op indices. | By reading; `_s3_key_slots_dirty` (or its device-table successor) is set before the classify and cleared after the reset. |
-| Profiling-only code stays under `#ifdef CANOPY_ENABLE_PROFILING`, and nothing it computes feeds the solve. | Profiling builds must not change results. | `grep -n unordered_set` finds the set only in the hash-map branch. |
+| Profiling-only code stays under `#ifdef CANOPY_ENABLE_PROFILING`, and nothing it computes feeds the solve. | Profiling builds must not change results. | `grep -n 'std::unordered_set<M2LKey'` finds the demanded-key set only in the hash-map branch. |
 | C reuses a column only at a bit-identical physical width. | A column at the wrong width is a plausible wrong field (**R5**). | `DownwardSweepTwoScale.rootWidthQuantizationRetainsCache` compares the op table bitwise against a fresh sweep in every arm. |
 | Library code takes the sweep's communicator; this design adds no MPI call. | Stage 3 is per rank. | `git diff -- src` greps clean for `MPI_`. |
 | Tests run the stems a task names on SERIAL at np 1–6 and HIP at np 1–4, selected with anchored regexes, inside a flux batch script. | The registered rank counts (`run_cmake_tuolumne.sh`); CLAUDE.md. | The task's log section names the job IDs and both regexes. |
@@ -257,52 +260,62 @@ These designs run concurrently in other clones; expect merge conflicts here:
 
 ## Current state
 
-- `decode_morton` (`src/Canopy_DownwardSweep.hpp:54-80`) is `static inline`,
-  host-only. `key_depth` (`src/Canopy_TreeBuilder.hpp:67-77`) is
-  `KOKKOS_INLINE_FUNCTION`.
-- Every `canonicalize_key` is a host-only static template:
+- `decode_morton` (`src/Canopy_DownwardSweep.hpp:54-81`) and `key_depth`
+  (`src/Canopy_TreeBuilder.hpp:67-77`) are `KOKKOS_INLINE_FUNCTION`.
+- Every `canonicalize_key` is a `KOKKOS_INLINE_FUNCTION` static template:
   `src/Canopy_CartesianTaylorBasis.hpp:494-509` (zeroes `dd`),
   `src/Canopy_LaplaceKernel.hpp:745-757` (zeroes `max_d`),
   `tests/CanopyTest_MonopoleBasis.hpp:170-180` (identity),
-  `tests/tstFarFieldContract.hpp:899-909` (`LevelBlindBasis`, zeroes `max_d`).
+  `tests/tstFarFieldContract.hpp:899-910` (`LevelBlindBasis`, zeroes `max_d`).
 - `M2LPlan::interaction_lists` is
   `std::unordered_map<MortonKey, std::vector<std::pair<MortonKey, int>>>`
   (`src/Canopy_CommunicationPlan.hpp:88-98`), each source carrying its cell
   index.
-- Stage 1 (`:1685-1730`) builds `std::vector<TargetEntry>`, two
-  `std::vector`s per target; shared targets are kept on rank 0 only
-  (`:1710`). Stage 2 sorts them (`:1732-1742`). The per-pair host arrays
-  `pair_op_idx`, `pair_target`, `pair_source`, `pair_target_depth`,
-  `pair_target_is_shared` are allocated at `:1776-1780`.
-- Stage 3 is one timer scope, `ilist_s3_classify_pairs` (`:1790-2544`),
+- Stage 1 (`:1740-1769`) builds one `TargetRecord` per kept target (depth,
+  `target_idx`, `target_key`, shared flag, pointer to the plan's source
+  list); shared targets are kept on rank 0 only (`:1762`). Stage 2 sorts the
+  records (`:1771-1781`). A second stage-1 scope (`:1806-1855`) flattens
+  them into the per-target host mirrors `_s3_entry_key_h`,
+  `_s3_entry_depth_h`, `_s3_entry_offset_h` and the host vectors
+  `_s3_entry_target_idx`, `_s3_entry_shared`, and the per-pair
+  `_s3_pair_source_key_h` mirror and `_s3_pair_source` vector. The per-pair
+  op index is the host mirror `_s3_pair_op_idx_h` (`:1887-1889`).
+- Stage 3 is one timer scope, `ilist_s3_classify_pairs` (`:1905-2648`),
   with nested `ilist_s3_classify_shard`, `ilist_s3_merge` (containing
   `ilist_s3_instrumentation` on the dense path only) and `ilist_s3_remap`
   (`src/Canopy_Profiling.hpp:137-158`, table `:350-366`). The hash-map branch
-  is `:1857-2225`, the dense branch `:2226-2543`. The dense table is a host
-  `std::unique_ptr<std::atomic<int>[]>` (`:848-865`) holding
-  `INT_MAX - p` of the first pair during the classify, the global op index
-  from merge to remap, and 0 otherwise. A `CANOPY_ENABLE_DEBUG` side-by-side
-  FP check exists in the hash-map branch only (`:1976-2053`).
-- The demanded-key set is built in both merges (`:2091-2118`, `:2440-2451`);
-  `M2L_DEMAND_COUNT_CAP` is $2^{20}$ (`:686-696`). Members
+  (`:1951-2328`) runs on `DefaultHostExecutionSpace` threads. The dense
+  branch (`:2330-2647`) runs in the sweep's `execution_space` against
+  `_s3_slot_table`, a `memory_space` View (`:854-868`) whose empty value is
+  `INT_MAX`; a slot holds the smallest pair index that saw it during the
+  classify, and the global op index or −1 from the remap's first kernel until
+  its reset kernel. A `CANOPY_ENABLE_DEBUG` side-by-side FP check exists in
+  the hash-map branch only (`:2079-2157`).
+- The demanded-key set is built in the hash-map merge only (`:2190-2214`);
+  the dense merge reads the count off the distinct list's length
+  (`:2545-2560`).
+  `M2L_DEMAND_COUNT_CAP` is $2^{20}$ (`:702`). Members
   `_m2l_demanded_op_count` (−1 outside profiling) and `_m2l_demand_saturated`
-  are at `:887-906`; accessors at `:1308-1332`.
-- Stage 4 (`:2603-2792`): 4a builds the keys missing from
-  `_m2l_op_cache_index` (`std::unordered_map<M2LKey, int, M2LKeyHash>`,
-  `:818-838`), with `unit_w` computed only when keys are missing
-  (`:2675-2681`); 4b gathers the table by `_m2l_op_cache_index.at( ops[i] )`
-  (`:2737-2739` device path, `:2776` host path). The overflow rule clears and
-  refills when the cache cannot take the missing keys (`:2657-2663`). The
-  `ilist_s4_op_table_build` scope exists only when keys are missing.
-- `set_root_half_width` (`:485-533`) clears the whole cache on any change for
-  a `key_needs_level` basis. `Solver::_push_root_half_width`
-  (`src/Canopy_Solver.hpp:1175-1194`) calls it before every
-  `_downward.setup()`.
-- Stage 5 (`:2794-3030`) partitions targets by the shared flag read from
-  `pair_target_is_shared[begin]`, sorts each partition by (depth,
-  `target_idx`), gathers the CSRs from `pair_source`/`pair_op_idx`, builds
-  the fallback tables from `pair_op_idx`, `pair_target_depth`,
-  `pair_target`, and uploads eight CSR arrays.
+  are at `:944-951`; accessors at `:1371-1377`.
+- Stage 4 (`:2706-2895`): the cache index is
+  `std::unordered_map<M2LKey, int, M2LKeyHash>` (`:829`), keyed on the
+  canonical `M2LKey`, level included for a `key_needs_level` basis. 4a
+  collects the keys of `ops` the cache lacks and builds them; `unit_w` is
+  computed inside the `ilist_s4_op_table_build` scope, which opens only when
+  keys are missing (`:2772-2785`). 4b gathers the table by
+  `_m2l_op_cache_index.at( ops[i] )`. The overflow rule clears and refills
+  when the cache cannot take the missing keys (`:2755-2766`).
+- `set_root_half_width` (`:489-537`) returns early on an unchanged value; on a
+  change, for a `key_needs_level` basis, it calls `clear_m2l_op_cache()` and
+  marks the list dirty. A level-blind basis is untouched.
+  `Solver::_push_root_half_width` (`src/Canopy_Solver.hpp:1170-1195`) calls
+  it before every `_downward.setup()`. Keying the cache on the physical width
+  (C) measured −2.7 % on its metric and is not in the code (log `## T6`).
+- Stage 5 (`:2898-3101`) partitions targets by `_s3_entry_shared`, sorts
+  each partition by (depth, `target_idx`), gathers the CSRs from each
+  target's pair range of `_s3_pair_source` and `pair_op_idx`, builds the
+  fallback tables by walking targets with `entry_depth` and
+  `entry_target_idx`, and uploads eight CSR arrays.
 - The opt-profile scripts exist in the main checkout's working tree
   (`/g/g20/stewartj/research-bridges/canopy-dev/Canopy/scripts/tuolumne/opt_profile/`)
   and may be absent from this design's clone.
@@ -332,7 +345,16 @@ on `scripts/tuolumne/run_ctest_cheap_t5_hip.flux` (1 node, `--time-limit=30m`,
 block), running the SERIAL regex and then the HIP regex. The SERIAL+HIP sweep
 of the five stems is about 15 minutes, so a task submits it and waits.
 
-### T1 — Break down the interaction-list build on the baseline — **NOT STARTED**
+### T1 — Break down the interaction-list build on the baseline — **DONE**
+**Met.** The log's `## T1` section tabulates step 2 for all twelve configs
+from `build-tuolumne/ilist_T1/baseline_summary.csv` (written by
+`opt_profile.py summary` from baseline job `f3pyUehLtCaK`, spot-checked
+against raw `CANOPY_TIMER` lines). Baselines: A 6.093134e-03 s, B
+1.036713e+01 s, C 5.555147e-02 s. 5(a) yes (min 99.7 %), 5(b) yes (stage 3
+53.7–78.9 % of the build at warmB), 5(c) no (no partial reuse in any `ct_*`
+end line). `rep_adm_*` never rebuilds the list at solve, so its `ilist_*` keys
+are absent.
+
 **Depends on:** none (needs the baseline job finished: `/p/lustre5/stewartj/Canopy/opt_baseline/JOBID` exists and its job log in `/p/lustre5/stewartj/Canopy/opt_logs/` ends with `### suite status=0`).
 **Fill in:** the progress log only. No code.
 **Removes:** nothing.
@@ -365,7 +387,17 @@ numbers for each of 5(a)–(c). If 5(a) or 5(b) is "no", the section says which
 stage dominates instead and lists T4 under **Affects:** for a design-doc
 revision before T4 starts.
 
-### T2 — A: read the demanded-key count off the dense merge — **NOT STARTED**
+### T2 — A: read the demanded-key count off the dense merge — **DONE**
+**Met.** Job `f3pz6a6vGauD` (`scripts/tuolumne/run_ctest_ilist_T2.flux`, HEAD
+`0e34dc4`, clean `src`/`tests`) ran the four targets built with profiling on
+(level 2): `^Canopy_Test_(DownwardSweep|LaplaceSolve)_MPI_SERIAL_np_[1-6]$`
+passed 12/12 and `^Canopy_Test_(DownwardSweep|LaplaceSolve)_MPI_HIP_np_[1-4]$`
+passed 8/8, `rc_serial=0 rc_hip=0`. That includes `testDenseKeyClassify`'s
+hash-map vs list-derived count comparison (`tests/tstDownwardSweep.hpp:1652`),
+default and under the op-count cap. `grep -n unordered_set
+src/Canopy_DownwardSweep.hpp` hits `:38` (include), `:689` (the cap comment,
+naming the hash-map path's set) and `:2093` (the hash-map branch). The build
+added no warnings.
 **Depends on:** T1.
 **Fill in:** `src/Canopy_DownwardSweep.hpp` dense merge (`:2432-2453`);
 the comment on `TIMER_ILIST_S3_INSTRUMENTATION`
@@ -393,22 +425,39 @@ ctest --output-on-failure -R '^Canopy_Test_(DownwardSweep|LaplaceSolve)_MPI_HIP_
 all pass (inside `run_ctest_ilist_T2.flux`). Both directions are in
 `testDenseKeyClassify`: the hash-map path still builds the set, and the
 `EXPECT_EQ( m2l_n_demanded_ops() )` at `tests/tstDownwardSweep.hpp:1652`
-fails if the list-derived count differs from it, including under the count
-cap. `grep -n unordered_set src/Canopy_DownwardSweep.hpp` hits only the hash
-branch and includes.
+fails if the list-derived count differs from it, including under the
+op-count cap (the `"count cap"` stage). `M2L_DEMAND_COUNT_CAP` is a
+`static constexpr` $2^{20}$ that no test reaches, so saturation
+(`n > M2L_DEMAND_COUNT_CAP`) is verified by reading against the set's
+semantics at `:2440-2451`. `grep -n unordered_set src/Canopy_DownwardSweep.hpp`
+hits only the hash branch and includes.
 
-### T3 — B, part 1: flat per-target and per-pair arrays for stages 1–5 — **NOT STARTED**
+### T3 — B, part 1: flat per-target and per-pair arrays for stages 1–5 — **DONE**
+**Met.** Job `f3pzMggtR6dM` (`scripts/tuolumne/run_ctest_ilist_T3.flux`, HEAD
+`11cb2a8`, clean `src`/`tests`, the ten binaries built with profiling on at
+level 2) exited 0:
+`^Canopy_Test_(DownwardSweep|LaplaceSolve|CartesianTaylorSolve|MultiSolve|FarFieldContract)_MPI_SERIAL_np_[1-6]$`
+passed 30/30 and the `_MPI_HIP_np_[1-4]$` regex passed 20/20,
+`rc_serial=0 rc_hip=0`. That includes `LaplaceSolve.bitForBitArtifacts` (which
+runs on `Kokkos::Serial` at np 1–2 and skips itself elsewhere) and
+`DownwardSweepCaching.denseKeyClassify*` on both backends.
+`grep -n "pair_target_depth\|pair_target_is_shared\|TargetEntry" src/Canopy_DownwardSweep.hpp`
+returns nothing. The build added no warnings.
+
 **Depends on:** T2.
 **Fill in:** `build_interaction_list_device` stages 1, 2, the hash-map and
 dense branches' reads, stage 5; new private members for the flat storage
-(next to `:848-865`); `invalidate`/reset code at `:1650-1660` if it must drop
+(`:869-890`, after the dense-table members `:850-867`); the
+`TopologyChange::Changed` branch of `setup()` (`:1660-1684`) if it must drop
 them.
-**Removes:** `struct TargetEntry` and `entries` (`:1689-1698`); the per-pair
-host arrays `pair_target`, `pair_target_depth`, `pair_target_is_shared`
-(`:1777-1780`) and every write to them (`:2056-2059`, `:2398-2401`); the
-stage-3 `entry_pair_offset` recomputation (`:1836-1840`), replaced by the
-stage-1 offsets.
-**Reference:** pair order `:1735-1741`; stage 5 `:2812-2998`.
+**Removes:** `struct TargetEntry` and `entries` (replaced by `TargetRecord`
+and `records`, `:1710-1728`); the per-pair host arrays `pair_target`,
+`pair_target_depth`, `pair_target_is_shared` (beside `pair_op_idx`, `:1856`)
+and every write to them (beside `pair_op_idx[p] = local_op` `:2127` and
+`pair_op_idx[p] = slot` `:2460`); the stage-3 `entry_pair_offset`
+recomputation (before `entry_begin`, `:1918-1931`), replaced by the stage-1
+offsets (`:1762-1827`).
+**Reference:** pair order `:1753-1759`; stage 5 `:2850-3085`.
 **Do:**
 1. Stage 1: one small record per kept target (`depth`, `target_idx`,
    `target_key`, shared flag from `h_dc_for_filter`, `const` pointer to the
@@ -446,15 +495,33 @@ indices fail on any change of pair order or op_idx;
 `grep -n "pair_target_depth\|pair_target_is_shared\|TargetEntry" src/Canopy_DownwardSweep.hpp`
 returns nothing.
 
-### T4 — B, part 2: the dense classify, compaction and remap in `execution_space` — **NOT STARTED**
+### T4 — B, part 2: the dense classify, compaction and remap in `execution_space` — **DONE**
+**Met.** Job `f3q97fsXS1Lj` (`scripts/tuolumne/run_ctest_ilist_T4.flux`, HEAD
+`e9943b4`, clean `src`/`tests`, the ten binaries rebuilt 09:23–09:36 with
+profiling on at level 2) exited 0:
+`^Canopy_Test_(DownwardSweep|LaplaceSolve|CartesianTaylorSolve|MultiSolve|FarFieldContract)_MPI_SERIAL_np_[1-6]$`
+passed 30/30 and the `_MPI_HIP_np_[1-4]$` regex passed 20/20,
+`rc_serial=0 rc_hip=0`. On HIP that includes
+`DownwardSweepCaching.denseKeyClassify{Laplace,CartesianTaylor}` (device
+dense path against the host hash-map path, "default cap", "rebuild on the
+same table" and "count cap" stages) and `LaplaceSolve.m2lFallbackReasonBreakdown`.
+An earlier run, `f3q8tptvheK9` at `134a1c0`, failed 8 HIP tests on the
+profiling-only count-cap breakdown; `e9943b4` fixes it (see the log).
+`grep -n "std::atomic" src/Canopy_DownwardSweep.hpp` and
+`grep -n "_s3_key_slots\|_s3_thread_new_slots\|ilist_s3_classify_dense\|ilist_s3_remap_dense\|#include <atomic>" src/Canopy_DownwardSweep.hpp`
+return nothing; `grep -n "Host-only"` over the four `canonicalize_key` files
+returns nothing; `git diff 8de18f5 e9943b4 -- src` greps clean for
+`KOKKOS_ENABLE_(HIP|CUDA|SYCL)` and `MPI_`. The build added no warnings (the
+same 8 HIP `-Wpass-failed` notes on untouched kernels as T3).
+
 **Depends on:** T3.
-**Fill in:** the dense branch of stage 3 (`:2226-2543`); dense-table members
-(`:848-865`) and `set_dense_key_classify` (`:405-433`, comment included);
-`decode_morton` (`:54-80`); `canonicalize_key` in
+**Fill in:** the dense branch of stage 3 (`:2330-2647`); dense-table members
+(`:855-889`) and `set_dense_key_classify` (`:405-436`, comment included);
+`decode_morton` (`:54-81`); `canonicalize_key` in
 `src/Canopy_CartesianTaylorBasis.hpp:494-509`,
 `src/Canopy_LaplaceKernel.hpp:745-757`,
 `tests/CanopyTest_MonopoleBasis.hpp:170-180`,
-`tests/tstFarFieldContract.hpp:899-909`, with their "Host-only" comments;
+`tests/tstFarFieldContract.hpp:899-910`, with their "Host-only" comments;
 `FmmConfig::dense_key_classify` comment (`src/Canopy_Solver.hpp:162-168`);
 `README.md:64`.
 **Removes:** `_s3_key_slots` (`std::unique_ptr<std::atomic<int>[]>`),
@@ -462,7 +529,7 @@ returns nothing.
 lambda `"ilist_s3_classify_dense"`, the host `first_seen` sort, the host
 `"ilist_s3_remap_dense"` loop and slot reset; `#include <atomic>` if nothing
 else uses it.
-**Reference:** dense branch `:2226-2543` (arithmetic, guards, slot encoding,
+**Reference:** dense branch `:2330-2647` (arithmetic, guards, slot encoding,
 `slot_key`, cap admission, per-reason breakdown); Approach §B.
 **Do:**
 1. Mark `decode_morton` and the four `canonicalize_key` definitions
@@ -501,27 +568,48 @@ not in first-occurrence order and its "rebuild on the same table" stage fails
 if a slot is not reset, so both directions are exercised.
 `grep -n "std::atomic" src/Canopy_DownwardSweep.hpp` returns nothing.
 
-### T5 — C: key the operator cache on the physical operator scale — **NOT STARTED**
+### T5 — C: key the operator cache on the physical operator scale — **DONE**
+**Met.** Job `f3q9a8iZKMGT` (`scripts/tuolumne/run_ctest_ilist_T5.flux`, HEAD
+`802d863`, clean `src`/`tests`, the ten binaries rebuilt 10:13–10:34 after the
+last source edit, profiling on at level 2) exited 0:
+`^Canopy_Test_(DownwardSweep|LaplaceSolve|CartesianTaylorSolve|MultiSolve|FarFieldContract)_MPI_SERIAL_np_[1-6]$`
+passed 30/30 and the `_MPI_HIP_np_[1-4]$` regex passed 20/20,
+`rc_serial=0 rc_hip=0`, including `CartesianTaylorSolve.operatorCacheAcrossDrift*`
+and `DownwardSweepTwoScale.rootWidthQuantizationRetainsCache` with its four
+arms, each compared bitwise against a fresh sweep. The failure direction was
+shown by job `f3q9PW4SMcQF`: the retention test run from a SERIAL binary whose
+cache key carries `max_d` in place of the width, with a no-op eviction (not
+committed), failed at np 1 and 2. It failed on the in-octave knob-off
+`inc == unique2` check (14 vs 46 at np 1), on the fresh-sweep `memcmp`
+comparison (32 mismatched columns at np 1, 1 and 2 at np 2) and on the
+cross-octave arms' summed `inc < unique2`. A no-op eviction alone cannot
+fail the test, because the width is in the key (see the log). The greps for
+`invalidates every`, `ENTIRE operator cache`, `empties the entire` and
+`expect_retained` return nothing, and `set_root_half_width` calls no
+`clear_m2l_op_cache()`. The build added no warnings (the same 8 HIP
+`-Wpass-failed` notes on untouched kernels).
+
 **Depends on:** T4.
 **Fill in:** `src/Canopy_DownwardSweep.hpp`: a `M2LCacheKey` struct and hash
-beside `M2LKey` (`:729-759`); `_m2l_op_cache_index` (`:818-838`);
-`set_root_half_width` and its comment (`:485-533`); stage 4 (`:2627-2792`)
+beside `M2LKey` (`M2LKey` `:743-773`, `M2LCacheKey` and `_m2l_cache_key`
+`:775-827`); `_m2l_op_cache_index` (cache comment and members `:851-911`);
+`set_root_half_width` and its comment (`:492-545`); stage 4 (`:2859-3068`)
 with `unit_w` computed once before 4a; a private
-`_evict_m2l_ops_off_ladder( double w_root )` beside `_grow_m2l_op_cache`
-(`:1074-1135`). The `build_m2l_operators` contract comment in
-`src/Canopy_LaplaceKernel.hpp:800-860` and
-`src/Canopy_CartesianTaylorBasis.hpp:1186` (a `key_needs_level` basis
+`_evict_m2l_ops_off_ladder( double w_root )` (`:1249-1332`) beside
+`_grow_m2l_op_cache` (`:1185-1247`). The `build_m2l_operators` contract
+comment in `src/Canopy_LaplaceKernel.hpp:790-894` and
+`src/Canopy_CartesianTaylorBasis.hpp:1121-1191` (a `key_needs_level` basis
 depends on `max_d` only through `unit_w[max_d]`). `README.md:61`.
 `tests/tstDownwardSweep.hpp` `testRootWidthQuantizationRetainsCache`
-(`:2436-2545`).
+(`:2436-2606`).
 **Removes:** the `clear_m2l_op_cache()` call in `set_root_half_width`; the
 comment text there and on `_m2l_op_cache_index` that says a width change
 invalidates every cached operator; the B2 test's `expect_retained` boolean,
 replaced by the three-way expectation below.
-**Reference:** Approach §C; `unit_w` `:2672-2681`; the CT builder
-`src/Canopy_CartesianTaylorBasis.hpp:1206-1230`; `countOpTableMismatches`
-(`tests/tstDownwardSweep.hpp:1466-1505`); a second sweep on the same
-fixture as in `testDenseKeyClassify` (`:1680-1690`).
+**Reference:** Approach §C; `unit_w` `:2898-2911`; the CT builder
+`src/Canopy_CartesianTaylorBasis.hpp:1215-1235`; `countOpTableMismatches`
+(`tests/tstDownwardSweep.hpp:1462-1501`); a second sweep on the same
+fixture as in `testDenseKeyClassify` (`:1672-1687`).
 **Do:**
 1. `M2LCacheKey{ std::uint64_t unit_w_bits; int dd, ii, jj, kk; }`, built
    from an `M2LKey` and this build's `unit_w` (`std::bit_cast` or `memcpy` of
@@ -554,14 +642,14 @@ retention test: the cross-octave arms reuse columns (increment below
 `unique2`), and the bitwise comparison against the fresh sweep fails for any
 column reused at a different width (a `memcmp` mismatch, not a tolerance).
 
-### T6j — Submit the optimization-profiling suite on the branch — **NOT STARTED**
+### T6j — Submit the optimization-profiling suite on the branch — **DONE**
 **Depends on:** T5.
 **Fill in:** nothing in the source tree; the progress log's `**Jobs:**` line.
 **Submits:** `run_opt_profile.flux` (from the clone's
 `scripts/tuolumne/opt_profile/` if present, otherwise
 `/g/g20/stewartj/research-bridges/canopy-dev/Canopy/scripts/tuolumne/opt_profile/`);
-4 nodes × 60 min, `-q pdebug`, `--bank=unm`; expected run time 35–45 min
-(suite README); staged directory
+4 nodes × 60 min, `-q pdebug`, `--bank=unm`; expected run time about 18 min
+(the suite jobs `f3pyUehLtCaK` and `f3q9JSYriP6o`); staged directory
 `/p/lustre5/stewartj/Canopy/opt_ilist-build/stage_<sha>`; output
 `/p/lustre5/stewartj/Canopy/opt_ilist-build/runs_<sha>`, job log
 `/p/lustre5/stewartj/Canopy/opt_logs/canopy-opt-profile.<jobid>.log`.
@@ -585,13 +673,26 @@ branch".
 `$D/stage_$SHA/COMMIT` names HEAD and `DIRTY` is empty; flux accepted the job,
 and its ID, `$D/stage_$SHA` and `$D/runs_$SHA` are on the log's `**Jobs:**`
 line.
+**Met.** `make -j16 scaling_breakdown scaling_breakdown_ct maintain_replay`
+in `build-tuolumne/` exited 0 with two warnings, both the known HIP
+`-Wpass-failed` occupancy notes (`run_m2l_fallback_at_depth`,
+`run_m2m_at_depth`), none in a file this design changed. Staged from HEAD
+`c175511` into `/p/lustre5/stewartj/Canopy/opt_ilist-build/stage_c175511`:
+no uncommitted-changes warning, `COMMIT` is
+`c17551169a1eca880a82f8a85d3549e84373496e` (= `git rev-parse HEAD`), `DIRTY`
+is empty, `build_config.txt` shows RelWithDebInfo, profiling ON, level 2. Job
+`f3q9okMa8qDZ` was accepted and was `SCHED` (pending) at the check query.
 
-### T6 — Judge each optimization and apply the acceptance rule — **NOT STARTED**
+### T6 — Judge each optimization and apply the acceptance rule — **DONE**
 **Depends on:** T6j.
 **Fill in:** the progress log; `README.md` Future Optimizations entries
-(`:565`, `:625`, `:745`, `:760`); reverts.
+"The M2L operator cache empties on every build for a level-keyed basis" (C),
+"Keep the M2L operator cache across an octave crossing of the root width" (C),
+"Read the demanded-key count off the dense merge (profiling builds)" (A) and
+"Host-side pair classification dominates the interaction-list build" (B);
+reverts.
 **Removes:** for each kept optimization, its README entry (C kept removes
-both `:565` and `:625`).
+both C entries).
 **Reference:** suite README "Comparing" and "The acceptance rule".
 **Do:**
 1. Confirm the job log ends `### suite status=0`; a launch without its done
@@ -628,6 +729,20 @@ sentence with the job ID; every KEEP has its entry gone; if any revert
 happened, the five stems pass on SERIAL np 1–6 and HIP np 1–4 on the
 resulting tree. The REJECT direction is exercised whenever a metric falls
 below 5 %; C is predicted to.
+**Met.** Suite job `f3q9okMa8qDZ` (stage `c175511`, `### suite status=0`,
+every launch with its done marker) compared against the baseline:
+A `lap_*,ct_*:warmB:ilist_s3_instrumentation` +99.9 % KEEP, B
+`lap_*,ct_*:warmB:dn_build_ilist` +87.2 % KEEP, C
+`ct_*:warmB:ilist_s4_op_table_build` −2.7 % REJECT. B is outside 0–10 %, so
+no confounding subtraction. Seven `drv_call_wall` rows are at or below −5 %;
+each traces to comm-plan construction, M2L/M2M allreduces or sweep setup,
+none in A's or B's code (progress log `## T6`). C reverted as `0171eb7`
+(`set_root_half_width` calls `clear_m2l_op_cache()`); A's and B's
+README entries deleted, both C entries keep their text plus one measured
+sentence citing `f3q9okMa8qDZ`. The ten targets rebuilt with only the 8
+baseline HIP `-Wpass-failed` notes; `run_ctest_ilist_T6.flux` job
+`f3qA9LWwS2Mm` on HEAD `0171eb7` (clean `src`/`tests`) passed SERIAL np 1–6
+30/30 and HIP np 1–4 20/20.
 
 ## Known risks
 
@@ -637,51 +752,63 @@ on HIP while the merge and remap are small. Distinguish from transfer cost
 (**R3**) by timing the kernel alone between fences in a local run. Mitigation:
 the load-before-`atomic_min` test already skips the atomic for any pair later
 than the slot's holder; beyond that, a team-local pre-reduction of the
-minimum pair index per slot.
+minimum pair index per slot. **Closed by T6:** not seen; the device classify
+is 0.8–1.1 ms per config at warmB against 1.0–1.4 s on host.
 
 **R2 — First-occurrence order lost.** A compaction or remap error that keeps
 the key set but changes admission order presents as
 `denseKeyClassify` passing its "default cap" stage and failing "count cap",
 and as `LaplaceSolve.bitForBitArtifacts` hash mismatches. A wrong key
-presents as failures in every stage. Do not loosen either test.
+presents as failures in every stage. Do not loosen either test. **Closed by T4:** both tests pass on SERIAL and
+HIP; the count-cap stage caught a breakdown defect in `134a1c0`.
 
 **R3 — Transfers or stage 1 dominate after B.** Presents as
 `ilist_s3_classify_pairs` dropping but `dn_build_ilist` not, with
 `ilist_s1_collect_entries` or the classify-shard upload growing. T1 step 4
 gives the expected size; if exceeded, record it and the T6 numbers before
 proposing stage-5 or stage-1 work as a new Future Optimizations entry (asking
-first, per CLAUDE.md).
+first, per CLAUDE.md). **Closed by T6:** not seen; stages 1 and 5 and the
+upload all fell. Stage 1 (40 %) and stage 5's CSR build (28 %) are the
+build's remaining host cost.
 
 **R4 — Stale slot table after an exception.** A throw between the classify
 and the reset leaves claimed slots. Presents as wrong op indices on the next
 build (hash mismatches, `denseKeyClassify` "rebuild on the same table"). The
-dirty flag re-fills the table at the next build start.
+dirty flag re-fills the table at the next build start. **Closed by T4:**
+`_s3_slot_table_dirty` is set before the classify and cleared after the reset.
 
 **R5 — A column reused at the wrong width.** Presents as a plausible but
 wrong field: direct-sum comparisons drifting rather than failing hard. The
 bitwise op-table comparison against a fresh sweep (`memcmp`) separates this
 from a tolerance problem: any nonzero mismatch count is this defect.
+**Closed by T6:** C is not in the code, so the cache never holds a column
+across a width change.
 
 **R6 — C predicted REJECT.** The suite exercises no width recurrence
 (Approach, Measurement). A REJECT for C is the expected outcome and is not a
-defect; T6 reverts it and records the figure.
+defect; T6 reverts it and records the figure. **Closed by T6:** REJECT at
+−2.7 %, reverted as `0171eb7`.
 
 **R7 — Revert interactions.** B is built on A's dense-merge change; reverting
 A alone after B fails to apply cleanly. If A is rejected while B is kept,
 restore the set by hand in B's merge, as its own `ilist-build A:` commit.
 Sibling merges may conflict in stage 5 (opt-admissible-maintain) and in the
-basis headers (opt-basis-math).
+basis headers (opt-basis-math). **Closed by T6:** A and B kept, C reverted
+cleanly; the sibling-merge conflicts remain for whoever merges.
 
 **R8 — Host backends run the dense classify on the sweep's execution space.**
 A `Kokkos::Serial` sweep loses the host-thread parallelism of the hash-free
 classify. Presents as slower SERIAL test runtimes, not as failures; the suite
-does not measure it. Record the SERIAL stems' runtimes in T4's log section.
+does not measure it. Record the SERIAL stems' runtimes in T4's log section. **Open:** no SERIAL
+stem slowed at test scale (log `## T4`); the suite does not measure a host
+backend at production sizes.
 
 **R9 — Metric confounding.** See Approach, Confounding. Presents as B's
 improvement differing from the sum of its stage-timer changes by about A's and
-C's savings.
+C's savings. **Closed by T6:** B's +87.2 % is far from the threshold, so no
+subtraction was needed.
 
 **R10 — Device memory.** About 16 B/pair of persistent scratch on device
 (slot, source key, op index), plus the 3–4 M-entry slot table. At $5\times10^7$
 pairs per rank that is under 1 GB; presents as an allocation failure only far
-above the suite's sizes.
+above the suite's sizes. **Open:** not exercised beyond the suite's sizes.

@@ -27,11 +27,9 @@
 
 #include <mpi.h>
 
-#include <atomic>
 #include <climits>
 #include <cstddef>
 #include <cstdio>
-#include <memory>
 #include <stdexcept>
 #include <type_traits>
 #include <unordered_map>
@@ -56,8 +54,9 @@ static constexpr int S3_PER_THREAD_KEYMAP_RESERVE = 4096;
 // octant groups (bit 0 = x, bit 1 = y, bit 2 = z). See Canopy_TreeBuilder.hpp.
 //
 // Used by S3 classify to compute (dd, ii, jj, kk) directly from MortonKeys,
-// avoiding the per-pair h_dc_for_filter gather on cell centers.
-static inline void
+// avoiding the per-pair h_dc_for_filter gather on cell centers. The dense
+// classify calls it on the device.
+KOKKOS_INLINE_FUNCTION void
 decode_morton( MortonKey k, int& d, int& ix, int& iy, int& iz )
 {
     d = key_depth( k );
@@ -406,27 +405,32 @@ class DownwardSweep
     // set_dense_key_classify()
     //
     // How stage 3 of build_interaction_list_device() de-duplicates the
-    // canonical M2L keys. On (the default): one dense table holds a slot for
-    // every key the range guards admit, each pair claims its key's slot with
-    // the earliest pair index that sees it, and the distinct keys are
-    // admitted in that first-occurrence order. Off: a std::unordered_map per
-    // host thread, merged serially in thread order.
+    // canonical M2L keys. On (the default): stage 3 runs in execution_space
+    // against a dense table in memory_space that holds a slot for every key
+    // the range guards admit. Each pair lowers its key's slot to its own pair
+    // index with atomic_min, a scan compacts the slots in first-occurrence
+    // order, and the distinct keys are admitted in that order. Off: a
+    // std::unordered_map per host thread, merged serially in thread order.
     //
     // Both admit the keys in the same order — the thread slices are
     // contiguous in pair order, so the merge meets each key at its first
     // occurrence — so the operator columns, the op_idx of every pair and the
     // fallback pairs are the same either way, and this selects cost only.
     // Changing it neither dirties the interaction list nor empties the
-    // operator cache. Off releases the dense table.
+    // operator cache. Off releases the dense table and its device scratch.
     // -----------------------------------------------------------------------
     void set_dense_key_classify( bool on )
     {
         _dense_key_classify = on;
         if ( !on )
         {
-            _s3_key_slots.reset();
-            _s3_key_slots_size = 0;
-            _s3_key_slots_dirty = false;
+            _s3_slot_table = Kokkos::View<int*, memory_space>();
+            _s3_slot_table_dirty = false;
+            _s3_pair_slot = Kokkos::View<int*, memory_space>();
+            _s3_distinct = Kokkos::View<int*, memory_space>();
+            _s3_distinct_h = decltype( _s3_distinct_h )();
+            _s3_key_outside = Kokkos::View<int, memory_space>();
+            _s3_key_outside_h = decltype( _s3_key_outside_h )();
         }
     }
 
@@ -684,9 +688,11 @@ class DownwardSweep
     // -----------------------------------------------------------------------
     static constexpr int M2L_OP_COUNT_CAP = 32768;
 
-    // Bound on the DIAGNOSTIC demanded-key set, which exists only under
-    // CANOPY_ENABLE_PROFILING and feeds nothing in the solve. 2^20 keys is
-    // about 56 MB of unordered_set, and it is chosen to exceed what the 2 GB
+    // Bound on the DIAGNOSTIC demanded-key count, which exists only under
+    // CANOPY_ENABLE_PROFILING and feeds nothing in the solve. The hash-map
+    // path counts in an unordered_set that holds up to 2^20 keys (about
+    // 56 MB); the dense path reads the count off its merge list. The bound is
+    // chosen to exceed what the 2 GB
     // default byte budget could ever buy: at the CartesianTaylor basis's
     // 3200 B per key that budget is 671088 columns, so a demanded count that
     // SATURATES this bound is already an answer — it says the tree wants more
@@ -845,24 +851,63 @@ class DownwardSweep
     // default.
     bool _dense_key_classify = true;
 
-    // Stage 3's dense key table, for set_dense_key_classify(). One slot per
-    // canonical key the range guards admit, indexed by (level, dd, ii, jj,
-    // kk) with the level and dd axes present only where the basis keeps them
-    // (key_needs_level, key_needs_dd): 3.0 M slots for CartesianTaylorBasis
-    // at max_depth 10, 3.6 M for LaplaceKernel. 0 means unclaimed. During the
-    // classify a slot holds INT_MAX minus the first pair index that saw it,
-    // and from the merge to the remap the key's global op index (or -1); the
-    // remap returns every slot it touched to 0. Allocated on the first dense
+    // Stage 3's dense key table, for set_dense_key_classify(), in
+    // memory_space. One slot per canonical key the range guards admit,
+    // indexed by (level, dd, ii, jj, kk) with the level and dd axes present
+    // only where the basis keeps them (key_needs_level, key_needs_dd): 3.0 M
+    // slots for CartesianTaylorBasis at max_depth 10, 3.6 M for
+    // LaplaceKernel. INT_MAX means empty. During the classify a slot holds
+    // the smallest pair index that saw it; from the remap's first kernel
+    // until its reset kernel, the key's global op index (or -1); the reset
+    // returns every claimed slot to INT_MAX. Allocated on the first dense
     // build and kept, so a build touches only its own keys' slots.
-    // _s3_key_slots_dirty is true between the classify and that reset, so a
-    // build interrupted by an exception has its table re-zeroed next time.
-    std::unique_ptr<std::atomic<int>[]> _s3_key_slots;
-    std::size_t _s3_key_slots_size = 0;
-    bool _s3_key_slots_dirty = false;
+    // _s3_slot_table_dirty is true from before the classify until after the
+    // reset, so a build interrupted by an exception has its table refilled
+    // next time.
+    Kokkos::View<int*, memory_space> _s3_slot_table;
+    bool _s3_slot_table_dirty = false;
 
-    // Per host thread, the slots that thread claimed first in the last dense
-    // classify. Kept across builds for their capacity.
-    std::vector<std::vector<int>> _s3_thread_new_slots;
+    // Dense-classify scratch in memory_space, kept across builds for its
+    // capacity and grown by doubling. _s3_pair_slot(p) is pair p's slot, or
+    // -1 where the range guards refused it. _s3_distinct holds the claimed
+    // slots in first-occurrence order. _s3_key_outside is set by a pair
+    // whose canonical key falls outside the table.
+    Kokkos::View<int*, memory_space> _s3_pair_slot;
+    Kokkos::View<int*, memory_space> _s3_distinct;
+    typename Kokkos::View<int*, memory_space>::host_mirror_type _s3_distinct_h;
+    Kokkos::View<int, memory_space> _s3_key_outside;
+    typename Kokkos::View<int, memory_space>::host_mirror_type
+        _s3_key_outside_h;
+
+    // Per pair, the global op index or -1, read by stage 5 from the host
+    // mirror. The hash-map branch writes the mirror; the dense branch writes
+    // the View and copies it down once per build. Grown by doubling.
+    Kokkos::View<int*, memory_space> _s3_pair_op_idx;
+    typename Kokkos::View<int*, memory_space>::host_mirror_type
+        _s3_pair_op_idx_h;
+
+    // The interaction list flattened by build_interaction_list_device stages
+    // 1-2, one entry per kept target in (depth, target_idx) order. Entry e
+    // owns pairs [_s3_entry_offset(e), _s3_entry_offset(e + 1)), its sources
+    // in plan order. Scratch kept across builds for its capacity, grown by
+    // doubling; only the first n_entries (+1 for the offsets) and n_pairs
+    // elements of a build are meaningful. The mirrors are filled on the host,
+    // and the dense branch uploads them to the Views once per build.
+    Kokkos::View<MortonKey*, memory_space> _s3_entry_key;
+    Kokkos::View<int*, memory_space> _s3_entry_depth;
+    Kokkos::View<int*, memory_space> _s3_entry_offset;
+    Kokkos::View<MortonKey*, memory_space> _s3_pair_source_key;
+    typename Kokkos::View<MortonKey*, memory_space>::host_mirror_type
+        _s3_entry_key_h;
+    typename Kokkos::View<int*, memory_space>::host_mirror_type
+        _s3_entry_depth_h;
+    typename Kokkos::View<int*, memory_space>::host_mirror_type
+        _s3_entry_offset_h;
+    typename Kokkos::View<MortonKey*, memory_space>::host_mirror_type
+        _s3_pair_source_key_h;
+    std::vector<int> _s3_entry_target_idx;
+    std::vector<unsigned char> _s3_entry_shared;
+    std::vector<int> _s3_pair_source;
 
     // Cumulative count of keys handed to KernelType::build_m2l_operators over
     // the life of this sweep, i.e. cache misses. Surfaced by
@@ -924,7 +969,7 @@ class DownwardSweep
     //
     // The two together are exactly total_fallback_pair_count(), EXCEPT for
     // pairs the fallback-table assembly drops: a refused pair whose
-    // pair_target_depth is outside [0, _max_depth] is placed in neither an
+    // target depth is outside [0, _max_depth] is placed in neither an
     // operator column nor the fallback table, so it is invisible to that
     // total. Those are counted separately and must be zero -- a non-zero
     // reading there is a DROPPED pair, a wrong velocity rather than a slow
@@ -1682,20 +1727,25 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
     auto h_dc_for_filter = Kokkos::create_mirror_view_and_copy(
         Kokkos::HostSpace{}, _device_cells );
 
-    // First pass: collect (target_idx, sources_idx_vec, depth) so we can
-    // sort by depth before flattening into the CSR. Depth-sorted target
-    // order lets run_m2l_at_depth(d) launch only over the contiguous
-    // [depth_offsets[d], depth_offsets[d+1]) slice — no per-team filter.
-    struct TargetEntry
+    // First pass: one record per kept target, sorted by (depth, target_idx)
+    // before flattening. Depth-sorted target order lets run_m2l_at_depth(d)
+    // launch only over the contiguous [depth_offsets[d], depth_offsets[d+1])
+    // slice — no per-team filter. Each record points at its plan source list,
+    // vector<pair<MortonKey, int>> whose second element is the source's cell
+    // index, so no per-source hash lookup is needed; the source key lets S3
+    // decode (d_s, ix_s, iy_s, iz_s) without gathering sci.
+    using PlanSources =
+        typename std::decay_t<decltype( ilists )>::mapped_type;
+    struct TargetRecord
     {
-        int target_idx;
         int depth;
+        int target_idx;
         MortonKey target_key;
-        std::vector<int> sources;
-        std::vector<MortonKey> source_keys;
+        unsigned char shared;
+        const PlanSources* sources;
     };
-    std::vector<TargetEntry> entries;
-    entries.reserve( ilists.size() );
+    std::vector<TargetRecord> records;
+    records.reserve( ilists.size() );
 
     {
     CANOPY_SCOPED_TIMER_DETAILED(
@@ -1707,33 +1757,21 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
             continue;
         const int target_idx = it->second;
         const auto& tci = h_dc_for_filter( target_idx );
-        if ( tci.owner_rank == OWNER_SHARED && _rank != 0 )
+        const bool shared = ( tci.owner_rank == OWNER_SHARED );
+        if ( shared && _rank != 0 )
             continue;
-
-        TargetEntry e;
-        e.target_idx = target_idx;
-        e.depth = tci.depth;
-        e.target_key = target_key;
-        e.sources.reserve( sources.size() );
-        e.source_keys.reserve( sources.size() );
-        // sources is vector<pair<MortonKey, int>> — the second element is
-        // the cell index in `cells`, populated by CP when it emitted the
-        // pair. No per-source hash lookup needed. Capture src_key in parallel
-        // so S3 can decode (d_s, ix_s, iy_s, iz_s) without gathering sci.
-        for ( const auto& [src_key, src_idx] : sources )
-        {
-            e.sources.push_back( src_idx );
-            e.source_keys.push_back( src_key );
-        }
-        entries.push_back( std::move( e ) );
+        records.push_back( TargetRecord{ tci.depth, target_idx, target_key,
+                                         static_cast<unsigned char>(
+                                             shared ? 1u : 0u ),
+                                         &sources } );
     }
     } // S1
 
     {
     CANOPY_SCOPED_TIMER_DETAILED(
         Canopy::Profiling::TIMER_ILIST_S2_SORT_BY_DEPTH );
-    std::sort( entries.begin(), entries.end(),
-               []( const TargetEntry& a, const TargetEntry& b )
+    std::sort( records.begin(), records.end(),
+               []( const TargetRecord& a, const TargetRecord& b )
                {
                    if ( a.depth != b.depth )
                        return a.depth < b.depth;
@@ -1741,10 +1779,79 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
                } );
     } // S2
 
-    // Compute total pair count for the classification pass that follows.
+    // Flatten the sorted records: per-target arrays, the prefix sum of the
+    // source counts, and the per-pair source arrays.
+    const int n_entries = static_cast<int>( records.size() );
     int total_pairs_count = 0;
-    for ( const auto& e : entries )
-        total_pairs_count += static_cast<int>( e.sources.size() );
+    // Scratch growth: reallocate only when a build needs more than the
+    // extent, to max( n, 2 * extent ).
+    auto grow_view = []( auto& view, const std::size_t n, const char* label )
+    {
+        if ( view.extent( 0 ) >= n )
+            return false;
+        using view_type = std::decay_t<decltype( view )>;
+        view = view_type(
+            Kokkos::view_alloc( std::string( label ),
+                                Kokkos::WithoutInitializing ),
+            std::max( n, 2 * view.extent( 0 ) ) );
+        return true;
+    };
+    auto grow = [&grow_view]( auto& view, auto& mirror, const std::size_t n,
+                              const char* label )
+    {
+        if ( grow_view( view, n, label ) )
+            mirror = Kokkos::create_mirror_view( view );
+    };
+    {
+    CANOPY_SCOPED_TIMER_DETAILED(
+        Canopy::Profiling::TIMER_ILIST_S1_COLLECT_ENTRIES );
+    const std::size_t n_entries_sz = static_cast<std::size_t>( n_entries );
+    grow( _s3_entry_key, _s3_entry_key_h, n_entries_sz,
+          "ilist_s3_entry_key" );
+    grow( _s3_entry_depth, _s3_entry_depth_h, n_entries_sz,
+          "ilist_s3_entry_depth" );
+    grow( _s3_entry_offset, _s3_entry_offset_h, n_entries_sz + 1,
+          "ilist_s3_entry_offset" );
+    _s3_entry_target_idx.resize( n_entries_sz );
+    _s3_entry_shared.resize( n_entries_sz );
+
+    _s3_entry_offset_h( 0 ) = 0;
+    for ( int e = 0; e < n_entries; ++e )
+    {
+        const auto& r = records[e];
+        _s3_entry_key_h( e ) = r.target_key;
+        _s3_entry_depth_h( e ) = r.depth;
+        _s3_entry_target_idx[e] = r.target_idx;
+        _s3_entry_shared[e] = r.shared;
+        _s3_entry_offset_h( e + 1 ) =
+            _s3_entry_offset_h( e ) + static_cast<int>( r.sources->size() );
+    }
+    total_pairs_count = _s3_entry_offset_h( n_entries );
+
+    const std::size_t n_pairs_sz =
+        static_cast<std::size_t>( total_pairs_count );
+    grow( _s3_pair_source_key, _s3_pair_source_key_h, n_pairs_sz,
+          "ilist_s3_pair_source_key" );
+    _s3_pair_source.resize( n_pairs_sz );
+
+    const auto entry_offset_h = _s3_entry_offset_h;
+    const auto pair_source_key_h = _s3_pair_source_key_h;
+    int* const pair_source_out = _s3_pair_source.data();
+    Kokkos::parallel_for(
+        "ilist_s1_fill_pairs",
+        Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>( 0,
+                                                                n_entries ),
+        [&]( const int e ) {
+            int p = entry_offset_h( e );
+            for ( const auto& [src_key, src_idx] : *records[e].sources )
+            {
+                pair_source_key_h( p ) = src_key;
+                pair_source_out[p] = src_idx;
+                ++p;
+            }
+        } );
+    Kokkos::DefaultHostExecutionSpace().fence();
+    } // S1
 
     // -----------------------------------------------------------------------
     // Stage 3: hash-map every (target, source) pair to a unique M2L operator
@@ -1773,11 +1880,18 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
     std::vector<double> half_width_at_depth( _max_depth + 1, 0.0 );
 #endif
     const int total_pairs = total_pairs_count;
-    std::vector<int> pair_op_idx( total_pairs, -1 );
-    std::vector<int> pair_target( total_pairs );
-    std::vector<int> pair_source( total_pairs );
-    std::vector<int> pair_target_depth( total_pairs );
-    std::vector<unsigned char> pair_target_is_shared( total_pairs, 0 );
+    // Both branches write every pair's entry: the hash-map branch through
+    // the mirror, the dense branch through the View and one copy down.
+    grow( _s3_pair_op_idx, _s3_pair_op_idx_h,
+          static_cast<std::size_t>( total_pairs ), "ilist_s3_pair_op_idx" );
+    const auto pair_op_idx = _s3_pair_op_idx_h;
+    const auto entry_key = _s3_entry_key_h;
+    const auto entry_depth = _s3_entry_depth_h;
+    const auto entry_pair_offset = _s3_entry_offset_h;
+    const auto pair_source_key = _s3_pair_source_key_h;
+    const std::vector<int>& entry_target_idx = _s3_entry_target_idx;
+    const std::vector<unsigned char>& entry_shared = _s3_entry_shared;
+    const std::vector<int>& pair_source = _s3_pair_source;
     std::unordered_map<M2LKey, int, M2LKeyHash> key_to_op;
     std::vector<M2LKey> ops;
     bool overflow_warned = false;
@@ -1831,31 +1945,24 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
         // then a tiny serial merge over distinct keys (globally bounded by
         // M2L_OP_COUNT_CAP), then a parallel local->global op-idx remap.
         // With set_dense_key_classify( true ) (the default) the same three
-        // parts run against one dense key table instead; see the else branch.
-        const size_t n_entries = entries.size();
-        std::vector<int> entry_pair_offset( n_entries + 1, 0 );
-        for ( size_t e = 0; e < n_entries; ++e )
-            entry_pair_offset[e + 1] =
-                entry_pair_offset[e] +
-                static_cast<int>( entries[e].sources.size() );
-
+        // parts run in execution_space against one dense key table instead;
+        // see the else branch.
+        if ( !_dense_key_classify )
+        {
         const int nthreads = std::max(
             1, Kokkos::DefaultHostExecutionSpace().concurrency() );
         std::vector<int> entry_begin( nthreads + 1, 0 );
+        const int* const offsets_begin = entry_pair_offset.data();
+        const int* const offsets_end = offsets_begin + n_entries + 1;
         for ( int t = 1; t < nthreads; ++t )
         {
             const long long target =
                 static_cast<long long>( t ) * total_pairs / nthreads;
-            auto it = std::lower_bound(
-                entry_pair_offset.begin(), entry_pair_offset.end(),
-                static_cast<int>( target ) );
-            entry_begin[t] =
-                static_cast<int>( it - entry_pair_offset.begin() );
+            const int* it = std::lower_bound(
+                offsets_begin, offsets_end, static_cast<int>( target ) );
+            entry_begin[t] = static_cast<int>( it - offsets_begin );
         }
-        entry_begin[nthreads] = static_cast<int>( n_entries );
-
-        if ( !_dense_key_classify )
-        {
+        entry_begin[nthreads] = n_entries;
 
         std::vector<std::unordered_map<M2LKey, int, M2LKeyHash>>
             local_k2o( nthreads );
@@ -1880,21 +1987,18 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
                 const int eend = entry_begin[t + 1];
                 for ( int ei = ebeg; ei < eend; ++ei )
                 {
-                    const auto& e = entries[ei];
-                    // Per-target read: still gather tci for the owner_rank /
-                    // shared-flag check. This is once per entry (~1e6), not
-                    // per pair (~3e8), so not the bandwidth bottleneck.
-                    const auto& tci = h_dc_for_filter( e.target_idx );
-                    const bool tgt_shared =
-                        ( tci.owner_rank == OWNER_SHARED );
+#if defined( CANOPY_ENABLE_DEBUG )
+                    const auto& tci =
+                        h_dc_for_filter( entry_target_idx[ei] );
+#endif
 
                     // Decode target geometry from MortonKey (once per entry).
-                    const int d_t = e.depth;
+                    const int d_t = entry_depth( ei );
                     int ix_t, iy_t, iz_t;
                     int d_t_decoded;
-                    decode_morton( e.target_key, d_t_decoded,
+                    decode_morton( entry_key( ei ), d_t_decoded,
                                    ix_t, iy_t, iz_t );
-                    // d_t_decoded matches e.depth by construction (both
+                    // d_t_decoded matches entry_depth by construction (both
                     // derive from the same tree); used only as a debug-mode
                     // self-check below.
                     (void)d_t_decoded;
@@ -1903,13 +2007,11 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
                     const int two_iy_t_off = 2 * iy_t + 1 - pow2_dt;
                     const int two_iz_t_off = 2 * iz_t + 1 - pow2_dt;
 
-                    int p = entry_pair_offset[ei];
-                    const int n_src =
-                        static_cast<int>( e.sources.size() );
-                    for ( int si = 0; si < n_src; ++si )
+                    const int pbeg = entry_pair_offset( ei );
+                    const int pend = entry_pair_offset( ei + 1 );
+                    for ( int p = pbeg; p < pend; ++p )
                     {
-                        const int s = e.sources[si];
-                        const MortonKey s_key = e.source_keys[si];
+                        const MortonKey s_key = pair_source_key( p );
 
                         // Decode source geometry from MortonKey — no gather.
                         int d_s, ix_s, iy_s, iz_s;
@@ -1978,9 +2080,10 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
                         // FP/gather path and assert the M2LKey + fallback
                         // routing match. Stripped in release builds.
                         {
-                            const auto& sci_dbg = h_dc_for_filter( s );
+                            const auto& sci_dbg =
+                                h_dc_for_filter( pair_source[p] );
                             const int max_d_dbg =
-                                std::max( e.depth, sci_dbg.depth );
+                                std::max( d_t, sci_dbg.depth );
                             const double inv_unit_w_dbg =
                                 ( max_d_dbg >= 0 &&
                                   max_d_dbg <= _max_depth )
@@ -1999,7 +2102,7 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
                             const int kk_dbg = static_cast<int>(
                                 std::lround( dz_dbg * inv_unit_w_dbg ) );
                             const int dd_dbg =
-                                sci_dbg.depth - e.depth;
+                                sci_dbg.depth - d_t;
                             const bool in_range_dbg =
                                 ( inv_unit_w_dbg > 0.0 &&
                                   std::abs( dd_dbg ) <= M2L_KEY_DD_MAX &&
@@ -2037,14 +2140,14 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
                                     "old(d_t=%d d_s=%d dd=%d ii=%d jj=%d "
                                     "kk=%d in=%d) "
                                     "tkey=%llu skey=%llu\n",
-                                    ei, si, p,
+                                    ei, p - pbeg, p,
                                     d_t, d_s, dd, ii, jj, kk,
                                     in_range_new ? 1 : 0,
-                                    e.depth, sci_dbg.depth, dd_dbg,
+                                    d_t, sci_dbg.depth, dd_dbg,
                                     ii_dbg, jj_dbg, kk_dbg,
                                     in_range_dbg ? 1 : 0,
                                     static_cast<unsigned long long>(
-                                        e.target_key ),
+                                        entry_key( ei ) ),
                                     static_cast<unsigned long long>(
                                         s_key ) );
                                 std::abort();
@@ -2052,12 +2155,7 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
                         }
 #endif
 
-                        pair_op_idx[p] = local_op;
-                        pair_target[p] = e.target_idx;
-                        pair_source[p] = s;
-                        pair_target_depth[p] = e.depth;
-                        pair_target_is_shared[p] = tgt_shared ? 1u : 0u;
-                        ++p;
+                        pair_op_idx( p ) = local_op;
                     }
                 }
             } );
@@ -2166,7 +2264,7 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
         // beside the global index it maps to, and after this loop both
         // refusals are the same -1 in pair_op_idx. Read-only instrumentation
         // in the same sense as the demanded set above -- it reads pair_op_idx
-        // and pair_target_depth and writes neither, and touches none of ops,
+        // and entry_depth and writes neither, and touches none of ops,
         // key_to_op, local_to_global, _m2l_realized_keys, the operator cache
         // or the fallback tables (risk R1 in tasks/add-canopy-t6.md in the
         // Beatnik repo). One slot per thread rather than an atomic, since the
@@ -2183,30 +2281,34 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
                 0, nthreads ),
             [&]( const int t ) {
                 const auto& l2g = local_to_global[t];
-                const int pbeg = entry_pair_offset[entry_begin[t]];
-                const int pend = entry_pair_offset[entry_begin[t + 1]];
-                for ( int p = pbeg; p < pend; ++p )
+                for ( int ei = entry_begin[t]; ei < entry_begin[t + 1]; ++ei )
                 {
-                    const int lo = pair_op_idx[p];
-                    pair_op_idx[p] =
-                        ( lo >= 0 ) ? l2g[lo] : -1;
 #ifdef CANOPY_ENABLE_PROFILING
-                    if ( pair_op_idx[p] < 0 )
-                    {
-                        // The depth test FIRST, and with the same bounds the
-                        // fallback-table assembly below uses, so that the two
-                        // reason counters hold exactly the pairs that table
-                        // will place and their sum is
-                        // total_fallback_pair_count() with nothing left over.
-                        const int d = pair_target_depth[p];
-                        if ( d < 0 || d > _max_depth )
-                            ++fb_dropped_per_thread[t];
-                        else if ( lo < 0 )
-                            ++fb_range_guard_per_thread[t];
-                        else
-                            ++fb_count_cap_per_thread[t];
-                    }
+                    const int d = entry_depth( ei );
 #endif
+                    const int pend = entry_pair_offset( ei + 1 );
+                    for ( int p = entry_pair_offset( ei ); p < pend; ++p )
+                    {
+                        const int lo = pair_op_idx( p );
+                        pair_op_idx( p ) = ( lo >= 0 ) ? l2g[lo] : -1;
+#ifdef CANOPY_ENABLE_PROFILING
+                        if ( pair_op_idx( p ) < 0 )
+                        {
+                            // The depth test FIRST, and with the same bounds
+                            // the fallback-table assembly below uses, so that
+                            // the two reason counters hold exactly the pairs
+                            // that table will place and their sum is
+                            // total_fallback_pair_count() with nothing left
+                            // over.
+                            if ( d < 0 || d > _max_depth )
+                                ++fb_dropped_per_thread[t];
+                            else if ( lo < 0 )
+                                ++fb_range_guard_per_thread[t];
+                            else
+                                ++fb_count_cap_per_thread[t];
+                        }
+#endif
+                    }
                 }
             } );
 
@@ -2225,13 +2327,17 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
         }
         else
         {
-        // Dense-key classify (set_dense_key_classify). The same per-pair
-        // arithmetic and range guards as above; the key's slot in
-        // _s3_key_slots replaces both hash maps, and no node is allocated per
-        // key in the parallel region.
+        // Dense-key classify (set_dense_key_classify), in execution_space.
+        // The same per-pair arithmetic and range guards as above; the key's
+        // slot in _s3_slot_table replaces both hash maps. The kernels capture
+        // local copies of the member Views and constants, never this.
         constexpr int n_off = 2 * M2L_KEY_OFFSET_MAX + 1;
+        constexpr int key_offset_max = M2L_KEY_OFFSET_MAX;
+        constexpr int key_dd_max = M2L_KEY_DD_MAX;
+        constexpr bool needs_dd = KernelType::key_needs_dd;
+        const int max_depth = _max_depth;
         const int n_lvl = KernelType::key_needs_level ? _max_depth + 1 : 1;
-        const int n_dd = KernelType::key_needs_dd ? 2 * M2L_KEY_DD_MAX + 1 : 1;
+        const int n_dd = needs_dd ? 2 * M2L_KEY_DD_MAX + 1 : 1;
         const std::size_t n_slots = static_cast<std::size_t>( n_lvl ) *
                                     static_cast<std::size_t>( n_dd ) *
                                     n_off * n_off * n_off;
@@ -2239,22 +2345,42 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
             throw std::runtime_error(
                 "Canopy::DownwardSweep: the dense M2L key table would need "
                 "more than INT_MAX slots; use set_dense_key_classify( false )" );
-        if ( _s3_key_slots_size != n_slots || _s3_key_slots_dirty )
+        if ( _s3_slot_table.extent( 0 ) != n_slots )
         {
-            _s3_key_slots.reset( new std::atomic<int>[n_slots] );
-            for ( std::size_t i = 0; i < n_slots; ++i )
-                _s3_key_slots[i].store( 0, std::memory_order_relaxed );
-            _s3_key_slots_size = n_slots;
+            _s3_slot_table = Kokkos::View<int*, memory_space>(
+                Kokkos::view_alloc( std::string( "ilist_s3_slot_table" ),
+                                    Kokkos::WithoutInitializing ),
+                n_slots );
+            _s3_slot_table_dirty = true;
         }
-        _s3_key_slots_dirty = true;
-        std::atomic<int>* const slots = _s3_key_slots.get();
+        if ( _s3_slot_table_dirty )
+            Kokkos::deep_copy( _s3_slot_table, INT_MAX );
 
-        _s3_thread_new_slots.resize( nthreads );
-        for ( auto& fresh : _s3_thread_new_slots )
+        const std::size_t n_pairs_sz = static_cast<std::size_t>( total_pairs );
+        grow_view( _s3_pair_slot, n_pairs_sz, "ilist_s3_pair_slot" );
+        grow( _s3_distinct, _s3_distinct_h, std::min( n_pairs_sz, n_slots ),
+              "ilist_s3_distinct" );
+        if ( !_s3_key_outside.is_allocated() )
         {
-            fresh.clear();
-            fresh.reserve( S3_PER_THREAD_KEYMAP_RESERVE );
+            _s3_key_outside =
+                Kokkos::View<int, memory_space>( "ilist_s3_key_outside" );
+            _s3_key_outside_h = Kokkos::create_mirror_view( _s3_key_outside );
         }
+        Kokkos::deep_copy( _s3_key_outside, 0 );
+
+        const auto table = _s3_slot_table;
+        const auto pair_slot = _s3_pair_slot;
+        const auto distinct = _s3_distinct;
+        const auto key_outside = _s3_key_outside;
+        const auto d_pair_op_idx = _s3_pair_op_idx;
+        const auto d_entry_key = _s3_entry_key;
+        const auto d_entry_depth = _s3_entry_depth;
+        const auto d_entry_offset = _s3_entry_offset;
+        const auto d_pair_source_key = _s3_pair_source_key;
+        using team_policy = Kokkos::TeamPolicy<execution_space>;
+        using team_member = typename team_policy::member_type;
+        const auto entries = Kokkos::make_pair( 0, n_entries );
+        const auto pairs = Kokkos::make_pair( 0, total_pairs );
 
         // Slot -> canonical key, the inverse of the encoding in the classify.
         auto slot_key = [&]( int slot )
@@ -2266,54 +2392,57 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
             slot /= n_off;
             k.ii = slot % n_off - M2L_KEY_OFFSET_MAX;
             slot /= n_off;
-            k.dd = KernelType::key_needs_dd ? slot % n_dd - M2L_KEY_DD_MAX : 0;
+            k.dd = needs_dd ? slot % n_dd - M2L_KEY_DD_MAX : 0;
             k.max_d = slot / n_dd;
             return k;
         };
 
-        // Set by a thread whose canonical key fell outside the table, which a
-        // basis whose canonicalize_key disagrees with key_needs_level or
-        // key_needs_dd would cause. Thrown after the parallel region.
-        std::vector<unsigned char> key_outside_table( nthreads, 0 );
+        // Marked dirty before the classify claims a slot; cleared after the
+        // reset, so a throw in between has the next build refill the table.
+        _s3_slot_table_dirty = true;
 
         {
         CANOPY_SCOPED_TIMER_DETAILED(
             Canopy::Profiling::TIMER_ILIST_S3_CLASSIFY_SHARD );
+        Kokkos::deep_copy( Kokkos::subview( d_entry_key, entries ),
+                           Kokkos::subview( entry_key, entries ) );
+        Kokkos::deep_copy( Kokkos::subview( d_entry_depth, entries ),
+                           Kokkos::subview( entry_depth, entries ) );
+        Kokkos::deep_copy(
+            Kokkos::subview( d_entry_offset,
+                             Kokkos::make_pair( 0, n_entries + 1 ) ),
+            Kokkos::subview( entry_pair_offset,
+                             Kokkos::make_pair( 0, n_entries + 1 ) ) );
+        Kokkos::deep_copy( Kokkos::subview( d_pair_source_key, pairs ),
+                           Kokkos::subview( pair_source_key, pairs ) );
+
+        // One team per target, its pairs over the team's threads. Each pair
+        // lowers its key's slot to its own index, so the slot ends holding
+        // the key's first occurrence. The plain load skips the atomic for a
+        // pair later than the slot's current holder.
         Kokkos::parallel_for(
-            "ilist_s3_classify_dense",
-            Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(
-                0, nthreads ),
-            [&]( const int t ) {
-                auto& fresh = _s3_thread_new_slots[t];
-                const int ebeg = entry_begin[t];
-                const int eend = entry_begin[t + 1];
-                for ( int ei = ebeg; ei < eend; ++ei )
-                {
-                    const auto& e = entries[ei];
-                    const auto& tci = h_dc_for_filter( e.target_idx );
-                    const bool tgt_shared =
-                        ( tci.owner_rank == OWNER_SHARED );
+            "ilist_s3_classify_device",
+            team_policy( n_entries, Kokkos::AUTO ),
+            KOKKOS_LAMBDA( const team_member& member ) {
+                const int ei = member.league_rank();
+                const int d_t = d_entry_depth( ei );
+                int ix_t, iy_t, iz_t;
+                int d_t_decoded;
+                decode_morton( d_entry_key( ei ), d_t_decoded, ix_t, iy_t,
+                               iz_t );
+                (void)d_t_decoded;
+                const int pow2_dt = 1 << d_t;
+                const int two_ix_t_off = 2 * ix_t + 1 - pow2_dt;
+                const int two_iy_t_off = 2 * iy_t + 1 - pow2_dt;
+                const int two_iz_t_off = 2 * iz_t + 1 - pow2_dt;
 
-                    const int d_t = e.depth;
-                    int ix_t, iy_t, iz_t;
-                    int d_t_decoded;
-                    decode_morton( e.target_key, d_t_decoded,
-                                   ix_t, iy_t, iz_t );
-                    (void)d_t_decoded;
-                    const int pow2_dt = 1 << d_t;
-                    const int two_ix_t_off = 2 * ix_t + 1 - pow2_dt;
-                    const int two_iy_t_off = 2 * iy_t + 1 - pow2_dt;
-                    const int two_iz_t_off = 2 * iz_t + 1 - pow2_dt;
-
-                    int p = entry_pair_offset[ei];
-                    const int n_src =
-                        static_cast<int>( e.sources.size() );
-                    for ( int si = 0; si < n_src; ++si )
-                    {
-                        const int s = e.sources[si];
+                Kokkos::parallel_for(
+                    Kokkos::TeamThreadRange( member, d_entry_offset( ei ),
+                                             d_entry_offset( ei + 1 ) ),
+                    [&]( const int p ) {
                         int d_s, ix_s, iy_s, iz_s;
-                        decode_morton( e.source_keys[si], d_s, ix_s, iy_s,
-                                       iz_s );
+                        decode_morton( d_pair_source_key( p ), d_s, ix_s,
+                                       iy_s, iz_s );
 
                         const int dd = d_s - d_t;
                         const int max_d = ( d_s > d_t ) ? d_s : d_t;
@@ -2340,206 +2469,180 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
                         const int kk = static_cast<int>( kk64 );
 
                         int slot = -1;
-                        if ( max_d >= 0 && max_d <= _max_depth &&
-                             std::abs( dd ) <= M2L_KEY_DD_MAX &&
-                             std::abs( ii ) <= M2L_KEY_OFFSET_MAX &&
-                             std::abs( jj ) <= M2L_KEY_OFFSET_MAX &&
-                             std::abs( kk ) <= M2L_KEY_OFFSET_MAX )
+                        if ( max_d >= 0 && max_d <= max_depth &&
+                             Kokkos::abs( dd ) <= key_dd_max &&
+                             Kokkos::abs( ii ) <= key_offset_max &&
+                             Kokkos::abs( jj ) <= key_offset_max &&
+                             Kokkos::abs( kk ) <= key_offset_max )
                         {
                             const M2LKey key = KernelType::canonicalize_key(
                                 M2LKey{ max_d, dd, ii, jj, kk } );
                             const int lv = key.max_d;
-                            const int dv = KernelType::key_needs_dd
-                                               ? key.dd + M2L_KEY_DD_MAX
-                                               : key.dd;
+                            const int dv =
+                                needs_dd ? key.dd + key_dd_max : key.dd;
                             if ( lv < 0 || lv >= n_lvl || dv < 0 ||
                                  dv >= n_dd ||
-                                 std::abs( key.ii ) > M2L_KEY_OFFSET_MAX ||
-                                 std::abs( key.jj ) > M2L_KEY_OFFSET_MAX ||
-                                 std::abs( key.kk ) > M2L_KEY_OFFSET_MAX )
+                                 Kokkos::abs( key.ii ) > key_offset_max ||
+                                 Kokkos::abs( key.jj ) > key_offset_max ||
+                                 Kokkos::abs( key.kk ) > key_offset_max )
                             {
-                                key_outside_table[t] = 1;
+                                key_outside() = 1;
                             }
                             else
                             {
                                 slot = ( ( ( lv * n_dd + dv ) * n_off +
-                                           key.ii + M2L_KEY_OFFSET_MAX ) *
+                                           key.ii + key_offset_max ) *
                                              n_off +
-                                         key.jj + M2L_KEY_OFFSET_MAX ) *
+                                         key.jj + key_offset_max ) *
                                            n_off +
-                                       key.kk + M2L_KEY_OFFSET_MAX;
-
-                                // Larger is earlier. Pair indices rise
-                                // through a slice and slices rise with t, so
-                                // after a thread's first sighting of a key
-                                // this is a plain load: a store happens only
-                                // when this pair precedes the slot's holder.
-                                const int first = INT_MAX - p;
-                                int cur = slots[slot].load(
-                                    std::memory_order_relaxed );
-                                while ( cur < first )
-                                {
-                                    if ( slots[slot].compare_exchange_weak(
-                                             cur, first,
-                                             std::memory_order_relaxed ) )
-                                    {
-                                        // Exactly one thread replaces the 0.
-                                        if ( cur == 0 )
-                                            fresh.push_back( slot );
-                                        break;
-                                    }
-                                }
+                                       key.kk + key_offset_max;
+                                if ( table( slot ) > p )
+                                    Kokkos::atomic_min( &table( slot ), p );
                             }
                         }
-
-                        // The slot until the remap, or -1 for a pair the
-                        // range guards refused.
-                        pair_op_idx[p] = slot;
-                        pair_target[p] = e.target_idx;
-                        pair_source[p] = s;
-                        pair_target_depth[p] = e.depth;
-                        pair_target_is_shared[p] = tgt_shared ? 1u : 0u;
-                        ++p;
-                    }
-                }
+                        pair_slot( p ) = slot;
+                    } );
             } );
+        Kokkos::deep_copy( _s3_key_outside_h, key_outside );
         } // S3a
 
-        for ( int t = 0; t < nthreads; ++t )
-            if ( key_outside_table[t] )
-                throw std::logic_error(
-                    "Canopy::DownwardSweep: canonicalize_key produced a key "
-                    "outside the dense M2L key table; the basis's "
-                    "key_needs_level / key_needs_dd disagree with it" );
+        // Set by a pair whose canonical key fell outside the table, which a
+        // basis whose canonicalize_key disagrees with key_needs_level or
+        // key_needs_dd would cause.
+        if ( _s3_key_outside_h() )
+            throw std::logic_error(
+                "Canopy::DownwardSweep: canonicalize_key produced a key "
+                "outside the dense M2L key table; the basis's "
+                "key_needs_level / key_needs_dd disagree with it" );
 
-        // The distinct keys, each once, as (first pair index, slot).
-        std::vector<std::pair<int, int>> first_seen;
-
+        int n_distinct = 0;
         {
         CANOPY_SCOPED_TIMER_DETAILED( Canopy::Profiling::TIMER_ILIST_S3_MERGE );
-        std::size_t n_distinct = 0;
-        for ( const auto& fresh : _s3_thread_new_slots )
-            n_distinct += fresh.size();
-        first_seen.reserve( n_distinct );
-        for ( const auto& fresh : _s3_thread_new_slots )
-            for ( const int slot : fresh )
-                first_seen.emplace_back(
-                    INT_MAX - slots[slot].load( std::memory_order_relaxed ),
-                    slot );
-        // First-occurrence order: the order the hash-map merge admits keys.
-        std::sort( first_seen.begin(), first_seen.end() );
+        // The pairs that hold their slot are the first occurrences; the scan
+        // writes their slots in increasing pair index, which is
+        // first-occurrence order.
+        Kokkos::parallel_scan(
+            "ilist_s3_compact",
+            Kokkos::RangePolicy<execution_space>( 0, total_pairs ),
+            KOKKOS_LAMBDA( const int p, int& update, const bool final ) {
+                const int s = pair_slot( p );
+                if ( s >= 0 && table( s ) == p )
+                {
+                    if ( final )
+                        distinct( update ) = s;
+                    ++update;
+                }
+            },
+            n_distinct );
+        Kokkos::deep_copy(
+            Kokkos::subview( _s3_distinct_h,
+                             Kokkos::make_pair( 0, n_distinct ) ),
+            Kokkos::subview( distinct, Kokkos::make_pair( 0, n_distinct ) ) );
+        const std::size_t n_distinct_sz =
+            static_cast<std::size_t>( n_distinct );
 
 #ifdef CANOPY_ENABLE_PROFILING
         {
-        // THE DEMANDED KEY SET, as in the hash-map merge above: read-only,
-        // inserted into before the cap test, and capped at
-        // M2L_DEMAND_COUNT_CAP. Here every distinct key arrives once, so the
-        // count is the same. Timed on its own, as profiling-only cost.
+        // The demanded-key count, read off the distinct list: every distinct
+        // key appears there once, before the op-count cap, so its length is
+        // the count the hash-map merge's set reaches, capped at
+        // M2L_DEMAND_COUNT_CAP. Timed on its own, as profiling-only cost.
         CANOPY_SCOPED_TIMER_DETAILED(
             Canopy::Profiling::TIMER_ILIST_S3_INSTRUMENTATION );
-        std::unordered_set<M2LKey, M2LKeyHash> demanded;
-        demanded.reserve( S3_PER_THREAD_KEYMAP_RESERVE );
-        _m2l_demand_saturated = false;
-        for ( const auto& fs : first_seen )
-        {
-            if ( static_cast<int>( demanded.size() ) <
-                 M2L_DEMAND_COUNT_CAP )
-                demanded.insert( slot_key( fs.second ) );
-            else
-                _m2l_demand_saturated = true;
-        }
-        _m2l_demanded_op_count = static_cast<int>( demanded.size() );
+        const std::size_t demand_cap =
+            static_cast<std::size_t>( M2L_DEMAND_COUNT_CAP );
+        _m2l_demand_saturated = n_distinct_sz > demand_cap;
+        _m2l_demanded_op_count =
+            static_cast<int>( std::min( n_distinct_sz, demand_cap ) );
         }
 #endif
 
-        ops.reserve( std::min( n_distinct,
-                               static_cast<std::size_t>( effective_op_cap ) ) );
-        for ( const auto& fs : first_seen )
+        // Admission in first-occurrence order: key i gets column i while
+        // i < effective_op_cap, and the rest route to fallback.
+        const int n_admitted =
+            std::max( 0, std::min( n_distinct, effective_op_cap ) );
+        ops.reserve( static_cast<std::size_t>( n_admitted ) );
+        for ( int i = 0; i < n_admitted; ++i )
+            ops.push_back( slot_key( _s3_distinct_h( i ) ) );
+        if ( n_distinct > n_admitted && !overflow_warned )
         {
-            int g;
-            if ( static_cast<int>( ops.size() ) < effective_op_cap )
-            {
-                g = static_cast<int>( ops.size() );
-                ops.push_back( slot_key( fs.second ) );
-            }
-            else
-            {
-                g = -1;
-                if ( !overflow_warned )
-                {
-                    std::fprintf(
-                        stderr,
-                        "[Canopy] M2L op count exceeded cap %d "
-                        "(configured count cap %d, byte budget %zu B "
-                        "at %zu B per key); remaining pairs route to "
-                        "fallback path.\n",
-                        effective_op_cap, _m2l_op_count_cap,
-                        _m2l_op_table_byte_budget,
-                        KernelType::bytes_per_key );
-                    overflow_warned = true;
-                }
-            }
-            slots[fs.second].store( g, std::memory_order_relaxed );
+            std::fprintf(
+                stderr,
+                "[Canopy] M2L op count exceeded cap %d "
+                "(configured count cap %d, byte budget %zu B "
+                "at %zu B per key); remaining pairs route to "
+                "fallback path.\n",
+                effective_op_cap, _m2l_op_count_cap,
+                _m2l_op_table_byte_budget, KernelType::bytes_per_key );
+            overflow_warned = true;
         }
+        execution_space().fence();
         } // S3b
 
         {
         CANOPY_SCOPED_TIMER_DETAILED( Canopy::Profiling::TIMER_ILIST_S3_REMAP );
-#ifdef CANOPY_ENABLE_PROFILING
-        // THE PER-REASON FALLBACK BREAKDOWN, as in the hash-map remap above.
-        // `lo` is the pair's slot, -1 exactly when the range guards refused
-        // it, so the three tests are unchanged.
-        std::vector<long long> fb_range_guard_per_thread( nthreads, 0 );
-        std::vector<long long> fb_count_cap_per_thread( nthreads, 0 );
-        std::vector<long long> fb_dropped_per_thread( nthreads, 0 );
-#endif
+        const int op_cap = effective_op_cap;
+        Kokkos::parallel_for(
+            "ilist_s3_remap_slots",
+            Kokkos::RangePolicy<execution_space>( 0, n_distinct ),
+            KOKKOS_LAMBDA( const int i ) {
+                table( distinct( i ) ) = ( i < op_cap ) ? i : -1;
+            } );
 
         Kokkos::parallel_for(
-            "ilist_s3_remap_dense",
-            Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(
-                0, nthreads ),
-            [&]( const int t ) {
-                const int pbeg = entry_pair_offset[entry_begin[t]];
-                const int pend = entry_pair_offset[entry_begin[t + 1]];
-                for ( int p = pbeg; p < pend; ++p )
-                {
-                    const int lo = pair_op_idx[p];
-                    pair_op_idx[p] =
-                        ( lo >= 0 )
-                            ? slots[lo].load( std::memory_order_relaxed )
-                            : -1;
-#ifdef CANOPY_ENABLE_PROFILING
-                    if ( pair_op_idx[p] < 0 )
-                    {
-                        const int d = pair_target_depth[p];
-                        if ( d < 0 || d > _max_depth )
-                            ++fb_dropped_per_thread[t];
-                        else if ( lo < 0 )
-                            ++fb_range_guard_per_thread[t];
-                        else
-                            ++fb_count_cap_per_thread[t];
-                    }
-#endif
-                }
+            "ilist_s3_remap_pairs",
+            Kokkos::RangePolicy<execution_space>( 0, total_pairs ),
+            KOKKOS_LAMBDA( const int p ) {
+                const int s = pair_slot( p );
+                d_pair_op_idx( p ) = ( s >= 0 ) ? table( s ) : -1;
             } );
 
 #ifdef CANOPY_ENABLE_PROFILING
-        _m2l_fallback_pairs_range_guard = 0;
-        _m2l_fallback_pairs_count_cap = 0;
-        _m2l_fallback_pairs_depth_dropped = 0;
-        for ( int t = 0; t < nthreads; ++t )
+        // THE PER-REASON FALLBACK BREAKDOWN, as in the hash-map remap above:
+        // one scalar reduction over targets per reason. The depth test comes
+        // first, with the bounds the fallback-table assembly uses; a pair's
+        // slot is -1 exactly when the range guards refused it.
+        enum : int { FB_DROPPED, FB_RANGE_GUARD, FB_COUNT_CAP, FB_REASONS };
+        long long fb_counts[FB_REASONS];
+        for ( int reason = 0; reason < FB_REASONS; ++reason )
         {
-            _m2l_fallback_pairs_range_guard += fb_range_guard_per_thread[t];
-            _m2l_fallback_pairs_count_cap += fb_count_cap_per_thread[t];
-            _m2l_fallback_pairs_depth_dropped += fb_dropped_per_thread[t];
+            long long n = 0;
+            Kokkos::parallel_reduce(
+                "ilist_s3_remap_breakdown",
+                Kokkos::RangePolicy<execution_space>( 0, n_entries ),
+                KOKKOS_LAMBDA( const int ei, long long& update ) {
+                    const int d = d_entry_depth( ei );
+                    const bool dropped = ( d < 0 || d > max_depth );
+                    if ( dropped != ( reason == FB_DROPPED ) )
+                        return;
+                    const int pend = d_entry_offset( ei + 1 );
+                    for ( int p = d_entry_offset( ei ); p < pend; ++p )
+                    {
+                        if ( d_pair_op_idx( p ) >= 0 )
+                            continue;
+                        if ( reason == FB_DROPPED ||
+                             ( pair_slot( p ) < 0 ) ==
+                                 ( reason == FB_RANGE_GUARD ) )
+                            ++update;
+                    }
+                },
+                n );
+            fb_counts[reason] = n;
         }
+        _m2l_fallback_pairs_depth_dropped = fb_counts[FB_DROPPED];
+        _m2l_fallback_pairs_range_guard = fb_counts[FB_RANGE_GUARD];
+        _m2l_fallback_pairs_count_cap = fb_counts[FB_COUNT_CAP];
 #endif
 
-        // Return every slot this build claimed to 0 for the next build.
-        for ( const auto& fs : first_seen )
-            slots[fs.second].store( 0, std::memory_order_relaxed );
-        _s3_key_slots_dirty = false;
+        // Return every slot this build claimed to the empty sentinel.
+        Kokkos::parallel_for(
+            "ilist_s3_reset_slots",
+            Kokkos::RangePolicy<execution_space>( 0, n_distinct ),
+            KOKKOS_LAMBDA( const int i ) { table( distinct( i ) ) = INT_MAX; } );
+        Kokkos::deep_copy( Kokkos::subview( pair_op_idx, pairs ),
+                           Kokkos::subview( d_pair_op_idx, pairs ) );
         } // S3c
+        _s3_slot_table_dirty = false;
         }
     }
 
@@ -2804,48 +2907,41 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
     // so that run_m2l_at_depth(d) operates on the contiguous depth-d
     // slice given by _m2l_sh_csr_depth_offsets.
     //
-    // pair_target_depth/pair_target_is_shared/pair_op_idx/pair_target/
-    // pair_source were filled in pair-of-entries iteration order, which
-    // groups all pairs of one target contiguously. We use that to walk
-    // by target without re-sorting pair-by-pair.
+    // Entry e's pairs are [entry_pair_offset(e), entry_pair_offset(e + 1))
+    // of pair_source and pair_op_idx, so each target is walked by its pair
+    // range without re-sorting pair-by-pair.
     // -----------------------------------------------------------------------
     _m2l_fallback_offsets_host.assign( _max_depth + 2, 0 );
 
-    struct CsrTargetEntry
+    struct CsrTarget
     {
         int target_idx;
         int depth;
-        int begin; // index into pair_* arrays
+        int begin; // pair range in pair_source / pair_op_idx
         int end;
     };
-    std::vector<CsrTargetEntry> ns_target_entries;
-    std::vector<CsrTargetEntry> sh_target_entries;
-    ns_target_entries.reserve( entries.size() );
-    sh_target_entries.reserve( entries.size() );
+    std::vector<CsrTarget> ns_target_entries;
+    std::vector<CsrTarget> sh_target_entries;
+    ns_target_entries.reserve( n_entries );
+    sh_target_entries.reserve( n_entries );
 
     {
         CANOPY_SCOPED_TIMER_DETAILED(
             Canopy::Profiling::TIMER_ILIST_S5_CSR_PARTITION_SORT );
-        int pair_cursor = 0;
-        for ( const auto& e : entries )
+        for ( int e = 0; e < n_entries; ++e )
         {
-            const int n_src = static_cast<int>( e.sources.size() );
-            const int begin = pair_cursor;
-            const int end = pair_cursor + n_src;
-            const bool tgt_shared =
-                ( pair_target_is_shared[begin] != 0 );
-            CsrTargetEntry ce{ e.target_idx, e.depth, begin, end };
-            if ( tgt_shared )
+            CsrTarget ce{ entry_target_idx[e], entry_depth( e ),
+                          entry_pair_offset( e ), entry_pair_offset( e + 1 ) };
+            if ( entry_shared[e] != 0 )
                 sh_target_entries.push_back( ce );
             else
                 ns_target_entries.push_back( ce );
-            pair_cursor = end;
         }
 
-        auto sort_by_depth = []( std::vector<CsrTargetEntry>& v )
+        auto sort_by_depth = []( std::vector<CsrTarget>& v )
         {
             std::sort( v.begin(), v.end(),
-                       []( const CsrTargetEntry& a, const CsrTargetEntry& b )
+                       []( const CsrTarget& a, const CsrTarget& b )
                        {
                            if ( a.depth != b.depth )
                                return a.depth < b.depth;
@@ -2856,7 +2952,7 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
         sort_by_depth( sh_target_entries );
     }
 
-    auto build_csr = [&]( const std::vector<CsrTargetEntry>& tgt_entries,
+    auto build_csr = [&]( const std::vector<CsrTarget>& tgt_entries,
                           std::vector<int>& csr_targets_h,
                           std::vector<int>& csr_offsets_h,
                           std::vector<int>& csr_sources_h,
@@ -2882,7 +2978,7 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
             for ( int p = ce.begin; p < ce.end; p++ )
             {
                 csr_sources_h[slot] = pair_source[p];
-                csr_op_idx_h[slot] = pair_op_idx[p];
+                csr_op_idx_h[slot] = pair_op_idx( p );
                 slot++;
             }
         }
@@ -2924,7 +3020,7 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
         bool any_fallback = false;
         for ( int p = 0; p < total_pairs; p++ )
         {
-            if ( pair_op_idx[p] < 0 )
+            if ( pair_op_idx( p ) < 0 )
             {
                 any_fallback = true;
                 break;
@@ -2942,14 +3038,15 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
         }
         else
         {
-            for ( int p = 0; p < total_pairs; p++ )
+            for ( int e = 0; e < n_entries; e++ )
             {
-                if ( pair_op_idx[p] >= 0 )
-                    continue;
-                const int d = pair_target_depth[p];
+                const int d = entry_depth( e );
                 if ( d < 0 || d > _max_depth )
                     continue;
-                _m2l_fallback_offsets_host[d + 1]++;
+                for ( int p = entry_pair_offset( e );
+                      p < entry_pair_offset( e + 1 ); p++ )
+                    if ( pair_op_idx( p ) < 0 )
+                        _m2l_fallback_offsets_host[d + 1]++;
             }
             for ( int d = 0; d <= _max_depth; d++ )
                 _m2l_fallback_offsets_host[d + 1] +=
@@ -2960,16 +3057,22 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
             std::vector<int> fb_targets_h( total_fallback );
             std::vector<int> fb_sources_h( total_fallback );
             std::vector<int> fb_cursors = _m2l_fallback_offsets_host;
-            for ( int p = 0; p < total_pairs; p++ )
+            // Targets in entry order, each target's pairs in order: the same
+            // per-depth slot order as a walk over the pairs.
+            for ( int e = 0; e < n_entries; e++ )
             {
-                if ( pair_op_idx[p] >= 0 )
-                    continue;
-                const int d = pair_target_depth[p];
+                const int d = entry_depth( e );
                 if ( d < 0 || d > _max_depth )
                     continue;
-                const int slot = fb_cursors[d]++;
-                fb_targets_h[slot] = pair_target[p];
-                fb_sources_h[slot] = pair_source[p];
+                for ( int p = entry_pair_offset( e );
+                      p < entry_pair_offset( e + 1 ); p++ )
+                {
+                    if ( pair_op_idx( p ) >= 0 )
+                        continue;
+                    const int slot = fb_cursors[d]++;
+                    fb_targets_h[slot] = entry_target_idx[e];
+                    fb_sources_h[slot] = pair_source[p];
+                }
             }
 
             _m2l_fallback_targets = Kokkos::View<int*, memory_space>(

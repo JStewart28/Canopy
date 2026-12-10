@@ -498,10 +498,10 @@ struct CartesianTaylorBasis
     // A function template on the key type, deliberately: M2LKey is a nested
     // type of DownwardSweep<..., KernelType>, so a basis cannot name it
     // without a circular dependency. The sweep passes its own M2LKey and Key
-    // is deduced. Host-only, not KOKKOS_INLINE_FUNCTION -- the classify pass
-    // runs on host.
+    // is deduced. KOKKOS_INLINE_FUNCTION: the dense classify calls it on the
+    // device.
     template <class Key>
-    static Key canonicalize_key( Key k )
+    KOKKOS_INLINE_FUNCTION static Key canonicalize_key( Key k )
     {
         k.dd = 0;
         return k;

@@ -61,7 +61,7 @@ Canopy::Solver<...> solver( MPI_Comm comm, const Canopy::FmmConfig& cfg );
 | `quantize_root_half_width` | Round the root cell's half-width up to the next power of two at every tree build, keeping its centre. A rebuild whose bounding box drifts within one octave then keeps the M2L operator cache of a level-keyed basis (`CartesianTaylorBasis`) instead of rebuilding it. Moves the cell set for every basis: the root cell is up to 2x wider than the bounding box, which can add one level at the top of the tree. | `false` |
 | `device_op_table_assembly` | Assemble each tree's M2L operator table on the device: the operator cache keeps a device copy, only newly built columns are uploaded, and the table is gathered by column index. Off copies every column into a host mirror and uploads the whole table at every interaction-list build. The table is bit-identical either way, so this selects cost only. On a host backend "on" gathers straight from the host cache. | `true` |
 | `indexed_comm_plan` | Build the communication plan through per-cell index arrays (children, owner, subtree relevance) instead of a hash lookup at every step of its dual-tree traversal, and group and de-duplicate the traversal's emissions once afterwards instead of inserting each send, receive and ghost into a `std::set`. The plan is identical either way, so this selects cost only. The plan is rebuilt at every rebalance, which `auto_maintain` under `ExactTopology` chooses whenever any cell key changed. | `true` |
-| `dense_key_classify` | De-duplicate the interaction list's canonical M2L keys (stage 3 of `build_interaction_list_device`) through one dense table with a slot per key the range guards admit, claimed by each pair in first-occurrence order, instead of a `std::unordered_map` per host thread merged afterwards. Both admit keys in the same order, so the operator columns, every pair's `op_idx` and the fallback pairs are identical either way; this selects cost only. The table has $(L \cdot D) \cdot 65^3$ four-byte slots, where $L$ is `max_depth + 1` if the basis keeps the level (`key_needs_level`) and 1 otherwise, and $D$ is $2 \cdot$ `m2l_key_dd_max` $+ 1$ if it keeps `dd` and 1 otherwise: 3.0 M slots for `CartesianTaylorBasis` at `max_depth` 10, 3.6 M for `LaplaceKernel`. | `true` |
+| `dense_key_classify` | De-duplicate the interaction list's canonical M2L keys (stage 3 of `build_interaction_list_device`) through one dense table with a slot per key the range guards admit, claimed by each pair in first-occurrence order, instead of a `std::unordered_map` per host thread merged afterwards. The table lives in the sweep's memory space and the classify runs in its execution space; on a host backend that is the sweep's host execution space. Both admit keys in the same order, so the operator columns, every pair's `op_idx` and the fallback pairs are identical either way; this selects cost only. The table has $(L \cdot D) \cdot 65^3$ four-byte slots, where $L$ is `max_depth + 1` if the basis keeps the level (`key_needs_level`) and 1 otherwise, and $D$ is $2 \cdot$ `m2l_key_dd_max` $+ 1$ if it keeps `dd` and 1 otherwise: 3.0 M slots for `CartesianTaylorBasis` at `max_depth` 10, 3.6 M for `LaplaceKernel`. | `true` |
 | `tree_balance_max_level_delta` | Balance the tree at the end of every tree build: refine any leaf more than this many levels shallower than a leaf it touches (by a face, an edge or a corner), to a fixed point. In levels, `>= 1`; `1` is the 2:1 balance, and a value below `1` throws. Refinement creates only occupied children, so every cell stays occupied, unless `complete_octants` is set; balancing then keeps complete octants, and every leaf it refines gets all eight children, an empty one as a leaf with zero particles. Moves the cell set for every basis, at a cost in cells that depends on the distribution (1.10-1.28x on the two-scale test fixture at `1`). Off by default because it does not pay there: at `1` it also raises the M2L pairs refused to the per-pair fallback 1.6-3.5x (362-556 more per run), each about 12x a table pair's cost on SERIAL and 52-109x on HIP. `TreeBuilder::update()` does not balance. | `TREE_BALANCE_OFF` (off) |
 | `complete_octants` | Emit all eight children of every split cell at every tree build. An empty child is a leaf with zero particles, and is never split further. A particle that moves anywhere inside the root box then still lands in an existing leaf. Empty leaves have zero multipoles, so they change no field value; they only add M2L and P2P pairs (1.75x the leaves on the recorded deforming-sheet trajectory); `empty_leaf_pairs` drops most of those pairs. Required by `maintain_policy = AdmissibleTopology` and by `empty_leaf_pairs = NearOccupied`. | `false` |
 | `maintain_policy` | How `auto_maintain()` decides whether the current tree can be kept: `MaintainPolicy::ExactTopology` (keep it only if a fresh build gives the same cell keys) or `MaintainPolicy::AdmissibleTopology` (keep it while it is admissible; see "Between timesteps" under Typical Usage Pattern). `AdmissibleTopology` without `complete_octants` throws `std::invalid_argument` from the `Solver` constructor. | `ExactTopology` |
@@ -605,7 +605,11 @@ Two candidate fixes, and one of them is already ruled out by measurement:
 
 - **Key the cache on the physical operator scale** rather than on the level —
   i.e. on the width the operator was actually built at, so a box that returns
-  to a previous width hits the cache. Untested.
+  to a previous width hits the cache. Keyed on the bit pattern of
+  `unit_w[max_d]`, it measures −2.7 % on `ct_*:warmB:ilist_s4_op_table_build`
+  (5.555e-02 s to 5.706e-02 s, suite job `f3q9okMa8qDZ`), since the suite's
+  unquantized `ct_*` runs drift by a non-power-of-two factor at every rebuild
+  and no width recurs.
 - **Tolerate a root-width change that is an exact power of two**, which would
   leave the level-indexed widths unchanged. **Measured not to fire:** the
   realized drift is a smooth monotone contraction of 0.18% to 0.40% per build,
@@ -639,6 +643,9 @@ column at the wrong width and presents as a plausible but wrong field (risk
 **R4** there). A key shifted past depth 0 or `max_depth` has no counterpart and
 would have to be dropped. Whoever implements it should rerun B2's failure
 direction, which is the check that catches a column used at the wrong width.
+A width-keyed cache that keeps such columns measures −2.7 % on
+`ct_*:warmB:ilist_s4_op_table_build` in suite job `f3q9okMa8qDZ`, whose
+configs cross no octave with quantization on.
 
 ### Partition cost on small trees
 
@@ -745,35 +752,6 @@ over the column, `t` innermost to follow LayoutLeft. That removes the per-elemen
 division and is cache-friendlier than the old host loop, which ran `t` outermost.
 The table stays bitwise equal, so
 `DownwardSweepCaching.deviceOpTableAssemblyBitwise` remains the guard.
-
-### Read the demanded-key count off the dense merge (profiling builds)
-
-In a profiling build (`CANOPY_ENABLE_PROFILING`), stage 3 of
-`DownwardSweep::build_interaction_list_device` fills a `std::unordered_set` of
-every canonical M2L key it sees, only to report its size as
-`m2l_n_demanded_ops()`. With `FmmConfig::dense_key_classify` on, the merge
-already holds the distinct keys, each exactly once, sorted by first
-occurrence, so the count is that list's length capped at
-`M2L_DEMAND_COUNT_CAP`. Building the set anyway is 11–33 % of the dense
-stage 3 on Beatnik's measurement set (`ilist_s3_instrumentation`; Beatnik
-`tasks/canopy_profiling-progress-log.md` `## O9`), so a profiling build
-overstates production's stage 3 by about that much. A production build does
-not pay it. The hash-map path (`dense_key_classify` off) would keep the set,
-since its merge sees each key once per thread.
-
-### Host-side pair classification dominates the interaction-list build
-
-Stage 3 of the interaction-list build (`ilist_s3_classify_pairs`, host) is the
-largest single cost of every cold solve and every solve after maintenance in
-the Tuolumne scaling runs ([figures/](figures/README.md)), for both bases:
-about 2.4 s at 500k particles on 1 rank, 115 ms at 64 ranks (strong), and
-1.3–3 s per rank at 500k particles per rank (weak, 16–64 ranks). The GPU
-kernels of the same solve take tens of ms. It is basis-independent and runs on
-every rebuild, whether or not the operator cache is warm. Moving the
-classification to the device, or updating the pair lists incrementally across
-a `rebalance` instead of reclassifying them, would hit the dominant term
-directly. Not designed yet: start from where S3 spends its time in
-`DownwardSweep::build_interaction_list*`.
 
 ### A timer for the upward multipole exchange
 

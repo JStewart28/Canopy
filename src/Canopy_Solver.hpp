@@ -162,9 +162,10 @@ struct FmmConfig
     // De-duplicate the interaction list's canonical M2L keys through one
     // dense table indexed by the key, claimed in first-occurrence order,
     // instead of a std::unordered_map per host thread merged afterwards. The
-    // operator columns, every pair's op_idx and the fallback pairs are
-    // identical either way; this selects cost only. Off is the hash-map
-    // classify. See DownwardSweep::set_dense_key_classify().
+    // table lives in the sweep's memory space and the classify runs in its
+    // execution space. The operator columns, every pair's op_idx and the
+    // fallback pairs are identical either way; this selects cost only. Off is
+    // the hash-map classify. See DownwardSweep::set_dense_key_classify().
     bool dense_key_classify = true;
 
     // Balance the tree at the end of every tree build: refine any leaf more
