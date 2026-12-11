@@ -1072,7 +1072,7 @@ defined and read only under `CANOPY_ENABLE_DEBUG` (`:2049-2052`, `:2308`,
 `:2413`, `:2501`). No prompt file `tasks/optimizations1_T5.md` remains. The
 review-script S2 hit (`tests/tstDownwardSweep.hpp:1962`) is prose, not code.
 
-1. [nit] `src/Canopy_DownwardSweep.hpp:2229-2234` — the host mirrors
+1. [nit] `src/Canopy_DownwardSweep.hpp:2186`, `:2191` — the host mirrors
    `_s3_entry_target_idx_h` and `_s3_pair_source_h` are still grown with
    their Views on every build through `grow`, although after T5 they are read
    only under `CANOPY_ENABLE_DEBUG`. On HIP that keeps a host allocation of
