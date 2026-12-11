@@ -513,3 +513,66 @@ dense branch's `ilist_s3_classify_shard` scope and the hash-map branch's
 `d_pair_op_idx` writes into `"ilist_s3_compact"`, inside `ilist_s3_merge`
 and outside `ilist_s3_remap_kernels`, so report `ilist_s3_merge` beside
 O4+O5's metric.
+
+## T3 review
+
+**Verdict:** Passed
+**Reviewed:** `b8b84aa^..5345b61` (code commits `b8b84aa`, `bf76997` `[O6]`,
+`16be180` `[O4]`, `5345b61` `[O5]`; `[docs]` `f05d90d` is the step-1 job
+script, and the later `[docs]` commits `2e38f91`, `8c9d0ba` touch only
+`tasks/`). Code files: `src/Canopy_DownwardSweep.hpp` and
+`tests/tstDownwardSweep.hpp`, both in **Fill in**.
+**Evidence:** implementing session's jobs, output read (no verification job;
+all four checks passed).
+- Step 1: `f3qL23fZDY5V`, `scripts/tuolumne/run_ctest_opt1_t3_step1.flux`,
+  job log `build-tuolumne/canopy-ctest-opt1-t3s1.f3qL23fZDY5V.log`. Flux:
+  COMPLETED, return code 0, queue wait 5 min 14 s, run 54 s. Binary built
+  from `b8b84aa`'s test against the host stage 5, as the T3 section records.
+- Gate: `f3qL9cNJKHP5`, `scripts/tuolumne/run_ctest_optimizations1.flux t3
+  'DownwardSweep|LaplaceSolve'`, job log
+  `build-tuolumne/canopy-ctest-opt1.f3qL9cNJKHP5.log`, LastTest copies
+  `build-tuolumne/ctest-opt1-t3-{serial,hip}.f3qL9cNJKHP5.LastTest.log`.
+  Flux: COMPLETED, return code 0, queue wait 1 s, run 3.7 min. Provenance
+  HEAD `5345b61` (the last code commit; every later commit touches only
+  `tasks/`), `git status --porcelain -- src tests` empty, the four binaries
+  stamped 08:53–08:59, after the commit (08:51). `rc_serial=0 rc_hip=0`,
+  SERIAL 12/12, HIP 8/8. From the LastTest logs: `csrMatchesPlan` OK on 21
+  SERIAL and 10 HIP rank processes, none FAILED or SKIPPED; all 168 SERIAL
+  and 80 HIP `[csr-matches-plan]` lines `swapped_diffs=2`, so the comparator
+  rejects the permuted copy (failure direction) while the real build matches
+  (pass direction); `denseKeyClassify{Laplace,CartesianTaylor}` OK 42/20 and
+  `LaplaceSolve.m2lFallbackReasonBreakdown` OK 21/10 (SERIAL/HIP);
+  `LaplaceSolve.bitForBitArtifacts` OK on the 3 SERIAL np 1–2 processes and
+  SKIPPED elsewhere as written. `build-T3a.log` has no warning;
+  `build-T3b.log` has only the HIP `-Wpass-failed` occupancy notes on
+  `UpwardSweep::run_m2m_at_depth` and `DownwardSweep::run_m2l_fallback_at_depth`.
+
+Checks: the device stage 5 reproduces the host one read side by side — rows
+and first slots by scans over shared flags in entry order (the host
+`std::sort` was a no-op on (depth, `target_idx`)-ordered entries), offsets
+zero-filled for the leading 0 and written once per row, the shared depth
+offsets as prefix sums of `clamp(depth + 1, 0, max_depth + 2)` counts (equal
+to the host's "depth < d" cursor), and the fallback table entries in order,
+pairs in order, depth outside $[0, \text{max\_depth}]$ excluded. Output
+Views are fresh per build. O4: the scan writes `d_pair_op_idx` only for
+first occurrences in its final pass and reads neither it nor `distinct`;
+the remap reads only those entries, which no thread of it writes. O5: one
+`RangePolicy` reduction of a `FallbackBreakdown` struct with
+`KOKKOS_INLINE_FUNCTION operator+=`, each fallback pair under one reason;
+profiling-only. Every stage-5 scope ends with a fence or a host copy. Over
+the added `src` lines, no `KOKKOS_CLASS_LAMBDA`, `[=]`, `this->`,
+`KOKKOS_ENABLE_` or MPI; the only `[&]` captures are nested
+`TeamThreadRange` lambdas inside `KOKKOS_LAMBDA`s, which is correct. No
+history wording, TODO or `#if 0` added. `git diff 733de98 5345b61 --
+src/Canopy_Profiling.hpp` is empty; `Optimizations.md` and `README.md`
+untouched. **Removes** confirmed by `git grep -w` over
+`src/Canopy_DownwardSweep.hpp` and `tests`: no `CsrTarget`, `build_csr`,
+`upload_int`, `ns_target_entries`/`sh_target_entries`, `sort_by_depth`,
+`fb_targets_h`/`fb_sources_h`, `fb_counts` or `"ilist_s3_remap_slots"`; the
+dense copy down is gone; `_s3_pair_op_idx_h` stays (the hash-map branch
+writes it). The remaining `upload_int` hits are `src/Canopy_P2P.hpp`'s own
+(settled in the T3 section) and `"ilist_s3_remap_slots"` remains only in
+`Optimizations.md:17`, which is V1's to edit. No prompt file
+`tasks/optimizations1_T3.md` remains.
+
+**Affects:** none
