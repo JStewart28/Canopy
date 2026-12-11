@@ -1087,3 +1087,198 @@ review-script S2 hit (`tests/tstDownwardSweep.hpp:1962`) is prose, not code.
    (T1's script).
 
 **Affects:** none
+
+## V1
+
+**Commits:** no revert commits (every unit KEEP); this section's `[docs]`
+commit (`Optimizations.md`, design doc, log).
+**Jobs:** suite `f3qLZq5fkxWT`, `scripts/tuolumne/opt_profile/run_opt_profile.flux
+$D/stage_0b6d8a3 $D/runs_0b6d8a3` (no extra arguments), staged directory
+`$D/stage_0b6d8a3` (`COMMIT` `0b6d8a3e823d…`, `DIRTY` empty), output
+`$D/runs_0b6d8a3` (per-launch logs, `provenance.f3qLZq5fkxWT.txt`), job log
+`/p/lustre5/stewartj/Canopy/opt_logs/canopy-opt-profile.f3qLZq5fkxWT.log`.
+Flux COMPLETED, exit 0, queue wait 74 s, run 12 min 43 s. Provenance commit
+`0b6d8a3e…` equals `COMMIT`, `uncommitted:` empty; ends `### suite status=0`
+with twelve done markers; the four 16-rank launches (`lap_np16`, `lap_w16`,
+`ct_np16`, `ct_w16`) `rc=139` after their marker (the known exit segfault;
+their core files sit in `$D/runs_0b6d8a3`). Direction: improvement on all
+five target metrics, and `drv_call_wall` regressions only in keys no
+optimization changed (below). No Gate job: nothing was reverted, so step 6
+did not run.
+
+Build (from `build-tuolumne/`, spack env active):
+`make -j 32 scaling_breakdown scaling_breakdown_ct maintain_replay > build-V1.log 2>&1`,
+360 s, `make rc=0`, one build. The log's only warnings are the HIP
+`-Wpass-failed` occupancy notes ("2 warnings generated when compiling for
+gfx942"). `git status --porcelain -- src examples` was empty and HEAD
+`0b6d8a3` (only `tasks/` changed after `ae9f413`).
+
+`compare` (exactly the five metrics, against `$D/baseline/runs`, exit 0):
+
+```
+KEEP rep_adm_*:maintain:sort_by_leaf: base 4.158564e-03 s  new 3.497660e-03 s  improvement +15.9% (threshold 0%)
+KEEP rep_adm_*:solve:solve_cell_occupancy: base 3.343725e-04 s  new 1.983370e-04 s  improvement +40.7% (threshold 0%)
+KEEP rep_adm_*:solve:dn_compact_m2l: base 1.504930e-02 s  new 1.396356e-02 s  improvement +7.2% (threshold 0%)
+KEEP lap_*,ct_*:warmB:ilist_s3_remap_kernels: base 1.054107e-02 s  new 6.162501e-03 s  improvement +41.5% (threshold 0%)
+KEEP lap_*,ct_*:warmB:dn_build_ilist: base 1.271415e+00 s  new 5.653053e-01 s  improvement +55.5% (threshold 0%)
+```
+
+No `ERROR` line. The CSV and this output are
+`build-tuolumne/v1-compare_0b6d8a3.{csv,txt}`, not `$D/compare_0b6d8a3.csv`
+as step 3 writes: the loop's guard does not list `$D` as writable for this
+session, and the staging script's writes there were the suite's own; the
+location is the only change (my call; same command otherwise).
+
+Per-unit verdicts:
+
+| Unit | Metric | Base (s) | New (s) | Improvement | Verdict |
+|---|---|---|---|---|---|
+| O1 | `rep_adm_*:maintain:sort_by_leaf` | 4.158564e-03 | 3.497660e-03 | +15.9 % | KEEP |
+| O2 | `rep_adm_*:solve:solve_cell_occupancy` | 3.343725e-04 | 1.983370e-04 | +40.7 % | KEEP |
+| O3 | `rep_adm_*:solve:dn_compact_m2l` | 1.504930e-02 | 1.396356e-02 | +7.2 % | KEEP |
+| O4+O5 | `lap_*,ct_*:warmB:ilist_s3_remap_kernels` | 1.054107e-02 | 6.162501e-03 | +41.5 % | KEEP |
+| O6 | `lap_*,ct_*:warmB:dn_build_ilist` | 1.271415e+00 | 5.653053e-01 | +55.5 % | KEEP |
+
+Per config (`rep_adm_np01` / `rep_adm_np04`): `sort_by_leaf` +12.1 % / +22.3 %,
+`solve_cell_occupancy` +40.8 % / +40.5 % (165 → 98 µs, 169 → 101 µs),
+`dn_compact_m2l` +5.9 % / +8.6 % (7.73 → 7.28 ms, 7.32 → 6.69 ms). Every
+metric is above 10 µs in both runs, so R7's timer-resolution caveat does not
+apply. `dn_compact_m2l` moved 7.2 %, not "barely" (R1), so the per-call
+`CANOPY_TIMER` lines were not inspected.
+
+`drv_call_wall` rows at or below −5 % (base → new s), with the keys that
+carry each and the share of O1's `sort_by_leaf` delta in the row's base
+`drv_call_wall`:
+
+| Config, state | Base | New | Δ % | Main keys (Δ s) | O1 share |
+|---|---|---|---|---|---|
+| `ct_np16` maintain | 0.5233 | 0.5513 | −5.4 | `commplan_finalize_m2l` +0.0215, `repartition` +0.0086 | +0.045 % |
+| `ct_np16` setup | 0.5375 | 0.5761 | −7.2 | `commplan_finalize_m2l` +0.0161, `builder_build` +0.0039 | +0.052 % |
+| `ct_w16` maintain | 4.0741 | 4.4706 | −9.7 | `repartition` +0.132, `commplan_finalize_m2l` +0.116 | +0.139 % |
+| `ct_w16` setup | 3.8878 | 4.0862 | −5.1 | `commplan_finalize_m2l` +0.105, `partition` +0.067 | +0.145 % |
+| `ct_w16` warmA | 0.3847 | 0.4603 | −19.7 | `l2l_comm` +0.045, `dn_post_m2l` +0.042, `p2p_ghost_comm` +0.027 | — |
+| `lap_np16` maintain | 0.5381 | 0.5756 | −7.0 | `commplan_finalize_m2l` +0.0240, `repartition` +0.0092 | +0.059 % |
+| `lap_np16` setup | 0.5393 | 0.6042 | −12.0 | `commplan_finalize_m2l` +0.0351, `partition` +0.0094 | −0.030 % |
+| `lap_np16` warmA | 0.1715 | 0.1922 | −12.0 | `m2l_allreduce` +0.0269, `dn_post_m2l` +0.0223 | — |
+| `lap_w16` setup | 4.0028 | 4.3330 | −8.2 | `commplan_finalize_m2l` +0.113, `commplan_dtt_traversal` +0.081 | +0.117 % |
+| `lap_w16` warmA | 1.8937 | 2.0681 | −9.2 | `dn_post_m2l` +0.254, `m2m_allreduce` +0.050 | — |
+| `rep_exact_np01` maintain | 0.6624 | 0.7084 | −6.9 | `commplan_finalize_m2l` +0.0397 | −0.043 % |
+
+Attribution: none is attributable to a kept optimization.
+- `setup`/`maintain`: carried by `comm_plan_build` (`commplan_finalize_m2l`,
+  `commplan_dtt_traversal`), `partition`/`repartition` (ParMETIS and graph)
+  and `builder_build`. `git diff 436c8d1 HEAD -- src/Canopy_CommunicationPlan.hpp`
+  adds only `m2l_emissions()` and two assignments of `_m2l_emits_valid` in
+  `build()`; `src/Canopy_TreePartitioner.hpp` changes only
+  `sort_particles_by_leaf` (O1). The one kept-code key in these rows,
+  `sort_by_leaf`, adds at most 5.65 ms (`ct_w16`), 0.15 % of the row; under
+  5 % of `drv_call_wall`, it does not reject O1 (R2). R2 did show in the
+  scaling configs, where the cell keys change each call: `sort_by_leaf`
+  worse by 9–15 % at `ct_np16`, `ct_w16`, `lap_np16` maintain and `lap_w16`
+  setup/maintain; `rep_exact_np01` maintain improved 9.6 % and
+  `rep_exact_np04` worsened 2.6 %.
+- `warmA` (no interaction-list rebuild: `dn_build_ilist` 1–5 µs): carried by
+  communication (`l2l_comm`, `m2l_allreduce`, `m2m_allreduce`,
+  `p2p_ghost_comm`) and `dn_post_m2l`, which holds
+  `allreduce_shared_locals_at_depth`, `run_l2l_at_depth` and
+  `exchange_locals_after_l2l_at_depth`; no hunk of `git diff 436c8d1 HEAD --
+  src/Canopy_DownwardSweep.hpp` lies in those functions (`:3783-4431` of
+  HEAD is unchanged). These are 16-rank comm-dominated phases (README: up to
+  15 % between reps).
+- The `commplan_finalize_m2l` slowdown of 8–18 % also appears on one rank
+  (`rep_exact_np01`), in code that did not change; run-to-run variation of
+  the node is the likeliest cause. Not investigated further (no second run:
+  R7, one run decides).
+
+O6's per-stage sums (`lap_*,ct_*` warmB, slowest rank's median, s):
+
+| Key | Base | New | Improvement |
+|---|---|---|---|
+| `dn_build_ilist` | 1.271415e+00 | 5.653053e-01 | +55.5 % |
+| `ilist_s1_collect_entries` | 5.007410e-01 | 6.781664e-02 | +86.5 % |
+| `ilist_s2_sort_by_depth` | 2.215977e-02 | 1.521599e-01 | −586.6 % |
+| `ilist_s3_classify_pairs` | 3.178570e-02 | 2.621930e-02 | +17.5 % |
+| `ilist_s3_classify_shard` | 4.848628e-03 | 4.269924e-03 | +11.9 % |
+| `ilist_s3_merge` | 1.364617e-02 | 1.343232e-02 | +1.6 % |
+| `ilist_s3_remap` | 1.056220e-02 | 6.164551e-03 | +41.6 % |
+| `ilist_s3_remap_kernels` | 1.054107e-02 | 6.162501e-03 | +41.5 % |
+| `ilist_s5_csr_partition_sort` | 1.016507e-02 | 1.702241e-03 | +83.3 % |
+| `ilist_s5_csr_build` | 3.506880e-01 | 4.293203e-03 | +98.8 % |
+| `ilist_s5_fallback_table` | 1.519789e-01 | 1.773150e-03 | +98.8 % |
+| `ilist_s5_device_upload` | 1.379470e-01 | 8.965843e-02 | +35.0 % |
+| `ilist_s1_* + ilist_s2_* + ilist_s3_classify_shard` | 5.277494e-01 | 2.242464e-01 | +57.5 % |
+
+Stages 1–2 alone are 0.2200 s new (0.5229 s base), inside T4's 200–250 ms
+estimate (R4): the upload did not dominate, but the device sort did, growing
+stage 2 from 22 to 152 ms while stage 1 fell from 501 to 68 ms.
+`ilist_s4_op_table_build` (4 configs) 5.540e-02 → 5.453e-02 and
+`ilist_s4_op_table_copy` 6.365e-03 → 5.898e-03, outside the optimizations.
+
+Per config, warmB, new, ms (base: `## T1`):
+
+| key | lap_np01 | lap_np04 | lap_np16 | lap_w16 | ct_np01 | ct_np04 | ct_np16 | ct_w16 |
+|---|---|---|---|---|---|---|---|---|
+| `dn_build_ilist` | 123.951 | 33.084 | 30.526 | 82.750 | 133.603 | 43.079 | 22.226 | 96.087 |
+| `ilist_s1_collect_entries` | 13.565 | 4.154 | 11.396 | 9.582 | 13.466 | 4.178 | 1.895 | 9.581 |
+| `ilist_s2_sort_by_depth` | 35.413 | 9.677 | 6.818 | 26.672 | 35.003 | 9.450 | 2.974 | 26.153 |
+| `ilist_s3_classify_shard` | 0.932 | 0.283 | 0.217 | 0.687 | 0.957 | 0.310 | 0.151 | 0.731 |
+| `ilist_s3_merge` | 2.468 | 1.272 | 1.083 | 1.937 | 2.364 | 1.236 | 1.072 | 2.000 |
+| `ilist_s3_remap_kernels` | 1.275 | 0.492 | 0.425 | 0.869 | 1.293 | 0.499 | 0.422 | 0.888 |
+| `ilist_s5_csr_partition_sort` | 0.257 | 0.239 | 0.260 | 0.206 | 0.255 | 0.144 | 0.124 | 0.218 |
+| `ilist_s5_csr_build` | 0.790 | 0.437 | 0.382 | 0.614 | 0.651 | 0.430 | 0.368 | 0.622 |
+| `ilist_s5_fallback_table` | 0.418 | 0.132 | 0.078 | 0.273 | 0.416 | 0.125 | 0.071 | 0.261 |
+| `ilist_s5_device_upload` | 21.234 | 6.197 | 2.288 | 16.064 | 21.566 | 5.930 | 1.655 | 14.724 |
+
+Base `ilist_s3_classify_shard`: 1.028, 0.349, 0.244, 0.767, 1.060, 0.372,
+0.255, 0.774; base `ilist_s3_merge`: 2.409, 1.511, 1.064, 1.962, 2.336,
+1.412, 1.060, 1.892 (same column order).
+
+O4+O5 beside its metric: `ilist_s3_remap_kernels` 1.054107e-02 → 6.162501e-03
+s (−4.379e-03 s); `ilist_s3_merge` 1.364617e-02 → 1.343232e-02 s (−2.14e-04 s),
+so the first-occurrence `d_pair_op_idx` writes O4 moved into the
+`"ilist_s3_compact"` scan cost nothing visible in `ilist_s3_merge` (`## T3`
+**Affects:**). The remap delta inside O6's metric is −4.4 ms of O6's −706 ms.
+
+Decisions taken as given (not reopened):
+- The verdict per unit is decided only by the five metrics and the
+  `drv_call_wall` rule; the extra keys above are reported, not judged.
+- `ilist_s3_merge` is reported beside O4+O5; O6's table includes
+  `ilist_s3_classify_shard` and the `s1 + s2 + s3_classify_shard` row.
+- `compare` exiting 1 on a REJECT would not have been a failure (it exited
+  0: no REJECT); only an `ERROR` line would.
+- Unit → entry mapping as the prompt gave it. All kept, so `Optimizations.md`
+  loses "Cache `sort_particles_by_leaf`'s sorted key table on the kept path"
+  (O1), "Share one occupancy vector per solve" (O2), "Read the per-depth
+  boundaries in one copy" (O3), "Fold the stage-3 slot kernels into their
+  neighbours" (O4), "Fuse the stage-3 profiling breakdown reductions" (O5),
+  "Move the remaining host stages of the build to the device" and "Drop the
+  unused device View on the hash-map branch" (O6). The "Fold" entry goes
+  whole although only `"ilist_s3_remap_slots"` was folded: the design's Out
+  of scope shows `"ilist_s3_reset_slots"` cannot be folded, so nothing
+  actionable remains in it. Both old section headings went with their last
+  entries.
+- The opportunities T2, T3 and T5 deferred to V1 are added (all units kept,
+  so none is dropped): `CellOccupancy::update`'s per-solve walk (`## T2`),
+  the stage-5 fallback count pass (`## T3`), the host-backend emission copy,
+  the per-build sort allocations and the host list-size sum (`## T5`), and
+  the debug-only stage-3 host mirrors (`## T5 review`, nit 1).
+
+Optimization opportunity noticed (added to `Optimizations.md` with the
+above): `ilist_s5_device_upload`, which now holds only the fresh allocation
+of the ten CSR and fallback output Views (`src/Canopy_DownwardSweep.hpp:3447-3474`)
+plus the per-depth table copy (`:3553-3574`), is 90 ms of the 565 ms warmB
+`dn_build_ilist` sum, second after stage 2's sorts (152 ms, folded into the
+"Reuse stage 2's sort storage" entry with that number).
+
+Design-doc corrections (this section's `[docs]` commit): status line
+`IN PROGRESS`; "Ordering, commits and revert units" names O6's commits and
+says each unit's revert chain applies cleanly alone onto the final T5 tree
+except O1's (test-file conflict); R5 says, in the present tense, that the
+O4+O5 and O6 reverts each apply cleanly alone. Current state is unchanged:
+nothing was reverted.
+
+Only running revealed: `ilist_s2_sort_by_depth` is now the largest stage of
+the build (above); the 16-rank `setup`/`maintain`/`warmA` rows are 5–20 %
+slower in code no task changed.
+
+**Affects:** none

@@ -1,6 +1,6 @@
 # Optimizations round 1: interaction-list build and admissible-topology maintenance
 
-**Status:** NOT STARTED
+**Status:** IN PROGRESS
 
 ## Problem
 
@@ -314,8 +314,10 @@ may run in either order; both depend on T1 only. Commit subjects carry
 `[T1-timers]`, `[O1]` … `[O6]`, or `[docs]` (design doc, progress log, job
 scripts). No commit mixes two prefixes. A rejected optimization is reverted
 by `git revert` of exactly its prefixed commits, newest first. O4 and O5 are
-reverted together. Inside T3, O6's stage-5 commits come first and O4, O5 after
-them, so reverting O4+O5 alone is a clean revert of the newest commits.
+reverted together. O6's commits are `b8b84aa`, `bf76997` and `ae9f413`; each
+unit's revert chain applies cleanly alone onto the final T5 tree except O1's,
+which conflicts in `tests/tstMultiSolve.hpp` (O2's `sharedOccupancy` test sits
+next to `sortKeyTableCache`).
 
 ### Conventions
 
@@ -784,7 +786,7 @@ HIP `-Wpass-failed` notes on `UpwardSweep::run_m2m_at_depth` and
 `DownwardSweep::run_m2l_fallback_at_depth`. Details:
 `optimizations1-progress-log.md`, `## T5`.
 
-### V1 — Run the suite, judge O1–O6, settle `Optimizations.md` — **NOT STARTED**
+### V1 — Run the suite, judge O1–O6, settle `Optimizations.md` — **DONE**
 **Depends on:** T2, T3, T5
 **Fill in:** `Optimizations.md`; `git revert` of rejected optimizations.
 **Removes:** per verdict: a kept optimization's `Optimizations.md` entry
@@ -838,6 +840,25 @@ revert commits present and entry ending with the measured sentence and job
 ID); no kept optimization has an attributable `drv_call_wall` regression of
 5 % or more; if step 6 ran, Gate `v1` passes.
 
+**Met.** Suite job `f3qLZq5fkxWT` on HEAD `0b6d8a3` (staged
+`$D/stage_0b6d8a3`, `DIRTY` empty, provenance commit equal to `COMMIT`):
+`### suite status=0`, twelve done markers, the four 16-rank launches
+`rc=139` after their marker. `compare` against `$D/baseline/runs` with
+exactly the five metrics, no `ERROR`, all KEEP: O1 `sort_by_leaf` +15.9 %
+(4.159e-03 → 3.498e-03 s), O2 `solve_cell_occupancy` +40.7 % (3.344e-04 →
+1.983e-04 s), O3 `dn_compact_m2l` +7.2 % (1.505e-02 → 1.396e-02 s), O4+O5
+`ilist_s3_remap_kernels` +41.5 % (1.054e-02 → 6.163e-03 s), O6
+`dn_build_ilist` +55.5 % (1.271 → 0.565 s). Eleven `drv_call_wall` rows are
+at or below −5 % (`setup`, `maintain`, `warmA` of the 16-rank scaling configs
+and `rep_exact_np01` `maintain`); each is carried by keys whose code no
+optimization changed (`commplan_finalize_m2l`, `repartition`, `l2l_comm`,
+`m2l_allreduce`, `dn_post_m2l`), and the one kept-code key in them,
+`sort_by_leaf` (O1, R2), adds at most 0.15 % of its row's `drv_call_wall`. No
+revert, so step 6 did not run. `Optimizations.md` has none of the six units'
+entries nor "Drop the unused device View on the hash-map branch", and holds
+the opportunities T2, T3, T5 and V1 deferred. Details:
+`optimizations1-progress-log.md`, `## V1`.
+
 ## Known risks
 
 **R1 — O3's metric is dominated by no-op calls.** `compact_m2l_lists`
@@ -868,10 +889,10 @@ T4 question 6 estimates it before code is written; V1's per-stage table
 shows it after.
 
 **R5 — reverting O4+O5 conflicts with O6.** O6's stage-5 commits edit the
-remap scope's end (the copy down) next to O4's and O5's hunks. Commit order
-(O6 first, then O4, O5) makes an O4+O5 revert clean; an O6 revert with O4+O5
-kept may conflict. Resolve by keeping O4 and O5's kernels and restoring the
-copy down, then run step 6 of V1.
+remap scope's end (the copy down) next to O4's and O5's hunks. At the final
+T5 tree an O4+O5 revert and an O6 revert each apply cleanly alone. A
+combination that conflicts is resolved by keeping O4 and O5's kernels and
+restoring the copy down, then running step 6 of V1.
 
 **R6 — O2's in-place update races a kernel.** `CellOccupancy::update` writes
 `_device` in place while a previous solve's M2L or P2P kernel could still read
