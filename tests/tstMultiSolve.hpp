@@ -2752,6 +2752,7 @@ TEST( MultiSolve, sortKeyTableCache )
 //---------------------------------------------------------------------------//
 TEST( MultiSolve, sharedOccupancy )
 {
+    using namespace MultiSolveTest;
     using DataTypes = Cabana::MemberTypes<double[3], double[1], int>;
     using AoSoA_t = Cabana::AoSoA<DataTypes, TEST_MEMSPACE>;
     using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
