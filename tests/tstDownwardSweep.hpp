@@ -1957,7 +1957,10 @@ TEST( DownwardSweepCaching, denseKeyClassifyCartesianTaylor )
 // both set_dense_key_classify settings, at the default count cap and under
 // the cap the denseKeyClassify tests use, for LaplaceKernel and
 // CartesianTaylorBasis. The comparator must also reject the reference with
-// two pairs of one row swapped.
+// two pairs of one row swapped. A second sweep, built from a plan with
+// indexed_comm_plan off on the same cells, must give the same list element
+// for element under both classify settings, and that plan's m2l_emissions()
+// must throw std::logic_error.
 //---------------------------------------------------------------------------//
 
 namespace DownwardSweepTest
@@ -2218,6 +2221,93 @@ void testCsrMatchesPlan( double softening, const char* basis )
 
     build_and_compare( true, "default cap" );
     build_and_compare( false, "default cap" );
+
+    // A plan built with indexed_comm_plan off on the same cells and owner
+    // map: stage 1 flattens its lists instead of reading the emissions, and
+    // a sweep set up from it builds the same list, element for element.
+    // m2l_emissions() refuses that plan.
+    {
+        CommunicationPlan<TEST_MS, TEST_ES> hash_plan( MPI_COMM_WORLD,
+                                                       get_test_mac_theta() );
+        hash_plan.set_indexed_build( false );
+        hash_plan.build( fix.builder.cells(), fix.partitioner.ownership(),
+                         fix.partitioner.cell_owner_map(),
+                         fix.replication_depth );
+        int emissions_throw = 0;
+        try
+        {
+            (void)hash_plan.m2l_emissions();
+        }
+        catch ( const std::logic_error& )
+        {
+            emissions_throw = 1;
+        }
+        EXPECT_EQ( emissions_throw, 1 );
+        ASSERT_TRUE( fix.comm_plan.indexed_build() );
+        const std::size_t n_emissions = fix.comm_plan.m2l_emissions().size();
+        std::size_t n_list_pairs = 0;
+        for ( const auto& kv : fix.comm_plan.m2l_plan().interaction_lists )
+            n_list_pairs += kv.second.size();
+        EXPECT_EQ( n_emissions, n_list_pairs );
+
+        DownwardSweep<TEST_MS, TEST_ES, KernelT> hash_sweep( MPI_COMM_WORLD );
+        if ( softening > 0.0 )
+        {
+            M2LKernelParams kernel_params;
+            kernel_params.softening = softening;
+            hash_sweep.set_m2l_kernel_params( kernel_params );
+        }
+        hash_sweep.set_root_half_width( fix.builder.root_half_width() );
+        hash_sweep.setup( fix.upward, fix.num_local, TopologyChange::Changed );
+
+        for ( const bool dense : { true, false } )
+        {
+            const std::string stage = std::string( basis ) + ", " +
+                                      ( dense ? "dense" : "hash-map" ) +
+                                      " classify, indexed vs hash-driven plan";
+            sweep.set_dense_key_classify( dense );
+            sweep.invalidate_interaction_list();
+            sweep.build_interaction_list_device( fix.comm_plan );
+            hash_sweep.set_dense_key_classify( dense );
+            hash_sweep.invalidate_interaction_list();
+            hash_sweep.build_interaction_list_device( hash_plan );
+            const auto indexed_list = hostInteractionList( sweep );
+            const auto hash_list = hostInteractionList( hash_sweep );
+            const int diffs = countInteractionListDiffs(
+                hash_list, indexed_list, stage, true );
+            EXPECT_EQ( diffs, 0 );
+
+            auto swapped = indexed_list;
+            bool found = false;
+            for ( auto* row : { &swapped.ns_offsets, &swapped.sh_offsets } )
+            {
+                auto& src = row == &swapped.ns_offsets ? swapped.ns_sources
+                                                       : swapped.sh_sources;
+                for ( std::size_t r = 0; !found && r + 1 < row->size(); r++ )
+                    if ( ( *row )[r + 1] - ( *row )[r] >= 2 )
+                    {
+                        std::swap( src[( *row )[r]], src[( *row )[r] + 1] );
+                        found = true;
+                    }
+            }
+            ASSERT_TRUE( found ) << stage << ": no row with two pairs";
+            const int swapped_diffs =
+                countInteractionListDiffs( hash_list, swapped, stage, false );
+            EXPECT_GT( swapped_diffs, 0 ) << stage;
+
+            std::printf( "[csr-indexed-vs-hash] rank %d %s: emissions=%zu "
+                         "list_pairs=%zu ns_pairs=%zu sh_pairs=%zu "
+                         "fallback=%zu diffs=%d swapped_diffs=%d "
+                         "emissions_throw=%d\n",
+                         rank, stage.c_str(), n_emissions, n_list_pairs,
+                         hash_list.ns_sources.size(),
+                         hash_list.sh_sources.size(),
+                         hash_list.fallback_targets.size(), diffs,
+                         swapped_diffs, emissions_throw );
+            std::fflush( stdout );
+        }
+    }
+
     const int n_keys = sweep.m2l_n_unique_ops();
     ASSERT_GT( n_keys, 0 );
     const int small_cap = std::max( 1, n_keys / 2 );

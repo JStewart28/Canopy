@@ -214,9 +214,10 @@ class CommunicationPlan
 
     // Build through per-cell index arrays (children, owner, subtree
     // relevance) rather than a hash lookup at every traversal step, and
-    // collect the traversal's emissions in flat buffers that are grouped and
-    // de-duplicated once afterwards. The plan is identical either way; this
-    // selects cost only. Off is the hash-driven build.
+    // collect the traversal's emissions in flat buffers that are grouped
+    // afterwards, the send/receive buffers also de-duplicated. The plan is
+    // identical either way; this selects cost only. Off is the hash-driven
+    // build.
     void set_indexed_build( bool on ) { _indexed_build = on; }
     bool indexed_build() const { return _indexed_build; }
 
@@ -249,6 +250,20 @@ class CommunicationPlan
     const M2LPlan& m2l_plan() const { return _m2l_plan; }
     const P2PPlan& p2p_plan() const { return _p2p_plan; }
     bool valid() const { return _valid; }
+
+    // The M2L pairs of the last build() as (target, source) indices into its
+    // `cells`, in traversal order: each pair once, on its compute rank only
+    // (rank 0 for a shared target), exactly the pairs of
+    // m2l_plan().interaction_lists. Throws std::logic_error unless the last
+    // build() was indexed (set_indexed_build).
+    const std::vector<std::pair<int, int>>& m2l_emissions() const
+    {
+        if ( !_m2l_emits_valid )
+            throw std::logic_error(
+                "Canopy::CommunicationPlan::m2l_emissions: the last build() "
+                "was not indexed" );
+        return _m2l_emits;
+    }
 
     // Live set of the last build(), indexed like its `cells`: 1 for a cell
     // the traversal visits (EmptyLeafPairs). Every entry is 1 under All.
@@ -343,6 +358,9 @@ class CommunicationPlan
     // Emission buffers for the indexed DTT, consumed by the indexed
     // finalizers. Kept as members so their capacity survives across builds.
     std::vector<std::pair<int, int>> _m2l_emits;           // (target, source)
+    // Whether the last build() was indexed and so filled _m2l_emits; the
+    // hash-driven build leaves _m2l_emits as it was.
+    bool _m2l_emits_valid = false;
     std::vector<std::pair<MortonKey, int>> _m2l_recv_buf;  // (source, rank)
     std::vector<std::pair<MortonKey, int>> _m2l_send_buf;  // (source, rank)
     std::vector<std::pair<int, int>> _p2p_emits;           // (target, source)
@@ -1572,6 +1590,7 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::build(
     _owner_map = &cell_owner_map;
     _replication_depth = replication_depth;
     _cells_base = cells.data();
+    _m2l_emits_valid = false;
 
     {
         CANOPY_SCOPED_TIMER_DETAILED(
@@ -1647,6 +1666,7 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::build(
             finalize_p2p_plan();
     }
 
+    _m2l_emits_valid = _indexed_build;
     _valid = true;
 }
 
