@@ -391,10 +391,10 @@ Read it before implementing a task, changing a signature, or reopening a
 question this design treats as settled; its `**Affects:**` lines index which
 entries change a later task's plan.
 
-> Each task is reviewed with `review-task` before any task that depends on it
-> starts. A task is ready to build on when it is marked **DONE** and the log has
-> a `## <ID> review` section whose verdict is `Passed`. The document's status
-> becomes COMPLETE only when a `review-task` sweep of the whole feature passes.
+> Tasks are not reviewed one by one. A task is ready to build on when it is
+> marked **DONE**. Once every task is **DONE**, one `review-task` sweep of the
+> whole feature reviews them all, and the document's status becomes COMPLETE
+> only when that sweep passes.
 
 ## Task sequence
 
@@ -641,8 +641,8 @@ a rejected one's code commits (by `git revert`).
 **Reference:** `scripts/tuolumne/opt_profile/README.md`, "Comparing" and "The
 acceptance rule".
 **Do:**
-1. `git status --porcelain -- src examples` empty; HEAD is the last reviewed
-   commit of T2, T3, T5. `make -j 32 scaling_breakdown scaling_breakdown_ct
+1. `git status --porcelain -- src examples` empty; HEAD is the last commit of
+   T2, T3, T5. `make -j 32 scaling_breakdown scaling_breakdown_ct
    maintain_replay`.
 2. `SHA=$(git rev-parse --short HEAD)`; `$S/stage_opt_profile.sh
    build-tuolumne $D/stage_$SHA`; `flux batch $S/run_opt_profile.flux
