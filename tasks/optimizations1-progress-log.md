@@ -814,3 +814,44 @@ needs a private build-time flag because the hash-driven build leaves
 `ilist_s3_classify_shard`, so read O6's gain over
 `ilist_s1_* + ilist_s2_* + ilist_s3_classify_shard` together. The ~200–250 ms
 summed estimate for stages 1–2 is what the per-stage table checks.
+
+## T4 review
+
+**Verdict:** Passed
+**Reviewed:** `8ac7a6c` (the single `[docs]` commit; it touches only
+`tasks/optimizations1.md` and `tasks/optimizations1-progress-log.md`, and
+`git diff 5345b61 8ac7a6c -- src tests` is empty, as **Fill in** requires).
+**Evidence:** the exit criterion needs no job: it is the content of the log's
+`## T4` section and T5's **Do**, checked by reading. Each of questions 1–6 is
+answered with a file:line citation or a T1 number. T5's **Do** names the sort
+(`Kokkos::sort` of packed `uint64_t`, `sort_by_key` for key order), the
+packing (31-bit target rank above a 31-bit source-key rank, bounded by `int`
+cell indices; per-cell target key `depth << 32 | c` with depth ≤ 21), and the
+hash-map branch's downloads (`entry_key`, `entry_depth`, `entry_offset`,
+`pair_source_key`; `entry_target_idx` and `pair_source` under
+`CANOPY_ENABLE_DEBUG`).
+
+Checks against the code: `emit_m2l_pair_indexed` pushes `(t, s)` on the
+compute rank only (`src/Canopy_CommunicationPlan.hpp:1304-1333`);
+`_m2l_emits` is cleared only at `:1377` and written only at `:1314`, so the
+hash-driven path (`:1625-1628`) leaves it stale, which supports the
+build-time flag. `for_each_target_group` (`:1470-1489`) groups without
+de-duplicating, so every emission lands in exactly one list and
+`_m2l_emits.size()` equals the sum of the list sizes (the `sort_unique`
+calls at `:1518-1519` touch only the send/receive buffers).
+`sort_interaction_lists` (`:1053-1108`) orders each list by unsigned
+`MortonKey` (radix, or `std::sort` on `(key, idx)` pairs), matching the
+source-key rank order. Stage 1's `continue`/shared filter is at
+`src/Canopy_DownwardSweep.hpp:2048-2055` and stage 2's (depth,
+`target_idx`) sort at `:2061-2072`; `_key_to_cell_idx` is built at
+`src/Canopy_UpwardSweep.hpp:341-344`. No history wording in the doc diff;
+no prompt file `tasks/optimizations1_T4.md` remains.
+
+1. [nit] The comment at `src/Canopy_CommunicationPlan.hpp:216-218` says the
+   indexed build's emissions are "de-duplicated once afterwards"; only the
+   send/receive buffers are, not `_m2l_emits` (pre-existing, not T4's; T5
+   touches this file and may reword it). The `MortonKey` comment at
+   `src/Canopy_TreeBuilder.hpp:48-49` says depth 20 where the log's bound is
+   21; either fits the 5 bits the packing reserves.
+
+**Affects:** none
