@@ -1282,3 +1282,53 @@ the build (above); the 16-rank `setup`/`maintain`/`warmA` rows are 5–20 %
 slower in code no task changed.
 
 **Affects:** none
+
+## V1 review
+
+**Verdict:** Passed
+**Reviewed:** `500357e^..500357e` (V1's single `[docs]` commit: `Optimizations.md`,
+design doc, log). No revert commits: every unit KEEP, so V1 changed no code;
+`git diff 436c8d1 HEAD --stat -- src` holds only the T1–T5 commits already
+reviewed.
+**Evidence:** implementing session's job, output read (no verification job;
+all four checks passed). Suite `f3qLZq5fkxWT`,
+`scripts/tuolumne/opt_profile/run_opt_profile.flux $D/stage_0b6d8a3 $D/runs_0b6d8a3`,
+job log `/p/lustre5/stewartj/Canopy/opt_logs/canopy-opt-profile.f3qLZq5fkxWT.log`.
+Flux: COMPLETED, return code 0, queue wait 74 s, run 12.7 min. Provenance
+`commit: 0b6d8a3e823d…` equals the staged `COMMIT`, `uncommitted:` and
+`DIRTY` empty; the only later commit (`500357e`) touches no code. Twelve done
+markers and `### suite status=0`; `rc=139` only on `lap_np16`, `lap_w16`,
+`ct_np16`, `ct_w16` after their markers (`Known_issues.md`). `compare` re-run
+here with exactly the five metrics against `$D/baseline/runs` (CSV
+`build-tuolumne/v1-review-compare.csv`) reproduces the log's five KEEP lines
+digit for digit, exit 0, no `ERROR`. Both directions: each metric improves
+(+7.2 % to +55.5 %, all above 10 µs, so R7 does not apply), and the
+`drv_call_wall` filter at ≤ −5 % yields exactly the eleven rows the log lists.
+
+Checks: the attribution of those rows holds. `git diff 436c8d1 HEAD --
+src/Canopy_CommunicationPlan.hpp` adds only `m2l_emissions()`, the
+`_m2l_emits_valid` flag and its two assignments (plus a comment), so
+`commplan_finalize_m2l`/`commplan_dtt_traversal` run unchanged code; no hunk
+of `src/Canopy_DownwardSweep.hpp` falls between `:3774` and `:4432`, where
+`dn_post_m2l`'s functions live; O1's `sort_by_leaf` share is ≤ 0.15 % of any
+row (R2, under 5 %). `Optimizations.md` (`git diff 436c8d1 HEAD`) has lost the
+seven entries the six units and "Drop the unused device View on the hash-map
+branch" map to, and gained the deferred T2, T3, T5, T5-review and V1
+opportunities, each citing its task and log section. `git log` and
+`Optimizations.md` agree (kept: commits present, entries absent). Step 6 did
+not need to run. The design-doc edits (status, "Ordering", R5) are present
+tense. No prompt file `tasks/optimizations1_V1.md` remains.
+
+1. [nit] `tasks/optimizations1-progress-log.md` `## V1` — the compare CSV was
+   written to `build-tuolumne/v1-compare_0b6d8a3.csv`, not `$D/compare_0b6d8a3.csv`
+   as V1 **Do** step 3 says; the departure and its reason (the loop guard does
+   not list `$D` as writable) are recorded, and the command is otherwise
+   identical. No action.
+2. [follow-up] The 16-rank `setup`/`maintain`/`warmA` rows and
+   `rep_exact_np01` `maintain` are 5–20 % slower in code no task changed
+   (`commplan_finalize_m2l`, `repartition`, `l2l_comm`, `dn_post_m2l`). The
+   acceptance rule does not charge them to any optimization, but one suite run
+   cannot separate node variation from a real shift; a second suite run on
+   the final tree would settle it if those phases matter.
+
+**Affects:** none
