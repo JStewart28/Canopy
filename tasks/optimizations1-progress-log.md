@@ -576,3 +576,241 @@ writes it). The remaining `upload_int` hits are `src/Canopy_P2P.hpp`'s own
 `tasks/optimizations1_T3.md` remains.
 
 **Affects:** none
+
+## T4
+
+**Commits:** this section's `[docs]` commit (design doc and log). No code,
+no build, no job.
+
+Read only. Kokkos queried with the environment of
+`systems/tuolumne/claude.md` active: `spack find -v kokkos` gives
+`kokkos@4.7.01 +rocm +openmp +serial +apu amdgpu_target=gfx942`;
+`spack location -i kokkos` gives
+`/usr/WS2/stewartj/spack/opt/spack/linux-zen4/kokkos-4.7.01-vke5sjie7dbxklf2g5cnpmwodicbs3gk`
+(below, `$K/include`). `KokkosCore_config.h:12` `KOKKOS_VERSION 40701`,
+`:73` `KOKKOS_ENABLE_ROCTHRUST`, `:21` `KOKKOS_ENABLE_OPENMP`, `:141`
+`KOKKOS_ARCH_AMD_GFX942_APU`.
+
+### Answers
+
+**1. Same index space; no emitted target is absent.** `Solver` builds the
+plan and sets up `UpwardSweep` from the same vector and the same owner map:
+`_comm_plan.build( _builder.cells(), …, _partitioner.cell_owner_map(), … )`
+then `_upward.setup( _builder.cells(), _partitioner.cell_owner_map(), … )`
+(`src/Canopy_Solver.hpp:1020-1030`, again at `:1068-1077`).
+`_key_to_cell_idx[cells[i].key] = i` (`src/Canopy_UpwardSweep.hpp:341-344`)
+keeps a duplicated key's last occurrence, as `_key_to_idx` does
+(`src/Canopy_CommunicationPlan.hpp:328-330`). The indexed traversal reaches
+only the occurrences the key map holds: the root through `_key_to_idx`
+(`:1389`), every other cell through `_child_idx`, which links only those
+occurrences (`:1182-1191`). So an emitted `t` is the index
+`_key_to_cell_idx` gives for `cells[t].key`, and every `cells[t].key` is in
+that map: stage 1's `continue` (`src/Canopy_DownwardSweep.hpp:2050`) cannot
+fire for a plan built from the sweep's cells. The source half of this is what
+stage 1 already relies on: it uses the plan's `int` as the cell index with no
+lookup (`:2026-2029`, `:2142-2145`). On the kept-plan path (`setup( …,
+TopologyChange::None )`, `_sort_and_setup_kept`, `src/Canopy_Solver.hpp:1151-1165`)
+the code's own invariant is that cell indices did not change
+(`src/Canopy_DownwardSweep.hpp:1950-1952`); the emissions rest on the same
+invariant as the plan's source indices do now.
+
+**2. Each `(t, s)` once; `_m2l_emits` is exactly the lists' pairs; no
+emitted pair is one `DownwardSweep` skips.**
+- Once: the traversal is a tree of stack entries, each child entry splitting
+  exactly one side of its parent (`src/Canopy_CommunicationPlan.hpp:1445-1460`);
+  a self entry `(P, P)` pushes each unordered child pair once, `j >= i`
+  (`:1418-1429`). For a well-separated pair (disjoint subtrees) with lowest
+  common ancestor `L`, only one child pair of `(L, L)` contains it, in one
+  orientation, and below that the deterministic split rule fixes the path, so
+  the entry `(t, s)` occurs at most once. `emit_m2l_pair_indexed` is called
+  once per M2L entry (`:1433-1436`) and emits `(t, s)` and `(s, t)` once each,
+  on the compute rank only (`:1307-1333`). This is an inference from the
+  traversal's structure, not something the code asserts. It does not matter
+  for the count check (next point), and identical duplicate pairs would sort
+  as indistinguishable keys.
+- Exactly the lists: `build_all_interaction_lists_indexed` clears both the
+  lists and `_m2l_emits` (`:1375-1377`); `finalize_m2l_plan_indexed` appends
+  every emission to its target's list, one for one (`:1507-1515`), then sorts
+  each list (`:1516`). Nothing later in `build()` (`:1631-1650`) or anywhere
+  else writes either (the only writers are `:674`, `:749`, `:1062`, `:1314`,
+  `:1375-1377`, `:1511`; `m2l_plan()` is `const`, `:249`). The live set is
+  applied during the traversal (`:1398-1399`), before the emissions are final.
+  So `_m2l_emits.size()` is the sum of the list sizes.
+  `tstCommunicationPlan.hpp:647` already checks that the indexed and the
+  hash-driven builds give the same plan.
+- Nothing skipped: an absent target cannot occur (answer 1). Sharedness is
+  computed the same way on both sides: the plan's `_cell_owner[t] =
+  owner_of( cells[t].key )`, `OWNER_SHARED` if absent from the owner map
+  (`:1181`, `:365-371`); the sweep's `owner_rank`, `OWNER_SHARED` if absent
+  from the same map (`src/Canopy_UpwardSweep.hpp:360-361`). The plan emits a
+  shared target only when `_rank == 0` (`compute_rank`,
+  `src/Canopy_CommunicationPlan.hpp:1311-1312`), which is exactly the sweep's
+  filter (`src/Canopy_DownwardSweep.hpp:2053-2055`). The hash-driven build
+  uses the same rule (`src/Canopy_CommunicationPlan.hpp:669-674`).
+- Stale emissions: the hash-driven build does not clear `_m2l_emits` (its
+  only clear is `:1377`, in the indexed traversal). So `m2l_emissions()`
+  must test a flag that `build()` records for the build it finished. Testing
+  `indexed_build()` would not do: that is the current setting (`:220-221`),
+  which can change after the build.
+
+**3. `Kokkos::sort` of packed 64-bit keys.** In Kokkos 4.7.01,
+`Kokkos::sort( exec, view )` (`$K/include/sorting/Kokkos_SortPublicAPI.hpp:32-61`)
+calls `std::sort` for Serial and OpenMP (`better_off_calling_std_sort`,
+`$K/include/sorting/impl/Kokkos_SortImpl.hpp:109-135`; public API `:54-58`)
+and otherwise `sort_device_view_without_comparator`, whose HIP overload under
+`KOKKOS_ENABLE_ROCTHRUST` is `thrust::sort` on the HIP stream
+(`Kokkos_SortImpl.hpp:355-361` → `:222-240`). `sort_via_binsort` is only the
+fallback for a backend with neither thrust nor oneDPL (`:390-396`), so on this
+installation no BinSort runs. `Kokkos::Experimental::sort_by_key`
+(`$K/include/sorting/Kokkos_SortByKeyPublicAPI.hpp:32-66`) goes to
+`thrust::sort_by_key` on HIP (`impl/Kokkos_SortByKeyImpl.hpp:141-158`,
+`:367-376`) and to `sort_by_key_via_sort` on the host spaces (`:265-310`),
+which allocates an internal permutation View per call. Keys that are all
+distinct give the same order on every backend whether or not the sort is
+stable. `Kokkos_Sort.hpp` is already included in `src`
+(`src/Canopy_TreeBuilder.hpp:17`, `src/Canopy_TreePartitioner.hpp:21`), so
+there is no new dependency. The BinSort fault (`src/Canopy_TreePartitioner.hpp:1302-1306`)
+comes from a 1e8-wide atomic bin-count scatter at 4e8 particles. A radix sort
+keeps fixed-width per-block digit histograms and has no such scatter. That is
+an inference about rocPRIM; I did not read its headers. Largest pair counts:
+`rep_adm_*` 24,247,900 logged, global (`opt-ilist-build-progress-log.md`,
+Step 4). The scaling configs log no count. Estimated from T1's
+`ilist_s5_device_upload` (8 B/pair) at the ~12 GB/s that Step 4 measured,
+`lap_np01` has at most about 51 M pairs per rank. Both counts are far below
+BinSort's failing scale, and the sort is not BinSort anyway.
+  The alternative, a counting sort by target followed by
+`Kokkos::Experimental::sort_team` of each target's source ranks (bitonic,
+`$K/include/sorting/Kokkos_NestedSortPublicAPI.hpp:28-41`), needs a
+`num_cells`-wide atomic count, a scan, a scatter and a team sort: four kernels
+where the global sort needs one. Rejected.
+
+**4. Source key rank: a per-build device `sort_by_key` of the cell keys in
+`DownwardSweep`.** Keys `_device_cells(c).key` with values `c`, both
+`num_cells` long, go through `Kokkos::Experimental::sort_by_key`. Then
+`src_rank(sorted_idx(r)) = r` is a scatter with one writer per slot.
+Duplicated keys, if any, get distinct ranks in an unspecified order. Only the
+occurrence the key map holds is ever emitted (answer 1), so the emitted
+sources of one list have distinct keys and their rank order is their key
+order. O1's table (`_sorted_cell_keys`, `_sorted_cell_idx`,
+`src/Canopy_TreePartitioner.hpp:1319-1357`) belongs to `TreePartitioner`,
+which `DownwardSweep` never sees: `setup` borrows only from `UpwardSweep`
+(`src/Canopy_DownwardSweep.hpp:1855-1858`). Reading it would need a new
+accessor and new plumbing, which is a public interface beyond
+`m2l_emissions()`, so it is not used. Cost: `num_cells` keys is 158 k for
+`lap_*`/`ct_*` np01 and 1.44 M for `lap_w16` (cell counts in the
+`opt_baseline` scaling logs). Against tens of millions of pairs that is about
+1 % of the pair sort, plus the host permutation allocation on Serial/OpenMP
+builds only (estimate, not measured).
+
+**5. Hash-map branch: downloads `entry_key`, `entry_depth`, `entry_offset`
+and `pair_source_key`.** Its host classify reads `entry_key`, `entry_depth`,
+`entry_pair_offset` and `pair_source_key`
+(`src/Canopy_DownwardSweep.hpp:2184-2187`, `:2254`, `:2295-2313`); its remap
+reads `entry_depth` and `entry_pair_offset` and writes `pair_op_idx`
+(`:2583-2592`). `entry_target_idx`, `pair_source` and `h_dc_for_filter` are
+read only under `CANOPY_ENABLE_DEBUG` (`:2188-2191`, `:2206-2225`,
+`:2289-2292`, `:2383`). After T5 that branch copies down `entry_key` (8 B per
+entry), `entry_depth` and `entry_offset` (4 B per entry each) and
+`pair_source_key` (8 B per pair), plus `entry_target_idx` and `pair_source`
+under `CANOPY_ENABLE_DEBUG` only. Its `ilist_s5_device_upload` keeps only the
+`pair_op_idx` upload (`:2646-2647`); the per-target arrays and `pair_source`
+are already on the device. The dense branch downloads nothing. The entry
+offsets are read before the shard split (`:2253-2264`), so the downloads open
+the hash-map branch, ahead of `entry_begin`.
+
+**6. Cost (T1 warmB, slowest-rank median, ms).** Stage 1 + stage 2 now,
+against an estimate of the emission upload. The estimate is T1's
+`ilist_s5_device_upload`, which moves the same 8 B/pair host to device on the
+same build (an upper bound, since that scope also allocates and uploads
+per-target arrays):
+
+| config | `s1_collect` | `s2_sort` | s1 + s2 | upload est. |
+|---|---:|---:|---:|---:|
+| lap_np01 | 123.519 | 5.040 | 128.559 | 34.113 |
+| lap_np04 | 30.738 | 1.234 | 31.972 | 9.717 |
+| lap_np16 | 29.121 | 0.347 | 29.468 | 3.400 |
+| lap_w16 | 90.204 | 4.940 | 95.144 | 23.918 |
+| ct_np01 | 115.192 | 5.075 | 120.267 | 32.590 |
+| ct_np04 | 26.647 | 1.255 | 27.902 | 9.372 |
+| ct_np16 | 7.879 | 0.320 | 8.199 | 2.934 |
+| ct_w16 | 77.441 | 3.948 | 81.389 | 21.902 |
+| sum | 500.741 | 22.160 | 522.901 | 137.947 |
+
+Device sort, estimated: the upload times at ~12 GB/s imply at most about
+1.5 M pairs per ms of upload, or ~207 M pairs summed over the eight configs
+(~51 M at `lap_np01`). At an assumed 2–4 G keys/s for a 64-bit radix sort on
+MI300A (an assumption, not measured), that is 52–103 ms summed (13–26 ms at
+`lap_np01`). Fills, the two `num_cells` sorts and launches add about 10 ms
+summed. The device stages 1–2 then cost an estimated 200–250 ms summed,
+against 522.9 ms now, and less than now in every config (worst ratio
+`ct_np16`, ~4.5–5.6 ms against 8.2 ms). Separately, the dense branch's
+`ilist_s3_classify_shard` loses its `pair_source_key` upload (8 B/pair at T1,
+~138 ms summed by the same estimate) and T3's `pair_source` and per-entry
+uploads. Device stage 1 is viable and cheaper. V1's per-stage table measures
+it. rocThrust probably allocates its temporary storage on every call through
+thrust's default allocator, so a slow device allocation would show up in
+`ilist_s2_sort_by_depth` (inference; rocThrust headers not read).
+
+### Decisions
+
+- **Sort:** one `Kokkos::sort( exec, View<uint64_t*, memory_space> )` over
+  the pairs (rocThrust on HIP, `std::sort` on Serial/OpenMP). The two
+  per-cell orders use `Kokkos::sort` (target order) and
+  `Kokkos::Experimental::sort_by_key` (key order). No BinSort, no team sort.
+- **Packing:** pair key `(uint64_t( tgt_rank ) << 31) | src_rank`, where
+  `tgt_rank` is the cell's position in (depth, cell index) order and
+  `src_rank` its position in ascending `MortonKey` order. Both are in
+  $[0, \text{num\_cells})$ and `num_cells` ≤ `INT_MAX` = $2^{31}-1$, because
+  cells are indexed by `int` (`src/Canopy_UpwardSweep.hpp:328`; plan indices
+  `std::pair<int, int>`, `src/Canopy_CommunicationPlan.hpp:345`). So each
+  field fits 31 bits and bits 62–63 are zero. `tgt_rank` comes from
+  `Kokkos::sort` of the per-cell keys `(uint64_t( depth ) << 32) | c`, with
+  depth ≤ 21 (a 64-bit `MortonKey` with the leading-1 convention,
+  `src/Canopy_TreeBuilder.hpp:43-51`; 5 bits at 32–36) and `c` < $2^{31}$,
+  then the scatter `tgt_rank( c_of( r ) ) = r`. The pair key is a total order
+  with no ties: ranks are unique per cell and `(t, s)` is unique (answer 2).
+  It reproduces plan order: (depth, `target_idx`) as stage 2 sorts now
+  (`src/Canopy_DownwardSweep.hpp:2066-2072`), then ascending unsigned source
+  key as `sort_interaction_lists` sorts (`radix_sort_pairs_by_key` on
+  `uint64_t`, `std::sort` on pairs whose keys are distinct within a list,
+  `src/Canopy_CommunicationPlan.hpp:1076-1089`). Decoding needs no payload:
+  `t` is the low 32 bits of the sorted target-order array at `key >> 31`, and
+  `s` is the sorted key-order index array at `key & (2^31 − 1)`.
+- **No device filter.** Answer 2 shows the emissions hold only the pairs the
+  sweep keeps. The device count is `emissions.size()`, which T5 checks
+  against the sum of the list sizes (Conventions, "Fail loudly"). A reduction
+  over the entries that finds a shared target on a rank ≠ 0 also throws
+  `std::logic_error`, because that invariant is no longer enforced by a
+  filter. The hash-driven plan's host flatten looks each target up in
+  `_key_to_cell_idx` and throws `std::logic_error` on a miss instead of
+  skipping it.
+- **Choosing the path:** `DownwardSweep` uses `m2l_emissions()` when
+  `comm_plan.indexed_build()` (`src/Canopy_CommunicationPlan.hpp:221`, an
+  existing getter) is true, and the host flatten otherwise.
+  `m2l_emissions()` throws when the last `build()` was not indexed, through a
+  private flag recorded by `build()`. So turning the setting on after a
+  hash-driven build, without rebuilding, throws instead of reading stale
+  emissions.
+- **`h_dc_for_filter`** keeps only `CANOPY_ENABLE_DEBUG` readers, so T5
+  moves it under that guard.
+
+### Document corrections (in this commit, through `design-doc-writer`)
+
+T4 **Reference**: `src/Canopy_DownwardSweep.hpp:1990-2101` → `:2015-2150`,
+`emit_m2l_pair_indexed` `:1303-1320` → `:1304-1320`, `CommunicationPlan::build`
+`:1600-1650` → `:1563-1650`. T4 **Do** question 1: `continue` at `:1997` →
+`:2050`. Question 3: BinSort fault `src/Canopy_TreePartitioner.hpp:1289-1293`
+→ `:1302-1306`. Approach "Stages 1–2 (T5)": `:1303-1320` → `:1304-1320`.
+Current state `(T3)`: stages 1 and 2 at `:2020-2150` → `:2015-2150`. T5
+**Do** now carries the decisions above. Its **Fill in**, **Removes** and
+**Exit criterion** are unchanged.
+
+**Affects:** T5 — its **Do** is T4's: the sort, the 31+31-bit packing, the
+two per-cell orders computed on the device, no device filter (count check and
+shared check throw instead), the hash-map branch's four downloads, and the
+scope split (S1 upload, S2 orderings and sort, S1 fill). `m2l_emissions()`
+needs a private build-time flag because the hash-driven build leaves
+`_m2l_emits` stale. V1 — the stage-3 uploads move out of
+`ilist_s3_classify_shard`, so read O6's gain over
+`ilist_s1_* + ilist_s2_* + ilist_s3_classify_shard` together. The ~200–250 ms
+summed estimate for stages 1–2 is what the per-stage table checks.

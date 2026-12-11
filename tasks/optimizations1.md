@@ -295,7 +295,7 @@ scope (`:2627-2648`). Per build this removes the eight CSR uploads (8 B/pair) an
 The indexed plan build (`FmmConfig::indexed_comm_plan`, default `true`,
 `src/Canopy_Solver.hpp:161`) emits every M2L pair as `(target, source)`
 indices into `cells` into `_m2l_emits` during its traversal
-(`src/Canopy_CommunicationPlan.hpp:1303-1320`), on the compute rank only
+(`src/Canopy_CommunicationPlan.hpp:1304-1320`), on the compute rank only
 (rank 0 for a shared target), and keeps the vector until the next build
 clears it (`:1377`). O6 exposes it read-only as
 `const std::vector<std::pair<int, int>>& m2l_emissions() const`, valid only
@@ -303,8 +303,10 @@ after an indexed build (throws `std::logic_error` otherwise). Stage 1 uploads
 it (8 B/pair) and orders it on the device by (target depth, `target_idx`,
 source key); a plan built without the index arrays is flattened on the host
 into the same pair list first, so one device path serves both. Stage 2's
-timer then covers the device ordering. T4 settles the index-space and
-uniqueness questions and picks the device sort before T5 writes code.
+timer then covers the device ordering. The emissions are in the index
+space of `_key_to_cell_idx`, hold each `(t, s)` once and only pairs the
+sweep keeps (`optimizations1-progress-log.md`, `## T4`); the sort and key
+packing are in T5's **Do**.
 
 ### Ordering, commits and revert units
 
@@ -385,7 +387,7 @@ them, so reverting O4+O5 alone is a clean revert of the newest commits.
 - (T3) Stage 5 runs in `execution_space` (`:3231-3487`) from the device
   Views `_s3_entry_{target_idx,depth,shared,offset}`, `_s3_pair_source` and
   `_s3_pair_op_idx`, with `_s5_*` scratch; only the per-depth tables come to
-  the host. Stages 1 and 2 run on the host (`:2020-2150`); stage 1 fills the
+  the host. Stages 1 and 2 run on the host (`:2015-2150`); stage 1 fills the
   host mirrors of the `_s3_entry_*` and `_s3_pair_*` Views.
 - `CommunicationPlan` keeps `_m2l_emits` private (`:345`).
 - Gate stems DownwardSweep, MultiSolve and LaplaceSolve passed SERIAL np 1–6
@@ -606,23 +608,23 @@ as written. The grep over `src/Canopy_DownwardSweep.hpp` is empty. The build
 logs have no warning other than the HIP `-Wpass-failed` occupancy notes.
 Details: `optimizations1-progress-log.md`, `## T3`.
 
-### T4 — Settle the device stage 1: index spaces, emission order, device sort — **NOT STARTED**
+### T4 — Settle the device stage 1: index spaces, emission order, device sort — **DONE**
 **Depends on:** T1
 **Fill in:** nothing in `src`; this design's T5 **Do** (through
 `design-doc-writer`) and the log.
 **Removes:** nothing
 **Reference:** Approach O6 (stages 1–2); `src/Canopy_CommunicationPlan.hpp`
-(`emit_m2l_pair_indexed` `:1303-1320`, `build_all_interaction_lists_indexed`
+(`emit_m2l_pair_indexed` `:1304-1320`, `build_all_interaction_lists_indexed`
 `:1372`, `finalize_m2l_plan_indexed` `:1500-1526`, `sort_interaction_lists`
-`:1053-1108`, `CommunicationPlan::build` `:1600-1650`);
+`:1053-1108`, `CommunicationPlan::build` `:1563-1650`);
 `src/Canopy_UpwardSweep.hpp:341-344` (`key_to_cell_idx`);
-`src/Canopy_DownwardSweep.hpp:1990-2101`; the Kokkos installation of the
+`src/Canopy_DownwardSweep.hpp:2015-2150`; the Kokkos installation of the
 spack environment.
 **Do:** answer, by reading only (no build, no job), each with file:line or a
 number from T1's baseline:
 1. Is a plan emission's index the same index `_key_to_cell_idx` gives (both
    from `builder.cells()`)? Can an emitted target be absent from
-   `_key_to_cell_idx` (stage 1's `continue` at `:1997`)?
+   `_key_to_cell_idx` (stage 1's `continue` at `:2050`)?
 2. Is each `(t, s)` emitted once, and does `_m2l_emits` after `build()` hold
    exactly the pairs of `interaction_lists` (no later step, such as the live
    set, edits the lists or the vector)?
@@ -631,7 +633,7 @@ number from T1's baseline:
    packed 64-bit keys (depth, `target_idx`, source key rank) with
    `Kokkos::sort` or `Kokkos::Experimental::sort_by_key`, or a counting sort
    by target plus a per-team sort of each target's source ranks? Note the
-   BinSort fault on MI300A at $4 \cdot 10^8$ (`src/Canopy_TreePartitioner.hpp:1289-1293`)
+   BinSort fault on MI300A at $4 \cdot 10^8$ (`src/Canopy_TreePartitioner.hpp:1302-1306`)
    and the largest pair count in the suite. No new third-party dependency.
 4. Where the source key rank comes from (a per-build device sort of the cell
    keys, or O1's sorted table) and what it costs.
@@ -649,6 +651,22 @@ with a citation or a number, and T5's **Do** names the sort, the key packing
 downloads; or the log states why the device stage 1 is not viable and the
 user has been asked.
 
+**Met.** The log's `## T4` section answers questions 1–6 by reading
+alone, with no build and no job. The emissions index the same `cells` as
+`_key_to_cell_idx`, and stage 1's `continue` cannot fire. Each `(t, s)` is
+emitted once, and `_m2l_emits.size()` equals the sum of the list sizes. No
+emitted pair is one the sweep skips: sharedness comes from the same owner
+map on both sides. The hash-driven build leaves `_m2l_emits` stale, so
+`m2l_emissions()` needs a build-time flag. Sort: `Kokkos::sort` of packed
+`uint64_t` keys. In Kokkos 4.7.01 with `KOKKOS_ENABLE_ROCTHRUST` it runs
+`thrust::sort` on HIP and `std::sort` on Serial/OpenMP, never BinSort. The
+packing puts a 31-bit (depth, index) target rank above a 31-bit source-key
+rank; both are bounded by `int` cell indices. The source-key rank comes
+from a per-build `sort_by_key` of the cell keys, not from O1's table, which
+`DownwardSweep` cannot reach. Cost estimate: stages 1–2 about 200–250 ms
+summed over the eight warmB configs, against 522.9 ms now, and lower in
+every config.
+
 ### T5 — O6 stages 1–2 on the device from the plan's emissions — **NOT STARTED**
 **Depends on:** T3, T4
 **Fill in:** `src/Canopy_CommunicationPlan.hpp` (`m2l_emissions()`);
@@ -662,9 +680,70 @@ on).
 `pair_source_key` and `pair_source` uploads of stage 3, and the
 `h_dc_for_filter` mirror if no reader remains.
 **Reference:** Approach O6 (stages 1–2); T4's answers.
-**Do:** per T4. Add to `csrMatchesPlan` an arm that builds the plan with
-`indexed_comm_plan` off and one with it on and requires both sweeps'
-`m2l_interaction_list()` to be equal element for element. Commits `[O6]`.
+**Do:** (reasoning and citations: `optimizations1-progress-log.md`,
+`## T4`)
+1. `CommunicationPlan`: a private flag that `build()` sets to whether the
+   build it finished was indexed. `const std::vector<std::pair<int, int>>&
+   m2l_emissions() const` returns `_m2l_emits` and throws
+   `std::logic_error` when the flag is false. The hash-driven build does
+   not clear `_m2l_emits`, so testing `indexed_build()` (the current
+   setting) is not enough.
+2. Stage 1, first `ilist_s1_collect_entries` scope. If
+   `comm_plan.indexed_build()`, take `m2l_emissions()`. Otherwise flatten
+   `interaction_lists` on the host into a member
+   `std::vector<std::pair<int, int>>` (capacity kept across builds). Each
+   target comes from `_key_to_cell_idx`, and a missing target throws
+   `std::logic_error`. Each source is the list's `int`. There is no rank or
+   shared filter. Throw `std::logic_error` if the pair count differs from
+   the sum of the lists' sizes. Grow a device View of `P` pairs and upload
+   them (8 B/pair).
+3. `ilist_s2_sort_by_depth` scope, all in `execution_space` over
+   `num_cells = _device_cells.extent( 0 )`:
+   - **Target order.** Set `(uint64_t( depth ) << 32) | c` per cell and
+     `Kokkos::sort` it. Depth ≤ 21 (64-bit `MortonKey`,
+     `src/Canopy_TreeBuilder.hpp:43-51`) and `c` < $2^{31}$. Then scatter
+     `tgt_rank( low32( order( r ) ) ) = r`.
+   - **Key order.** Run `Kokkos::Experimental::sort_by_key` on keys
+     `_device_cells(c).key` with values `c`. Then scatter
+     `src_rank( key_idx( r ) ) = r`.
+   - **Pair keys.** Pack each pair as
+     `(uint64_t( tgt_rank( t ) ) << 31) | src_rank( s )` and `Kokkos::sort`
+     the `P` keys. Each rank is in $[0, \text{num\_cells})$ and `num_cells`
+     ≤ `INT_MAX`, so each field fits 31 bits and bits 62–63 are 0. The keys
+     are distinct, which makes the order total and identical on every
+     backend. It is plan order: (depth, `target_idx`), then ascending
+     source key.
+   - Kokkos 4.7.01 runs `thrust::sort` on HIP (`KOKKOS_ENABLE_ROCTHRUST`)
+     and `std::sort` on Serial/OpenMP. Do not use BinSort or a team sort.
+     `Kokkos_Sort.hpp` is already included in `src`.
+   - End the scope with a fence.
+4. Second `ilist_s1_collect_entries` scope:
+   - **Decode.** For the key at `p`, `t = low32( order( key >> 31 ) )` and
+     `s = key_idx( key & 0x7FFFFFFF )`.
+   - **Entries.** A pair is a head when its `key >> 31` differs from the
+     previous pair's. A `parallel_scan` of the head flags numbers the
+     entries and brings `n_entries` to the host.
+   - **Fill.** Grow the `_s3_entry_*` and `_s3_pair_*` Views. Write
+     `_s3_entry_{key,depth,target_idx,shared,offset}` in device memory from
+     `_device_cells( t )`; `offset( n_entries ) = P`. Write
+     `_s3_pair_source( p ) = s` and
+     `_s3_pair_source_key( p ) = _device_cells( s ).key`.
+   - **Shared check.** A reduction over entries counts shared targets when
+     `_rank != 0`. A nonzero count throws `std::logic_error`.
+   - End the scope with a fence or the host copy of the count.
+   - `P == 0` gives zero entries.
+5. Stage 3. The dense branch drops its uploads from
+   `ilist_s3_classify_shard`. The hash-map branch opens with an
+   `ilist_s3_classify_shard` scope that copies down `entry_key`,
+   `entry_depth`, `entry_offset` (`n_entries + 1`) and `pair_source_key`
+   into the existing mirrors, plus `entry_target_idx` and `pair_source`
+   under `CANOPY_ENABLE_DEBUG` only. The scope comes before `entry_begin`,
+   which reads the offsets. Its `ilist_s5_device_upload` keeps only the
+   `pair_op_idx` upload. `h_dc_for_filter` moves under
+   `CANOPY_ENABLE_DEBUG`, where its only readers are.
+6. Add to `csrMatchesPlan` an arm that builds the plan with
+   `indexed_comm_plan` off and one with it on, and requires both sweeps'
+   `m2l_interaction_list()` to be equal element for element. Commits `[O6]`.
 `make -j 32 Canopy_Test_DownwardSweep_MPI_SERIAL
 Canopy_Test_DownwardSweep_MPI_HIP Canopy_Test_LaplaceSolve_MPI_SERIAL
 Canopy_Test_LaplaceSolve_MPI_HIP`; Gate with tag `t5` and stems
