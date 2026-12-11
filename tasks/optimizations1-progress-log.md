@@ -289,3 +289,56 @@ that O1's deviation avoids.
 **Affects:** V1 — judges O1–O3 against T1's rows; the revert note above
 applies if O2 is rejected and O3 kept. Gate users (T3, T5) — the LastTest
 copies are named `.nojob.`, so copy them to the job ID after each run.
+
+## T2 review
+
+**Verdict:** Passed
+**Reviewed:** `d71c7e4^..9fe78fa` (code commits `d71c7e4` `[O1]`, `b491e5b`
+`[O2]`, `21e887c` `[O3]`, `e7cbdc2`, `a47f260`, `9fe78fa` `[O2]`; the
+`[docs]` commits `01f0f2d`, `760aa4b` excluded). Files: the five `src/`
+headers and `tests/tstMultiSolve.hpp`, all in **Fill in**.
+**Evidence:** implementing session's Gate job `f3qKuAsRYWzj`, output read
+(no verification job): `scripts/tuolumne/run_ctest_optimizations1.flux t2
+'DownwardSweep|MultiSolve'`, job log
+`build-tuolumne/canopy-ctest-opt1.f3qKuAsRYWzj.log`, LastTest copies
+`build-tuolumne/ctest-opt1-t2-{serial,hip}.f3qKuAsRYWzj.LastTest.log`.
+Flux: COMPLETED, return code 0, queue wait under 1 s, run time 4.8 min.
+Provenance: HEAD `a47f260`, `git status --porcelain -- src tests` empty,
+binaries newer than their sources; the one later code commit, `9fe78fa`,
+rewords one test comment on the same line, so the gated binaries are what
+the final source compiles to. Ends `rc_serial=0 rc_hip=0`, SERIAL 12/12,
+HIP 8/8. Both directions, read from the LastTest logs: `sortKeyTableCache`
+builds `1 1 2`, `keys_changed 1`, `mismatch 0 0 0` at np 1–6 SERIAL and
+np 1–4 HIP (reuse on unchanged keys, rebuild on changed keys);
+`sharedOccupancy` generation unchanged across the two unchanged solves and
+new after the flip at every rank count on both backends, `flipped 1`,
+`components_on_other 0 0 0`, `field_mismatch 0 0 0` on SERIAL (compared);
+HIP mismatches printed and not asserted, as the task specifies;
+`occupancyCompaction`'s bad occupancy `p2_rel` 6.24e-01–1.0 on every rank of
+both backends, so its `> 1e-6` check still rejects the bad run. Build logs
+`build-T2{,b,c}.log` hold only the HIP `-Wpass-failed` occupancy notes.
+
+Checks: Conventions greps over the diff (`KOKKOS_CLASS_LAMBDA|[=]|this->|
+KOKKOS_ENABLE_|MPI_` on added `src` lines; history wording on added lines)
+are empty. **Removes** confirmed by `git grep -w`: no `sorted_keys_d`,
+`sorted_cell_idx_d`, `_cell_occupancy_host`, `_d_cell_occupied`,
+`_num_empty_cells`, `_has_cell_occupancy` or `read_view_entry` in `src`,
+`tests` or `examples`. Every new symbol (`CellOccupancy`,
+`next_cell_occupancy_generation`, `sorted_key_table_builds`,
+`cell_occupancy_generation`, `Solver::cell_occupancy`) has a caller. The
+in-place rewrites (O1's table on an equal cell count, O2's `_device`) are
+preceded by a fence (`CellOccupancy::update` explicitly, R6) or by the
+fencing global `Kokkos::deep_copy`; O3's host mirrors are copied after the
+scans by global `deep_copy`, and the fallback path keeps its explicit fence.
+No prompt file `tasks/optimizations1_T2.md` remains.
+
+1. [follow-up] `Optimizations.md:31` still names `detail::read_view_entry`
+   in O3's entry. Not T2's to change: Conventions reserve `Optimizations.md`
+   for V1, whose KEEP of O3 deletes the entry.
+2. [follow-up] `scripts/tuolumne/run_ctest_optimizations1.flux` (T1) prints
+   `jobid: nojob` and names its LastTest copies `.nojob.`, because
+   `FLUX_JOB_ID` is unset in the batch environment; the T2 section records the
+   manual renaming. A fix (e.g. reading the ID from `flux getattr jobid`) would
+   save T3, T5 and V1 the step.
+
+**Affects:** none
