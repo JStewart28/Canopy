@@ -479,7 +479,12 @@ members are gone. `git grep -n
 '"ilist_s3_remap_slots"\|upload_int\|CsrTarget' src` is **not** empty: it
 hits `src/Canopy_P2P.hpp:752-771`, P2P's own `upload_int` lambda (present
 at `436c8d1`, `:742-761`, untouched by this design), while
-`src/Canopy_DownwardSweep.hpp` has none. Put to the user (see below).
+`src/Canopy_DownwardSweep.hpp` has none.
+
+User decision (asked after the Gate): the exit criterion's grep is scoped to
+`src/Canopy_DownwardSweep.hpp` (design-doc change only; P2P's `upload_int`
+is outside this design), and T3 is marked DONE on Gate `f3qL9cNJKHP5`
+without a rebuild or rerun. That grep is empty.
 
 Only running revealed: nothing; the test passed first time on the host
 stage 5 and on the device stage 5.

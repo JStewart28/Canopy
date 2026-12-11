@@ -542,7 +542,7 @@ every rank, so its `> 1e-6` check still fails the bad run as designed. The
 build logs have no warning other than the HIP `-Wpass-failed` occupancy
 notes. Details: `optimizations1-progress-log.md`, `## T2`.
 
-### T3 — O6 stage 5 on the device; O4 fold the slot kernel; O5 fuse the breakdown — **NOT STARTED**
+### T3 — O6 stage 5 on the device; O4 fold the slot kernel; O5 fuse the breakdown — **DONE**
 **Depends on:** T1
 **Fill in:** `src/Canopy_DownwardSweep.hpp`: stage 3's upload (add
 `pair_source`), the hash-map branch (upload `pair_op_idx`), the dense
@@ -586,8 +586,25 @@ per-reason breakdown counts on HIP, the comparison that failed live in
 opt-ilist-build job `f3q8tptvheK9` when a breakdown under-counted),
 `LaplaceSolve.m2lFallbackReasonBreakdown` and
 `LaplaceSolve.bitForBitArtifacts`; `git grep -n
-'"ilist_s3_remap_slots"\|upload_int\|CsrTarget' src` is empty; the build log
-has no new warning.
+'"ilist_s3_remap_slots"\|upload_int\|CsrTarget' src/Canopy_DownwardSweep.hpp`
+is empty (`src/Canopy_P2P.hpp` has its own `upload_int`, outside this
+design); the build log has no new warning.
+**Met.** Step 1: job `f3qL23fZDY5V` (`run_ctest_opt1_t3_step1.flux`) ran
+`Canopy_Test_DownwardSweep_MPI_SERIAL` np 1–2, built from `b8b84aa` with the
+host stage 5, `rc_serial=0`; `csrMatchesPlan` matched for both bases, both
+classify branches and both caps, and rejected the swapped copy
+(`swapped_diffs=2`) every time. Gate job `f3qL9cNJKHP5`
+(`run_ctest_optimizations1.flux t3 'DownwardSweep|LaplaceSolve'`) ended
+`rc_serial=0 rc_hip=0`, SERIAL 12/12, HIP 8/8; provenance HEAD `5345b61`
+(the last code commit), `git status --porcelain -- src tests` empty, the
+four binaries built after it. `csrMatchesPlan` OK on all 21 SERIAL and 10 HIP
+rank processes, every swapped copy rejected, with shared targets at np ≥ 2
+and fallback pairs under the cap; `denseKeyClassify{Laplace,CartesianTaylor}`
+and `LaplaceSolve.m2lFallbackReasonBreakdown` OK on both backends;
+`LaplaceSolve.bitForBitArtifacts` OK at SERIAL np 1–2 and skipped elsewhere
+as written. The grep over `src/Canopy_DownwardSweep.hpp` is empty. The build
+logs have no warning other than the HIP `-Wpass-failed` occupancy notes.
+Details: `optimizations1-progress-log.md`, `## T3`.
 
 ### T4 — Settle the device stage 1: index spaces, emission order, device sort — **NOT STARTED**
 **Depends on:** T1
