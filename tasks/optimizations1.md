@@ -1,6 +1,6 @@
 # Optimizations round 1: interaction-list build and admissible-topology maintenance
 
-**Status:** IN PROGRESS
+**Status:** COMPLETE
 
 ## Problem
 
@@ -56,7 +56,7 @@ timer scopes (`CANOPY_SCOPED_TIMER_DETAILED`, constants in
 | Key | Constant | Scope |
 |---|---|---|
 | `solve_cell_occupancy` | `TIMER_SOLVE_CELL_OCCUPANCY` | The `if ( _builder.complete_octants() )` block of `Solver::solve` (`src/Canopy_Solver.hpp:463-470`) |
-| `dn_compact_m2l` | `TIMER_DN_COMPACT_M2L` | The `compact_m2l_lists()` call inside the `dn_build_ilist` scope (`src/Canopy_DownwardSweep.hpp:4209-4217`) |
+| `dn_compact_m2l` | `TIMER_DN_COMPACT_M2L` | The `compact_m2l_lists()` call inside the `dn_build_ilist` scope (`src/Canopy_DownwardSweep.hpp:4432-4436`) |
 | `ilist_s3_remap_kernels` | `TIMER_ILIST_S3_REMAP_KERNELS` | Inside `ilist_s3_remap` on the dense branch: from the first remap kernel (`"ilist_s3_remap_slots"` at the baseline, `"ilist_s3_remap_pairs"` after O4) through `"ilist_s3_reset_slots"` (`:3008-3067`), ending with `execution_space().fence()`, before the baseline's `pair_op_idx` copy down |
 
 The new drivers print every key in `timer_totals()`

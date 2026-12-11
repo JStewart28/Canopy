@@ -1332,3 +1332,76 @@ tense. No prompt file `tasks/optimizations1_V1.md` remains.
    the final tree would settle it if those phases matter.
 
 **Affects:** none
+
+## Sweep
+
+**Verdict:** Passed
+**Reviewed:** `733de98^..b05037b` (T1 `[T1-timers]` through the V1 review;
+code commits `733de98`, `d71c7e4`, `b491e5b`, `21e887c`, `e7cbdc2`,
+`a47f260`, `9fe78fa`, `b8b84aa`, `bf76997`, `16be180`, `5345b61`, `ae9f413`;
+no revert commits). Files outside `tasks/`: the seven `src/` headers,
+`tests/tstDownwardSweep.hpp`, `tests/tstMultiSolve.hpp`, `README.md`,
+`Optimizations.md` and the two Gate scripts.
+**Evidence:** full-tier Gate job `f3qLpzXQDAko`, found rather than recorded
+in an earlier section, output read (no new job; all four checks passed):
+`scripts/tuolumne/run_ctest_optimizations1.flux sweep
+'DownwardSweep|MultiSolve|LaplaceSolve'`, job log
+`build-tuolumne/canopy-ctest-opt1.f3qLpzXQDAko.log`, LastTest copies
+`build-tuolumne/ctest-opt1-sweep-{serial,hip}.f3qLpzXQDAko.LastTest.log`
+(copied here from the `.nojob.` files). Flux COMPLETED, return code 0, queue
+wait 1 min 51 s, run 6.65 min. Provenance HEAD `b05037b` (every commit after
+`ae9f413`, the last code commit, touches only `tasks/`), `git status
+--porcelain -- src tests` empty; DownwardSweep and LaplaceSolve binaries
+stamped 09:29–09:36 and MultiSolve binaries 10:20–10:26, all after
+`ae9f413` (09:27). `rc_serial=0 rc_hip=0`, SERIAL 18/18, HIP 12/12; no
+`FAILED`; the only `SKIPPED` are `LaplaceSolve.bitForBitArtifacts` outside
+SERIAL np 1–2 and `LaplaceSolve.crossRankAgreement`, as written. Pass
+direction: `sortKeyTableCache` builds `1 1 2`, `mismatch 0 0 0` at every
+rank count on both backends; `sharedOccupancy` generation unchanged then new
+after the flip, `components_on_other 0 0 0`, `field_mismatch 0 0 0` on SERIAL
+(HIP printed, not asserted); `csrMatchesPlan`, `denseKeyClassify{Laplace,
+CartesianTaylor}`, `occupancyCompaction` OK 21 SERIAL / 10 HIP;
+`m2lFallbackReasonBreakdown` OK 21/10; `bitForBitArtifacts` OK at SERIAL
+np 1–2; all 84 SERIAL / 40 HIP `[csr-indexed-vs-hash]` lines `diffs=0`.
+Failure direction: no `[csr-matches-plan]` line (168 / 80) has
+`swapped_diffs=0`, every new-arm line has `swapped_diffs=1` and
+`emissions_throw=1`, and `occupancyCompaction`'s bad occupancy gives
+`p2_rel` ≈ 0.94–0.97, so its `> 1e-6` check rejects it.
+
+Checks over the whole range: `review_checks.py` candidates read — K2
+`src/Canopy_DownwardSweep.hpp:3425`, `:3517` are nested `TeamThreadRange`
+lambdas inside `KOKKOS_LAMBDA`s (correct); K4 hits are the designed copies
+(capacity-grown mirrors, per-build scalar and per-depth copies, the hash-map
+branch's downloads, debug-only `h_dc_for_filter`); S2 hits are prose; S4
+`upload_int` is `src/Canopy_P2P.hpp`'s own (settled in `## T3`). Over the
+added `src` lines, no `KOKKOS_CLASS_LAMBDA`, `[=]`, `this->`,
+`KOKKOS_ENABLE_`, `MPI_`, `#if 0` or TODO; no history wording in `src`,
+`tests`, `README.md` or `Optimizations.md`. `git diff 733de98 HEAD --
+src/Canopy_Profiling.hpp` is empty. Every **Removes** of T2, T3 and T5 is
+still gone (`git grep -w` over `src`, `tests`, `examples`, `README.md`,
+`Optimizations.md`: zero hits for all nineteen names). Every symbol a task
+added (`CellOccupancy`, `next_cell_occupancy_generation`,
+`sorted_key_table_builds`, `cell_occupancy_generation`,
+`Solver::cell_occupancy`, `FallbackBreakdown`, `m2l_emissions`,
+`_m2l_emits_valid`, the `_s1_*`, `_s2_*`, `_s5_*` and new `_s3_*` members,
+the five position mirrors, the O1 table members, the three timer constants)
+has a reader. New owning Views are labelled and name `memory_space`; the
+unlabelled ones are unmanaged host wrappers. Conventions applied the same
+way in each task (scope ends with a fence or host copy, `grow`-based
+capacity, rank-0 shared rule). No prompt file `tasks/optimizations1_*.md`
+remains. Known risks: R1, R2, R4, R7 measured in `## V1`, R3 covered by the
+passing `csrMatchesPlan`/`bitForBitArtifacts`, R5 stated, R6 handled by the
+fence in `CellOccupancy::update`.
+
+Doc changes (through `design-doc-writer`): status COMPLETE; the Measurement
+row for `dn_compact_m2l` cites `src/Canopy_DownwardSweep.hpp:4432-4436` (the
+call's present location).
+
+1. [follow-up] `scripts/tuolumne/run_ctest_optimizations1.flux` still writes
+   `jobid: nojob` and `.nojob.` LastTest copies (`## T2 review`,
+   `## T5 review`); this sweep's copies were renamed by hand too.
+2. [follow-up] The 16-rank `setup`/`maintain`/`warmA` `drv_call_wall` shift
+   in unchanged code (`## V1 review`, 2) is unsettled; a second suite run on
+   the final tree would separate node variation from a real shift.
+
+**Affects:** none
