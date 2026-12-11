@@ -1017,3 +1017,73 @@ sizes for the count check walks every target's list once per build.
 branch) and the hash-map branch gains its copies down there, so O6's gain
 reads over `ilist_s1_* + ilist_s2_* + ilist_s3_classify_shard` together, as
 `## T4` said; the new `ilist_s2_*` kernel labels carry no timer key.
+
+## T5 review
+
+**Verdict:** Passed
+**Reviewed:** `ae9f413^..ae9f413` (the single `[O6]` code commit; `[docs]`
+`8fc3d84` touches only `tasks/`). Code files: `README.md`,
+`src/Canopy_CommunicationPlan.hpp`, `src/Canopy_DownwardSweep.hpp`,
+`tests/tstDownwardSweep.hpp`, all in **Fill in**.
+**Evidence:** implementing session's job, output read (no verification job;
+all four checks passed). Gate `f3qLSajBueY7`,
+`scripts/tuolumne/run_ctest_optimizations1.flux t5 'DownwardSweep|LaplaceSolve'`,
+job log `build-tuolumne/canopy-ctest-opt1.f3qLSajBueY7.log`, LastTest copies
+`build-tuolumne/ctest-opt1-t5-{serial,hip}.f3qLSajBueY7.LastTest.log`. Flux:
+COMPLETED, return code 0, queue wait 1 s, run 3.5 min. Provenance HEAD
+`ae9f413` (the only later commit touches only `tasks/`), `git status
+--porcelain -- src tests` empty, the four binaries stamped 09:29–09:36 after
+the commit (09:27). `rc_serial=0 rc_hip=0`, SERIAL 12/12, HIP 8/8. From the
+LastTest logs: no `FAILED`; the only `SKIPPED` are
+`LaplaceSolve.bitForBitArtifacts` outside SERIAL np 1–2 and
+`LaplaceSolve.crossRankAgreement`, both as written. Pass direction: the 168
+SERIAL and 80 HIP `[csr-matches-plan]` lines (device stages 1–2 against the
+host reference from the plan's lists) match, and all 84 SERIAL and 40 HIP
+`[csr-indexed-vs-hash]` lines read `diffs=0` with `emissions` equal to
+`list_pairs`; `bitForBitArtifacts` OK at SERIAL np 1–2. Failure direction:
+no `[csr-matches-plan]` line has `swapped_diffs=0`, every new-arm line has
+`swapped_diffs=1` and `emissions_throw=1`. `build-T5.log` has only the HIP
+`-Wpass-failed` notes (two "2 warnings generated" blocks).
+
+Checks: the packing and decode match T5 **Do** (target key
+`depth << 32 | c`, pair key `tgt_rank << 31 | src_rank`, decode via
+`cell_order( key >> 31 )` low 32 bits and `key_idx( key & 0x7FFFFFFF )`);
+`MortonKey` is `uint64_t`, so `sort_by_key` gives the unsigned key order
+`sort_interaction_lists` uses. The fill scan writes only in its final pass,
+at indices no other thread writes; entry Views are grown to
+`min( pairs, cells )` and the offsets to one more. Scope ends: first S1 with
+the fencing `deep_copy`, S2 with `exec.fence()`, second S1 with the blocking
+scan result and the scalar `deep_copy` or the shared-check reduction. The
+hash-map branch's copy down precedes every host reader of the mirrors
+(`entry_begin` and the classify/remap); the dense branch reads only the
+device Views (`src/Canopy_DownwardSweep.hpp:2808-2811`), and no host mirror
+of an entry or pair View is read after `:2713`. `m2l_emissions()` throws on
+`_m2l_emits_valid == false`, cleared on `build()` entry and set to
+`_indexed_build` at its end. Over the added `src` lines, no
+`KOKKOS_CLASS_LAMBDA`, `[=]`, `this->`, `KOKKOS_ENABLE_` or `MPI_`; no
+history wording, TODO or `#if 0`. `git diff 733de98 HEAD --
+src/Canopy_Profiling.hpp` and `git diff 436c8d1 HEAD -- Optimizations.md`
+are empty; `README.md` changes only the `indexed_comm_plan` row. **Removes**
+by `git grep -w` over `src` and `tests`: no `TargetRecord`, `PlanSources`,
+`ilist_s1_fill_pairs`, `_s3_entry_shared_h`, or `records` in
+`src/Canopy_DownwardSweep.hpp`; the stage-2 `std::sort` and both stage-3
+uploads of `pair_source_key`/`pair_source` are gone; `h_dc_for_filter` is
+defined and read only under `CANOPY_ENABLE_DEBUG` (`:2049-2052`, `:2308`,
+`:2413`, `:2501`). No prompt file `tasks/optimizations1_T5.md` remains. The
+review-script S2 hit (`tests/tstDownwardSweep.hpp:1962`) is prose, not code.
+
+1. [nit] `src/Canopy_DownwardSweep.hpp:2229-2234` — the host mirrors
+   `_s3_entry_target_idx_h` and `_s3_pair_source_h` are still grown with
+   their Views on every build through `grow`, although after T5 they are read
+   only under `CANOPY_ENABLE_DEBUG`. On HIP that keeps a host allocation of
+   4 B/entry and 4 B/pair that release builds never touch (Conventions, "No
+   `View` construction per call outside a capacity check" is met, since it is
+   capacity-grown; the cost is memory only). Growing them with `grow_view`
+   outside debug would drop it; for V1 or `Optimizations.md`, not a fix task.
+2. [follow-up] `scripts/tuolumne/run_ctest_optimizations1.flux:29` prints
+   `jobid: nojob` in its provenance block (also in T3's Gate log), so
+   `FLUX_JOB_ID` is not visible where the script reads it and the LastTest
+   copies are written under `.nojob.` and renamed by hand. Predates T5
+   (T1's script).
+
+**Affects:** none
