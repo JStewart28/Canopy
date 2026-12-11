@@ -903,9 +903,9 @@ class DownwardSweep
     typename Kokkos::View<int, memory_space>::host_mirror_type
         _s3_key_outside_h;
 
-    // Per pair, the global op index or -1, read by stage 5 from the host
-    // mirror. The hash-map branch writes the mirror; the dense branch writes
-    // the View and copies it down once per build. Grown by doubling.
+    // Per pair, the global op index or -1, read by stage 5 from the View.
+    // The hash-map branch writes the host mirror and uploads it; the dense
+    // branch writes the View. Grown by doubling.
     Kokkos::View<int*, memory_space> _s3_pair_op_idx;
     typename Kokkos::View<int*, memory_space>::host_mirror_type
         _s3_pair_op_idx_h;
@@ -913,25 +913,49 @@ class DownwardSweep
     // The interaction list flattened by build_interaction_list_device stages
     // 1-2, one entry per kept target in (depth, target_idx) order. Entry e
     // owns pairs [_s3_entry_offset(e), _s3_entry_offset(e + 1)), its sources
-    // in plan order. Scratch kept across builds for its capacity, grown by
-    // doubling; only the first n_entries (+1 for the offsets) and n_pairs
-    // elements of a build are meaningful. The mirrors are filled on the host,
-    // and the dense branch uploads them to the Views once per build.
+    // in plan order: _s3_pair_source(p) is the source's index into the
+    // cells, _s3_entry_target_idx(e) the target's, and _s3_entry_shared(e) is
+    // 1 for a shared target. Scratch kept across builds for its capacity,
+    // grown by doubling; only the first n_entries (+1 for the offsets) and
+    // n_pairs elements of a build are meaningful. The mirrors are filled on
+    // the host, and each stage-3 branch uploads what its classify and stage
+    // 5 read once per build.
     Kokkos::View<MortonKey*, memory_space> _s3_entry_key;
     Kokkos::View<int*, memory_space> _s3_entry_depth;
     Kokkos::View<int*, memory_space> _s3_entry_offset;
+    Kokkos::View<int*, memory_space> _s3_entry_target_idx;
+    Kokkos::View<unsigned char*, memory_space> _s3_entry_shared;
     Kokkos::View<MortonKey*, memory_space> _s3_pair_source_key;
+    Kokkos::View<int*, memory_space> _s3_pair_source;
     typename Kokkos::View<MortonKey*, memory_space>::host_mirror_type
         _s3_entry_key_h;
     typename Kokkos::View<int*, memory_space>::host_mirror_type
         _s3_entry_depth_h;
     typename Kokkos::View<int*, memory_space>::host_mirror_type
         _s3_entry_offset_h;
+    typename Kokkos::View<int*, memory_space>::host_mirror_type
+        _s3_entry_target_idx_h;
+    typename Kokkos::View<unsigned char*, memory_space>::host_mirror_type
+        _s3_entry_shared_h;
     typename Kokkos::View<MortonKey*, memory_space>::host_mirror_type
         _s3_pair_source_key_h;
-    std::vector<int> _s3_entry_target_idx;
-    std::vector<unsigned char> _s3_entry_shared;
-    std::vector<int> _s3_pair_source;
+    typename Kokkos::View<int*, memory_space>::host_mirror_type
+        _s3_pair_source_h;
+
+    // Stage-5 scratch in memory_space, kept across builds for its capacity
+    // and grown by doubling. Per entry: _s5_entry_row its row in its CSR
+    // (non-shared or shared), _s5_entry_first its first slot in that CSR's
+    // sources, _s5_entry_fb its fallback pair count and _s5_entry_fb_first
+    // its first fallback-table slot. _s5_depth_hist holds max_depth + 3
+    // shared-target counts by depth + 1 (clamped), then max_depth + 1
+    // fallback counts by depth; its mirror brings them to the host.
+    Kokkos::View<int*, memory_space> _s5_entry_row;
+    Kokkos::View<int*, memory_space> _s5_entry_first;
+    Kokkos::View<int*, memory_space> _s5_entry_fb;
+    Kokkos::View<int*, memory_space> _s5_entry_fb_first;
+    Kokkos::View<int*, memory_space> _s5_depth_hist;
+    typename Kokkos::View<int*, memory_space>::host_mirror_type
+        _s5_depth_hist_h;
 
     // Cumulative count of keys handed to KernelType::build_m2l_operators over
     // the life of this sweep, i.e. cache misses. Surfaced by
@@ -2061,8 +2085,10 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
           "ilist_s3_entry_depth" );
     grow( _s3_entry_offset, _s3_entry_offset_h, n_entries_sz + 1,
           "ilist_s3_entry_offset" );
-    _s3_entry_target_idx.resize( n_entries_sz );
-    _s3_entry_shared.resize( n_entries_sz );
+    grow( _s3_entry_target_idx, _s3_entry_target_idx_h, n_entries_sz,
+          "ilist_s3_entry_target_idx" );
+    grow( _s3_entry_shared, _s3_entry_shared_h, n_entries_sz,
+          "ilist_s3_entry_shared" );
 
     _s3_entry_offset_h( 0 ) = 0;
     for ( int e = 0; e < n_entries; ++e )
@@ -2070,8 +2096,8 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
         const auto& r = records[e];
         _s3_entry_key_h( e ) = r.target_key;
         _s3_entry_depth_h( e ) = r.depth;
-        _s3_entry_target_idx[e] = r.target_idx;
-        _s3_entry_shared[e] = r.shared;
+        _s3_entry_target_idx_h( e ) = r.target_idx;
+        _s3_entry_shared_h( e ) = r.shared;
         _s3_entry_offset_h( e + 1 ) =
             _s3_entry_offset_h( e ) + static_cast<int>( r.sources->size() );
     }
@@ -2081,11 +2107,12 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
         static_cast<std::size_t>( total_pairs_count );
     grow( _s3_pair_source_key, _s3_pair_source_key_h, n_pairs_sz,
           "ilist_s3_pair_source_key" );
-    _s3_pair_source.resize( n_pairs_sz );
+    grow( _s3_pair_source, _s3_pair_source_h, n_pairs_sz,
+          "ilist_s3_pair_source" );
 
     const auto entry_offset_h = _s3_entry_offset_h;
     const auto pair_source_key_h = _s3_pair_source_key_h;
-    int* const pair_source_out = _s3_pair_source.data();
+    int* const pair_source_out = _s3_pair_source_h.data();
     Kokkos::parallel_for(
         "ilist_s1_fill_pairs",
         Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>( 0,
@@ -2129,8 +2156,8 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
     std::vector<double> half_width_at_depth( _max_depth + 1, 0.0 );
 #endif
     const int total_pairs = total_pairs_count;
-    // Both branches write every pair's entry: the hash-map branch through
-    // the mirror, the dense branch through the View and one copy down.
+    // Both branches write every pair's entry of the View: the hash-map
+    // branch through the mirror and one upload, the dense branch directly.
     grow( _s3_pair_op_idx, _s3_pair_op_idx_h,
           static_cast<std::size_t>( total_pairs ), "ilist_s3_pair_op_idx" );
     const auto pair_op_idx = _s3_pair_op_idx_h;
@@ -2138,9 +2165,12 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
     const auto entry_depth = _s3_entry_depth_h;
     const auto entry_pair_offset = _s3_entry_offset_h;
     const auto pair_source_key = _s3_pair_source_key_h;
-    const std::vector<int>& entry_target_idx = _s3_entry_target_idx;
-    const std::vector<unsigned char>& entry_shared = _s3_entry_shared;
-    const std::vector<int>& pair_source = _s3_pair_source;
+#if defined( CANOPY_ENABLE_DEBUG )
+    const auto entry_target_idx = _s3_entry_target_idx_h;
+    const auto pair_source = _s3_pair_source_h;
+#endif
+    const auto entries = Kokkos::make_pair( 0, n_entries );
+    const auto pairs = Kokkos::make_pair( 0, total_pairs );
     std::unordered_map<M2LKey, int, M2LKeyHash> key_to_op;
     std::vector<M2LKey> ops;
     bool overflow_warned = false;
@@ -2238,7 +2268,7 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
                 {
 #if defined( CANOPY_ENABLE_DEBUG )
                     const auto& tci =
-                        h_dc_for_filter( entry_target_idx[ei] );
+                        h_dc_for_filter( entry_target_idx( ei ) );
 #endif
 
                     // Decode target geometry from MortonKey (once per entry).
@@ -2330,7 +2360,7 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
                         // routing match. Stripped in release builds.
                         {
                             const auto& sci_dbg =
-                                h_dc_for_filter( pair_source[p] );
+                                h_dc_for_filter( pair_source( p ) );
                             const int max_d_dbg =
                                 std::max( d_t, sci_dbg.depth );
                             const double inv_unit_w_dbg =
@@ -2573,6 +2603,29 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
         }
 #endif
         } // S3c
+
+        // Stage 5's inputs, uploaded once; the dense branch uploads its own
+        // in its classify.
+        {
+        CANOPY_SCOPED_TIMER_DETAILED(
+            Canopy::Profiling::TIMER_ILIST_S5_DEVICE_UPLOAD );
+        Kokkos::deep_copy( Kokkos::subview( _s3_entry_depth, entries ),
+                           Kokkos::subview( entry_depth, entries ) );
+        Kokkos::deep_copy(
+            Kokkos::subview( _s3_entry_offset,
+                             Kokkos::make_pair( 0, n_entries + 1 ) ),
+            Kokkos::subview( entry_pair_offset,
+                             Kokkos::make_pair( 0, n_entries + 1 ) ) );
+        Kokkos::deep_copy(
+            Kokkos::subview( _s3_entry_target_idx, entries ),
+            Kokkos::subview( _s3_entry_target_idx_h, entries ) );
+        Kokkos::deep_copy( Kokkos::subview( _s3_entry_shared, entries ),
+                           Kokkos::subview( _s3_entry_shared_h, entries ) );
+        Kokkos::deep_copy( Kokkos::subview( _s3_pair_source, pairs ),
+                           Kokkos::subview( _s3_pair_source_h, pairs ) );
+        Kokkos::deep_copy( Kokkos::subview( _s3_pair_op_idx, pairs ),
+                           Kokkos::subview( pair_op_idx, pairs ) );
+        }
         }
         else
         {
@@ -2628,8 +2681,6 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
         const auto d_pair_source_key = _s3_pair_source_key;
         using team_policy = Kokkos::TeamPolicy<execution_space>;
         using team_member = typename team_policy::member_type;
-        const auto entries = Kokkos::make_pair( 0, n_entries );
-        const auto pairs = Kokkos::make_pair( 0, total_pairs );
 
         // Slot -> canonical key, the inverse of the encoding in the classify.
         auto slot_key = [&]( int slot )
@@ -2664,6 +2715,14 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
                              Kokkos::make_pair( 0, n_entries + 1 ) ) );
         Kokkos::deep_copy( Kokkos::subview( d_pair_source_key, pairs ),
                            Kokkos::subview( pair_source_key, pairs ) );
+        // Stage 5's inputs.
+        Kokkos::deep_copy(
+            Kokkos::subview( _s3_entry_target_idx, entries ),
+            Kokkos::subview( _s3_entry_target_idx_h, entries ) );
+        Kokkos::deep_copy( Kokkos::subview( _s3_entry_shared, entries ),
+                           Kokkos::subview( _s3_entry_shared_h, entries ) );
+        Kokkos::deep_copy( Kokkos::subview( _s3_pair_source, pairs ),
+                           Kokkos::subview( _s3_pair_source_h, pairs ) );
 
         // One team per target, its pairs over the team's threads. Each pair
         // lowers its key's slot to its own index, so the slot ends holding
@@ -2893,8 +2952,6 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
             KOKKOS_LAMBDA( const int i ) { table( distinct( i ) ) = INT_MAX; } );
         execution_space().fence();
         } // S3c kernels
-        Kokkos::deep_copy( Kokkos::subview( pair_op_idx, pairs ),
-                           Kokkos::subview( d_pair_op_idx, pairs ) );
         } // S3c
         _s3_slot_table_dirty = false;
         }
@@ -3150,240 +3207,260 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
 
     // -----------------------------------------------------------------------
     // Stage 5 (Tier 2): build target-major CSRs, partitioned by target
-    // sharedness. The fused team-per-target kernel walks each target's
-    // source slice and writes its local once; no atomics on _locals.
-    // Pairs with op_idx == -1 stay in the CSR (skipped at runtime) and
-    // are also entered into the per-depth fallback tables. Each physical
+    // sharedness, in execution_space. The fused team-per-target kernel walks
+    // each target's source slice and writes its local once; no atomics on
+    // _locals. Pairs with op_idx == -1 stay in the CSR (skipped at runtime)
+    // and are also entered into the per-depth fallback tables. Each physical
     // pair is therefore processed by exactly one path: fast pairs by the
     // fused kernel, fallback pairs by run_m2l_fallback_at_depth.
     //
-    // Within each CSR, targets are sorted primarily by depth (ascending)
-    // so that run_m2l_at_depth(d) operates on the contiguous depth-d
-    // slice given by _m2l_sh_csr_depth_offsets.
-    //
-    // Entry e's pairs are [entry_pair_offset(e), entry_pair_offset(e + 1))
-    // of pair_source and pair_op_idx, so each target is walked by its pair
-    // range without re-sorting pair-by-pair.
+    // Entries are in (depth, target_idx) order, so each partition keeps that
+    // order and run_m2l_at_depth(d) operates on the contiguous depth-d slice
+    // of the shared CSR given by _m2l_sh_csr_depth_offsets. Entry e's pairs
+    // [entry_offset(e), entry_offset(e + 1)) of pair_source and pair_op_idx
+    // are copied in order. The fallback table holds the pairs with
+    // op_idx < 0 of the entries whose depth is in [0, max_depth], entries in
+    // order and each entry's pairs in order, which is ascending depth. The
+    // output Views are allocated fresh on every build: compact_m2l_lists's
+    // alias check relies on it.
     // -----------------------------------------------------------------------
-    _m2l_fallback_offsets_host.assign( _max_depth + 2, 0 );
-
-    struct CsrTarget
     {
-        int target_idx;
-        int depth;
-        int begin; // pair range in pair_source / pair_op_idx
-        int end;
-    };
-    std::vector<CsrTarget> ns_target_entries;
-    std::vector<CsrTarget> sh_target_entries;
-    ns_target_entries.reserve( n_entries );
-    sh_target_entries.reserve( n_entries );
+        using team_policy = Kokkos::TeamPolicy<execution_space>;
+        using team_member = typename team_policy::member_type;
+        using range_policy = Kokkos::RangePolicy<execution_space>;
+        const int max_depth = _max_depth;
+        // Shared-target counts by clamp( depth + 1, 0, max_depth + 2 ), then
+        // fallback counts by depth.
+        const int n_hist_sh = _max_depth + 3;
+        const int n_hist = n_hist_sh + _max_depth + 1;
 
-    {
-        CANOPY_SCOPED_TIMER_DETAILED(
-            Canopy::Profiling::TIMER_ILIST_S5_CSR_PARTITION_SORT );
-        for ( int e = 0; e < n_entries; ++e )
+        const auto e_target = _s3_entry_target_idx;
+        const auto e_depth = _s3_entry_depth;
+        const auto e_shared = _s3_entry_shared;
+        const auto e_offset = _s3_entry_offset;
+        const auto p_source = _s3_pair_source;
+        const auto p_op_idx = _s3_pair_op_idx;
+
+        int n_sh = 0;
+        int n_sh_pairs = 0;
         {
-            CsrTarget ce{ entry_target_idx[e], entry_depth( e ),
-                          entry_pair_offset( e ), entry_pair_offset( e + 1 ) };
-            if ( entry_shared[e] != 0 )
-                sh_target_entries.push_back( ce );
-            else
-                ns_target_entries.push_back( ce );
+            CANOPY_SCOPED_TIMER_DETAILED(
+                Canopy::Profiling::TIMER_ILIST_S5_CSR_PARTITION_SORT );
+            const std::size_t n_entries_sz =
+                static_cast<std::size_t>( n_entries );
+            grow_view( _s5_entry_row, n_entries_sz, "ilist_s5_entry_row" );
+            grow_view( _s5_entry_first, n_entries_sz, "ilist_s5_entry_first" );
+            grow_view( _s5_entry_fb, n_entries_sz, "ilist_s5_entry_fb" );
+            grow_view( _s5_entry_fb_first, n_entries_sz,
+                       "ilist_s5_entry_fb_first" );
+            grow( _s5_depth_hist, _s5_depth_hist_h,
+                  static_cast<std::size_t>( n_hist ), "ilist_s5_depth_hist" );
+            Kokkos::deep_copy(
+                Kokkos::subview( _s5_depth_hist, Kokkos::make_pair( 0, n_hist ) ),
+                0 );
+
+            // Each entry's row in its CSR and first slot in its sources: the
+            // shared counts before it, or the non-shared ones (its index or
+            // pair offset less the shared counts).
+            const auto e_row = _s5_entry_row;
+            const auto e_first = _s5_entry_first;
+            Kokkos::parallel_scan(
+                "ilist_s5_partition_rows", range_policy( 0, n_entries ),
+                KOKKOS_LAMBDA( const int e, int& update, const bool final ) {
+                    const bool sh = e_shared( e ) != 0;
+                    if ( final )
+                        e_row( e ) = sh ? update : e - update;
+                    if ( sh )
+                        ++update;
+                },
+                n_sh );
+            Kokkos::parallel_scan(
+                "ilist_s5_partition_first", range_policy( 0, n_entries ),
+                KOKKOS_LAMBDA( const int e, int& update, const bool final ) {
+                    const bool sh = e_shared( e ) != 0;
+                    if ( final )
+                        e_first( e ) = sh ? update : e_offset( e ) - update;
+                    if ( sh )
+                        update += e_offset( e + 1 ) - e_offset( e );
+                },
+                n_sh_pairs );
+            execution_space().fence();
         }
+        const int n_ns = n_entries - n_sh;
+        const int n_ns_pairs = total_pairs - n_sh_pairs;
 
-        auto sort_by_depth = []( std::vector<CsrTarget>& v )
+        int total_fallback = 0;
         {
-            std::sort( v.begin(), v.end(),
-                       []( const CsrTarget& a, const CsrTarget& b )
-                       {
-                           if ( a.depth != b.depth )
-                               return a.depth < b.depth;
-                           return a.target_idx < b.target_idx;
-                       } );
-        };
-        sort_by_depth( ns_target_entries );
-        sort_by_depth( sh_target_entries );
-    }
-
-    auto build_csr = [&]( const std::vector<CsrTarget>& tgt_entries,
-                          std::vector<int>& csr_targets_h,
-                          std::vector<int>& csr_offsets_h,
-                          std::vector<int>& csr_sources_h,
-                          std::vector<int>& csr_op_idx_h )
-    {
-        const int n_tgt = static_cast<int>( tgt_entries.size() );
-        csr_targets_h.resize( n_tgt );
-        csr_offsets_h.assign( n_tgt + 1, 0 );
-        int total = 0;
-        for ( int i = 0; i < n_tgt; i++ )
-        {
-            csr_targets_h[i] = tgt_entries[i].target_idx;
-            const int n_src =
-                tgt_entries[i].end - tgt_entries[i].begin;
-            csr_offsets_h[i + 1] = csr_offsets_h[i] + n_src;
-            total += n_src;
-        }
-        csr_sources_h.resize( total );
-        csr_op_idx_h.resize( total );
-        int slot = 0;
-        for ( const auto& ce : tgt_entries )
-        {
-            for ( int p = ce.begin; p < ce.end; p++ )
-            {
-                csr_sources_h[slot] = pair_source[p];
-                csr_op_idx_h[slot] = pair_op_idx( p );
-                slot++;
-            }
-        }
-    };
-
-    std::vector<int> ns_targets_h, ns_offsets_h, ns_sources_h, ns_op_idx_h;
-    std::vector<int> sh_targets_h, sh_offsets_h, sh_sources_h, sh_op_idx_h;
-    {
-        CANOPY_SCOPED_TIMER_DETAILED(
-            Canopy::Profiling::TIMER_ILIST_S5_CSR_BUILD );
-        build_csr( ns_target_entries, ns_targets_h, ns_offsets_h, ns_sources_h,
-                   ns_op_idx_h );
-        build_csr( sh_target_entries, sh_targets_h, sh_offsets_h, sh_sources_h,
-                   sh_op_idx_h );
-
-        // Per-depth offsets into the shared-CSR target list.
-        _m2l_sh_csr_depth_offsets.assign( _max_depth + 2, 0 );
-        int cursor = 0;
-        const int n_sh_t = static_cast<int>( sh_target_entries.size() );
-        for ( int d = 0; d <= _max_depth + 1; d++ )
-        {
-            while ( cursor < n_sh_t &&
-                    sh_target_entries[cursor].depth < d )
-                ++cursor;
-            _m2l_sh_csr_depth_offsets[d] = cursor;
-        }
-    }
-
-    // Fallback table: collect per-depth (target, source) pairs with
-    // op_idx == -1, ordered by target depth. In a healthy MAC traversal
-    // no pairs are out-of-range, so do a cheap detection scan first and
-    // skip the two full O(total_pairs) walks when there's nothing to
-    // place. _m2l_fallback_offsets_host is already zero-initialized
-    // above, which is the correct empty-table state.
-    {
-        CANOPY_SCOPED_TIMER_DETAILED(
-            Canopy::Profiling::TIMER_ILIST_S5_FALLBACK_TABLE );
-
-        bool any_fallback = false;
-        for ( int p = 0; p < total_pairs; p++ )
-        {
-            if ( pair_op_idx( p ) < 0 )
-            {
-                any_fallback = true;
-                break;
-            }
-        }
-
-        _m2l_fallback_count_per_active_depth.assign( _max_depth + 1, 0 );
-
-        if ( !any_fallback )
-        {
-            _m2l_fallback_targets = Kokkos::View<int*, memory_space>(
-                "m2l_fallback_targets", 0 );
-            _m2l_fallback_sources = Kokkos::View<int*, memory_space>(
-                "m2l_fallback_sources", 0 );
-        }
-        else
-        {
-            for ( int e = 0; e < n_entries; e++ )
-            {
-                const int d = entry_depth( e );
-                if ( d < 0 || d > _max_depth )
-                    continue;
-                for ( int p = entry_pair_offset( e );
-                      p < entry_pair_offset( e + 1 ); p++ )
-                    if ( pair_op_idx( p ) < 0 )
-                        _m2l_fallback_offsets_host[d + 1]++;
-            }
-            for ( int d = 0; d <= _max_depth; d++ )
-                _m2l_fallback_offsets_host[d + 1] +=
-                    _m2l_fallback_offsets_host[d];
-
-            const int total_fallback =
-                _m2l_fallback_offsets_host[_max_depth + 1];
-            std::vector<int> fb_targets_h( total_fallback );
-            std::vector<int> fb_sources_h( total_fallback );
-            std::vector<int> fb_cursors = _m2l_fallback_offsets_host;
-            // Targets in entry order, each target's pairs in order: the same
-            // per-depth slot order as a walk over the pairs.
-            for ( int e = 0; e < n_entries; e++ )
-            {
-                const int d = entry_depth( e );
-                if ( d < 0 || d > _max_depth )
-                    continue;
-                for ( int p = entry_pair_offset( e );
-                      p < entry_pair_offset( e + 1 ); p++ )
-                {
-                    if ( pair_op_idx( p ) >= 0 )
-                        continue;
-                    const int slot = fb_cursors[d]++;
-                    fb_targets_h[slot] = entry_target_idx[e];
-                    fb_sources_h[slot] = pair_source[p];
-                }
-            }
-
-            _m2l_fallback_targets = Kokkos::View<int*, memory_space>(
-                Kokkos::view_alloc( Kokkos::WithoutInitializing,
-                                    "m2l_fallback_targets" ),
+            CANOPY_SCOPED_TIMER_DETAILED(
+                Canopy::Profiling::TIMER_ILIST_S5_FALLBACK_TABLE );
+            // Each entry's fallback pair count (zero outside [0, max_depth])
+            // and its first slot in the table.
+            const auto e_fb = _s5_entry_fb;
+            const auto e_fb_first = _s5_entry_fb_first;
+            const auto hist = _s5_depth_hist;
+            Kokkos::parallel_for(
+                "ilist_s5_fallback_count",
+                team_policy( n_entries, Kokkos::AUTO ),
+                KOKKOS_LAMBDA( const team_member& member ) {
+                    const int e = member.league_rank();
+                    const int d = e_depth( e );
+                    int n = 0;
+                    if ( d >= 0 && d <= max_depth )
+                        Kokkos::parallel_reduce(
+                            Kokkos::TeamThreadRange( member, e_offset( e ),
+                                                     e_offset( e + 1 ) ),
+                            [&]( const int p, int& count ) {
+                                if ( p_op_idx( p ) < 0 )
+                                    ++count;
+                            },
+                            n );
+                    Kokkos::single( Kokkos::PerTeam( member ), [&]() {
+                        e_fb( e ) = n;
+                        if ( n > 0 )
+                            Kokkos::atomic_add( &hist( n_hist_sh + d ), n );
+                    } );
+                } );
+            Kokkos::parallel_scan(
+                "ilist_s5_fallback_first", range_policy( 0, n_entries ),
+                KOKKOS_LAMBDA( const int e, int& update, const bool final ) {
+                    if ( final )
+                        e_fb_first( e ) = update;
+                    update += e_fb( e );
+                },
                 total_fallback );
-            _m2l_fallback_sources = Kokkos::View<int*, memory_space>(
-                Kokkos::view_alloc( Kokkos::WithoutInitializing,
-                                    "m2l_fallback_sources" ),
-                total_fallback );
-            Kokkos::View<const int*, Kokkos::HostSpace,
-                         Kokkos::MemoryTraits<Kokkos::Unmanaged>>
-                h_t( fb_targets_h.data(), total_fallback );
-            Kokkos::View<const int*, Kokkos::HostSpace,
-                         Kokkos::MemoryTraits<Kokkos::Unmanaged>>
-                h_s( fb_sources_h.data(), total_fallback );
-            Kokkos::deep_copy( _m2l_fallback_targets, h_t );
-            Kokkos::deep_copy( _m2l_fallback_sources, h_s );
-
-            for ( int d = 0; d <= _max_depth; d++ )
-                _m2l_fallback_count_per_active_depth[d] =
-                    static_cast<long long>(
-                        _m2l_fallback_offsets_host[d + 1] -
-                        _m2l_fallback_offsets_host[d] );
+            execution_space().fence();
         }
-    }
 
-    // Upload the two CSRs to device.
-    {
-        CANOPY_SCOPED_TIMER_DETAILED(
-            Canopy::Profiling::TIMER_ILIST_S5_DEVICE_UPLOAD );
-        // Wrap the source std::vector in an unmanaged host view and
-        // deep_copy it directly to the device — avoids the per-element
-        // mirror copy loop and the temporary mirror allocation.
-        auto upload_int = []( const std::vector<int>& src, const char* label,
-                              Kokkos::View<int*, memory_space>& dst )
         {
-            dst = Kokkos::View<int*, memory_space>(
-                Kokkos::view_alloc( std::string( label ),
-                                    Kokkos::WithoutInitializing ),
-                src.size() );
-            if ( src.empty() )
-                return;
-            Kokkos::View<const int*, Kokkos::HostSpace,
-                         Kokkos::MemoryTraits<Kokkos::Unmanaged>>
-                h_src( src.data(), src.size() );
-            Kokkos::deep_copy( dst, h_src );
-        };
+            CANOPY_SCOPED_TIMER_DETAILED(
+                Canopy::Profiling::TIMER_ILIST_S5_DEVICE_UPLOAD );
+            auto alloc = []( const char* label, const int n )
+            {
+                return Kokkos::View<int*, memory_space>(
+                    Kokkos::view_alloc( std::string( label ),
+                                        Kokkos::WithoutInitializing ),
+                    n );
+            };
+            // The offsets are zero-filled for their leading 0.
+            _m2l_ns_csr_targets = alloc( "m2l_ns_csr_targets", n_ns );
+            _m2l_ns_csr_offsets =
+                Kokkos::View<int*, memory_space>( "m2l_ns_csr_offsets",
+                                                  n_ns + 1 );
+            _m2l_ns_csr_sources = alloc( "m2l_ns_csr_sources", n_ns_pairs );
+            _m2l_ns_csr_op_idx = alloc( "m2l_ns_csr_op_idx", n_ns_pairs );
+            _m2l_sh_csr_targets = alloc( "m2l_sh_csr_targets", n_sh );
+            _m2l_sh_csr_offsets =
+                Kokkos::View<int*, memory_space>( "m2l_sh_csr_offsets",
+                                                  n_sh + 1 );
+            _m2l_sh_csr_sources = alloc( "m2l_sh_csr_sources", n_sh_pairs );
+            _m2l_sh_csr_op_idx = alloc( "m2l_sh_csr_op_idx", n_sh_pairs );
+            _m2l_fallback_targets =
+                alloc( "m2l_fallback_targets", total_fallback );
+            _m2l_fallback_sources =
+                alloc( "m2l_fallback_sources", total_fallback );
+            execution_space().fence();
+        }
 
-        upload_int( ns_targets_h, "m2l_ns_csr_targets", _m2l_ns_csr_targets );
-        upload_int( ns_offsets_h, "m2l_ns_csr_offsets", _m2l_ns_csr_offsets );
-        upload_int( ns_sources_h, "m2l_ns_csr_sources", _m2l_ns_csr_sources );
-        upload_int( ns_op_idx_h,  "m2l_ns_csr_op_idx",  _m2l_ns_csr_op_idx );
-        upload_int( sh_targets_h, "m2l_sh_csr_targets", _m2l_sh_csr_targets );
-        upload_int( sh_offsets_h, "m2l_sh_csr_offsets", _m2l_sh_csr_offsets );
-        upload_int( sh_sources_h, "m2l_sh_csr_sources", _m2l_sh_csr_sources );
-        upload_int( sh_op_idx_h,  "m2l_sh_csr_op_idx",  _m2l_sh_csr_op_idx );
+        {
+            CANOPY_SCOPED_TIMER_DETAILED(
+                Canopy::Profiling::TIMER_ILIST_S5_CSR_BUILD );
+            int* const ns_targets = _m2l_ns_csr_targets.data();
+            int* const ns_offsets = _m2l_ns_csr_offsets.data();
+            int* const ns_sources = _m2l_ns_csr_sources.data();
+            int* const ns_op_idx = _m2l_ns_csr_op_idx.data();
+            int* const sh_targets = _m2l_sh_csr_targets.data();
+            int* const sh_offsets = _m2l_sh_csr_offsets.data();
+            int* const sh_sources = _m2l_sh_csr_sources.data();
+            int* const sh_op_idx = _m2l_sh_csr_op_idx.data();
+            const auto e_row = _s5_entry_row;
+            const auto e_first = _s5_entry_first;
+            const auto hist = _s5_depth_hist;
+            Kokkos::parallel_for(
+                "ilist_s5_csr_gather", team_policy( n_entries, Kokkos::AUTO ),
+                KOKKOS_LAMBDA( const team_member& member ) {
+                    const int e = member.league_rank();
+                    const bool sh = e_shared( e ) != 0;
+                    int* const targets = sh ? sh_targets : ns_targets;
+                    int* const offsets = sh ? sh_offsets : ns_offsets;
+                    int* const sources = sh ? sh_sources : ns_sources;
+                    int* const op_idx = sh ? sh_op_idx : ns_op_idx;
+                    const int row = e_row( e );
+                    const int first = e_first( e );
+                    const int pbeg = e_offset( e );
+                    const int n = e_offset( e + 1 ) - pbeg;
+                    Kokkos::single( Kokkos::PerTeam( member ), [&]() {
+                        targets[row] = e_target( e );
+                        offsets[row + 1] = first + n;
+                        if ( sh )
+                        {
+                            int b = e_depth( e ) + 1;
+                            b = b < 0 ? 0 : b;
+                            b = b > max_depth + 2 ? max_depth + 2 : b;
+                            Kokkos::atomic_add( &hist( b ), 1 );
+                        }
+                    } );
+                    Kokkos::parallel_for(
+                        Kokkos::TeamThreadRange( member, n ),
+                        [&]( const int i ) {
+                            sources[first + i] = p_source( pbeg + i );
+                            op_idx[first + i] = p_op_idx( pbeg + i );
+                        } );
+                } );
+            execution_space().fence();
+        }
+
+        if ( total_fallback > 0 )
+        {
+            CANOPY_SCOPED_TIMER_DETAILED(
+                Canopy::Profiling::TIMER_ILIST_S5_FALLBACK_TABLE );
+            const auto e_fb = _s5_entry_fb;
+            const auto e_fb_first = _s5_entry_fb_first;
+            const auto fb_targets = _m2l_fallback_targets;
+            const auto fb_sources = _m2l_fallback_sources;
+            Kokkos::parallel_for(
+                "ilist_s5_fallback_fill", range_policy( 0, n_entries ),
+                KOKKOS_LAMBDA( const int e ) {
+                    if ( e_fb( e ) == 0 )
+                        return;
+                    int slot = e_fb_first( e );
+                    const int t = e_target( e );
+                    const int pend = e_offset( e + 1 );
+                    for ( int p = e_offset( e ); p < pend; ++p )
+                    {
+                        if ( p_op_idx( p ) >= 0 )
+                            continue;
+                        fb_targets( slot ) = t;
+                        fb_sources( slot ) = p_source( p );
+                        ++slot;
+                    }
+                } );
+            execution_space().fence();
+        }
+
+        // The O(max_depth) per-depth tables come to the host.
+        {
+            CANOPY_SCOPED_TIMER_DETAILED(
+                Canopy::Profiling::TIMER_ILIST_S5_DEVICE_UPLOAD );
+            const auto hist_range = Kokkos::make_pair( 0, n_hist );
+            Kokkos::deep_copy( Kokkos::subview( _s5_depth_hist_h, hist_range ),
+                               Kokkos::subview( _s5_depth_hist, hist_range ) );
+            _m2l_sh_csr_depth_offsets.assign( _max_depth + 2, 0 );
+            int below = 0;
+            for ( int d = 0; d <= _max_depth + 1; d++ )
+            {
+                below += _s5_depth_hist_h( d );
+                _m2l_sh_csr_depth_offsets[d] = below;
+            }
+            _m2l_fallback_offsets_host.assign( _max_depth + 2, 0 );
+            _m2l_fallback_count_per_active_depth.assign( _max_depth + 1, 0 );
+            for ( int d = 0; d <= _max_depth; d++ )
+            {
+                const int c = _s5_depth_hist_h( n_hist_sh + d );
+                _m2l_fallback_count_per_active_depth[d] = c;
+                _m2l_fallback_offsets_host[d + 1] =
+                    _m2l_fallback_offsets_host[d] + c;
+            }
+        }
     }
 
     _interaction_list_dirty = false;
