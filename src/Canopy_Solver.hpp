@@ -464,8 +464,9 @@ class Solver
         {
             CANOPY_SCOPED_TIMER_DETAILED(
                 Canopy::Profiling::TIMER_SOLVE_CELL_OCCUPANCY );
-            _downward.set_cell_occupancy( _builder.cells() );
-            _p2p.set_cell_occupancy( _builder.cells() );
+            _occupancy.update( _builder.cells() );
+            _downward.set_cell_occupancy( _occupancy );
+            _p2p.set_cell_occupancy( _occupancy );
         }
 
         double _t0 = CANOPY_WTIME();
@@ -788,6 +789,12 @@ class Solver
     const builder_type& builder() const { return _builder; }
     const partitioner_type& partitioner() const { return _partitioner; }
     const comm_plan_type& comm_plan() const { return _comm_plan; }
+    // The occupancy solve() hands to DownwardSweep and P2P (complete-octant
+    // trees only; generation 0 until the first such solve).
+    const CellOccupancy<memory_space>& cell_occupancy() const
+    {
+        return _occupancy;
+    }
 
   private:
     // Size of the symmetric difference between `old_keys` and the current
@@ -1196,6 +1203,9 @@ class Solver
     upward_type _upward;
     downward_type _downward;
     p2p_type _p2p;
+
+    // Cell occupancy of the current tree, shared by _downward and _p2p.
+    CellOccupancy<memory_space> _occupancy;
 
     int _num_local;
 

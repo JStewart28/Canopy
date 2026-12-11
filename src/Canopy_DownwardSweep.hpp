@@ -1401,33 +1401,40 @@ class DownwardSweep
             throw std::invalid_argument(
                 "DownwardSweep::set_cell_occupancy: cells.size() differs "
                 "from the cell count of the last setup()" );
-        std::vector<char> occ( cells.size() );
-        for ( std::size_t i = 0; i < cells.size(); ++i )
-            occ[i] = cells[i].global_count > 0 ? 1 : 0;
-        if ( _has_cell_occupancy && occ == _cell_occupancy_host )
+        _own_cell_occupancy.update( cells );
+        set_cell_occupancy( _own_cell_occupancy );
+    }
+
+    // Same, from an occupancy the caller owns (Solver shares one with P2P).
+    // Stores a handle to occ.occupied, so occ must outlive its use here or be
+    // replaced by another set_cell_occupancy() first. A call with the stored
+    // generation changes nothing. Throws as above; std::invalid_argument if
+    // occ.occupied's extent differs from the cell count of the last setup().
+    void set_cell_occupancy( const CellOccupancy<memory_space>& occ )
+    {
+        if ( _device_cells.data() == nullptr )
+            throw std::logic_error(
+                "DownwardSweep::set_cell_occupancy: setup() never ran" );
+        if ( occ.occupied.extent( 0 ) != _device_cells.extent( 0 ) )
+            throw std::invalid_argument(
+                "DownwardSweep::set_cell_occupancy: the occupancy's extent "
+                "differs from the cell count of the last setup()" );
+        if ( occ.generation == _cell_occupancy.generation )
             return;
-
-        std::vector<int> occ_int( occ.begin(), occ.end() );
-        if ( _d_cell_occupied.extent( 0 ) != occ.size() )
-            _d_cell_occupied = Kokkos::View<int*, memory_space>(
-                Kokkos::view_alloc( Kokkos::WithoutInitializing,
-                                    "cell_occupied" ),
-                occ.size() );
-        Kokkos::View<const int*, Kokkos::HostSpace,
-                     Kokkos::MemoryTraits<Kokkos::Unmanaged>>
-            h_occ( occ_int.data(), occ_int.size() );
-        Kokkos::deep_copy( _d_cell_occupied, h_occ );
-
-        _num_empty_cells = 0;
-        for ( char o : occ )
-            _num_empty_cells += o ? 0 : 1;
-        _cell_occupancy_host = std::move( occ );
-        _has_cell_occupancy = true;
+        _cell_occupancy.occupied = occ.occupied;
+        _cell_occupancy.num_empty = occ.num_empty;
+        _cell_occupancy.generation = occ.generation;
         _m2l_active_stale = true;
     }
 
-    // Number of cells with global_count == 0 in the last set_cell_occupancy().
-    int num_empty_cells() const { return _num_empty_cells; }
+    // Number of cells with global_count == 0 in the stored occupancy.
+    int num_empty_cells() const { return _cell_occupancy.num_empty; }
+
+    // Generation of the stored occupancy (0 if none); diagnostic.
+    std::uint64_t cell_occupancy_generation() const
+    {
+        return _cell_occupancy.generation;
+    }
 
     // -----------------------------------------------------------------------
     // compact_m2l_lists()
@@ -1672,10 +1679,11 @@ class DownwardSweep
 
   private:
     // Occupancy compaction state (set_cell_occupancy, compact_m2l_lists).
-    bool _has_cell_occupancy = false;
-    std::vector<char> _cell_occupancy_host;
-    Kokkos::View<int*, memory_space> _d_cell_occupied;
-    int _num_empty_cells = 0;
+    // _cell_occupancy holds only the public fields of the occupancy last
+    // handed in (generation 0: none); _own_cell_occupancy backs the
+    // std::vector<CellInfo> overload.
+    CellOccupancy<memory_space> _cell_occupancy;
+    CellOccupancy<memory_space> _own_cell_occupancy;
     bool _m2l_active_stale = true;
 
     // Handle copy of the built lists, valid when _m2l_compacted_build_count
@@ -1721,8 +1729,8 @@ int read_view_entry( const IntView& v, int i )
 // the number of kept rows before built row k (k in [0, n_rows]) and
 // entry_pos(n_rows) the number of kept entries. All views have the extents
 // of the built CSR; row_pos and entry_pos have n_rows + 1 entries.
-template <class ExecutionSpace, class IntView>
-void compact_csr_by_occupancy( const IntView& occ, const IntView& targets,
+template <class ExecutionSpace, class OccView, class IntView>
+void compact_csr_by_occupancy( const OccView& occ, const IntView& targets,
                                const IntView& offsets, const IntView& sources,
                                const IntView& op_idx, const IntView& out_targets,
                                const IntView& out_offsets,
@@ -3387,9 +3395,9 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
 {
     using int_view = Kokkos::View<int*, memory_space>;
 
-    if ( !_has_cell_occupancy )
+    if ( _cell_occupancy.generation == 0 )
         return;
-    if ( _cell_occupancy_host.size() != _device_cells.extent( 0 ) )
+    if ( _cell_occupancy.occupied.extent( 0 ) != _device_cells.extent( 0 ) )
         throw std::logic_error(
             "DownwardSweep::compact_m2l_lists: the cell occupancy is for "
             "another cell count; call set_cell_occupancy() after setup()" );
@@ -3480,10 +3488,10 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
     _m2l_fallback_targets = b.fallback_targets;
     _m2l_fallback_sources = b.fallback_sources;
     _m2l_fallback_offsets_host = b.fallback_offsets;
-    if ( _num_empty_cells == 0 )
+    if ( _cell_occupancy.num_empty == 0 )
         return;
 
-    const auto occ = _d_cell_occupied;
+    const auto occ = _cell_occupancy.occupied;
     const auto range = []( int n ) { return Kokkos::make_pair( 0, n ); };
 
     const int n_ns = static_cast<int>( b.ns_targets.extent( 0 ) );

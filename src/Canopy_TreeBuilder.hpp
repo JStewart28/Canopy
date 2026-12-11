@@ -26,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <algorithm>
+#include <atomic>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -123,6 +124,73 @@ struct CellInfo
     double half_width; // half the side length of this cell's cube
     int global_count; // total particles across all ranks that live in this cell
     bool is_leaf;
+};
+
+namespace detail
+{
+// Process-wide source of CellOccupancy generations; never returns 0.
+inline std::uint64_t next_cell_occupancy_generation()
+{
+    static std::atomic<std::uint64_t> counter{ 0 };
+    return ++counter;
+}
+} // namespace detail
+
+// Which cells hold particles (global_count > 0). occupied(i) is 1 or 0, in
+// MemorySpace, one entry per cell. generation is 0 before the first update()
+// and otherwise unique per content across all instances (process-wide
+// counter), so a consumer holding a generation knows the content is
+// unchanged while the generation is.
+template <class MemorySpace>
+struct CellOccupancy
+{
+    Kokkos::View<const int*, MemorySpace> occupied;
+    int num_empty = 0;
+    std::uint64_t generation = 0;
+
+    // Recompute from cells; uploads and takes a new generation only when the
+    // occupancy differs from the stored one. Returns whether it did.
+    bool update( const std::vector<CellInfo>& cells )
+    {
+        const std::size_t n = cells.size();
+        if ( generation != 0 && _host.size() == n )
+        {
+            bool same = true;
+            for ( std::size_t i = 0; i < n && same; ++i )
+                same = _host[i] == ( cells[i].global_count > 0 ? 1 : 0 );
+            if ( same )
+                return false;
+        }
+
+        std::vector<int> occ_int( n );
+        num_empty = 0;
+        for ( std::size_t i = 0; i < n; ++i )
+        {
+            occ_int[i] = cells[i].global_count > 0 ? 1 : 0;
+            num_empty += occ_int[i] ? 0 : 1;
+        }
+        _host.assign( occ_int.begin(), occ_int.end() );
+        if ( _device.extent( 0 ) != n )
+            _device = Kokkos::View<int*, MemorySpace>(
+                Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                                    "cell_occupied" ),
+                n );
+        else
+            // In-place overwrite: a kernel launched earlier may still read
+            // _device, so wait for all of them first.
+            Kokkos::fence( "CellOccupancy::update" );
+        Kokkos::View<const int*, Kokkos::HostSpace,
+                     Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+            h_occ( occ_int.data(), n );
+        Kokkos::deep_copy( _device, h_occ );
+        occupied = _device;
+        generation = detail::next_cell_occupancy_generation();
+        return true;
+    }
+
+  private:
+    std::vector<char> _host;
+    Kokkos::View<int*, MemorySpace> _device;
 };
 
 // Calls f( neighbour ) for every leaf at the same or a shallower depth than
