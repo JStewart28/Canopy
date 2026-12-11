@@ -1268,6 +1268,26 @@ class DownwardSweep
         }
     }
 
+#ifdef CANOPY_ENABLE_PROFILING
+    // The dense remap's per-reason fallback pair counts, the value type of
+    // its one breakdown reduction.
+    struct FallbackBreakdown
+    {
+        long long dropped = 0;
+        long long range_guard = 0;
+        long long count_cap = 0;
+
+        KOKKOS_INLINE_FUNCTION
+        FallbackBreakdown& operator+=( const FallbackBreakdown& o )
+        {
+            dropped += o.dropped;
+            range_guard += o.range_guard;
+            count_cap += o.count_cap;
+            return *this;
+        }
+    };
+#endif
+
     // Stage 4b's gather: table(:, :, op_idx) = cache(:, :, src_col(op_idx)),
     // one element per index with t fastest, matching LayoutLeft. A functor
     // rather than a lambda so one definition serves the host cache and its
@@ -2917,39 +2937,35 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
 
 #ifdef CANOPY_ENABLE_PROFILING
         // THE PER-REASON FALLBACK BREAKDOWN, as in the hash-map remap above:
-        // one scalar reduction over targets per reason. The depth test comes
-        // first, with the bounds the fallback-table assembly uses; a pair's
-        // slot is -1 exactly when the range guards refused it.
-        enum : int { FB_DROPPED, FB_RANGE_GUARD, FB_COUNT_CAP, FB_REASONS };
-        long long fb_counts[FB_REASONS];
-        for ( int reason = 0; reason < FB_REASONS; ++reason )
-        {
-            long long n = 0;
-            Kokkos::parallel_reduce(
-                "ilist_s3_remap_breakdown",
-                Kokkos::RangePolicy<execution_space>( 0, n_entries ),
-                KOKKOS_LAMBDA( const int ei, long long& update ) {
-                    const int d = d_entry_depth( ei );
-                    const bool dropped = ( d < 0 || d > max_depth );
-                    if ( dropped != ( reason == FB_DROPPED ) )
-                        return;
-                    const int pend = d_entry_offset( ei + 1 );
-                    for ( int p = d_entry_offset( ei ); p < pend; ++p )
-                    {
-                        if ( d_pair_op_idx( p ) >= 0 )
-                            continue;
-                        if ( reason == FB_DROPPED ||
-                             ( pair_slot( p ) < 0 ) ==
-                                 ( reason == FB_RANGE_GUARD ) )
-                            ++update;
-                    }
-                },
-                n );
-            fb_counts[reason] = n;
-        }
-        _m2l_fallback_pairs_depth_dropped = fb_counts[FB_DROPPED];
-        _m2l_fallback_pairs_range_guard = fb_counts[FB_RANGE_GUARD];
-        _m2l_fallback_pairs_count_cap = fb_counts[FB_COUNT_CAP];
+        // one reduction over targets of all three counts, each fallback pair
+        // under exactly one reason. The depth test comes first, with the
+        // bounds the fallback-table assembly uses; a pair's slot is -1
+        // exactly when the range guards refused it. A RangePolicy reduction
+        // of one struct, not a TeamPolicy one with combined reducers.
+        FallbackBreakdown fb;
+        Kokkos::parallel_reduce(
+            "ilist_s3_remap_breakdown",
+            Kokkos::RangePolicy<execution_space>( 0, n_entries ),
+            KOKKOS_LAMBDA( const int ei, FallbackBreakdown& update ) {
+                const int d = d_entry_depth( ei );
+                const bool dropped = ( d < 0 || d > max_depth );
+                const int pend = d_entry_offset( ei + 1 );
+                for ( int p = d_entry_offset( ei ); p < pend; ++p )
+                {
+                    if ( d_pair_op_idx( p ) >= 0 )
+                        continue;
+                    if ( dropped )
+                        ++update.dropped;
+                    else if ( pair_slot( p ) < 0 )
+                        ++update.range_guard;
+                    else
+                        ++update.count_cap;
+                }
+            },
+            fb );
+        _m2l_fallback_pairs_depth_dropped = fb.dropped;
+        _m2l_fallback_pairs_range_guard = fb.range_guard;
+        _m2l_fallback_pairs_count_cap = fb.count_cap;
 #endif
 
         // Return every slot this build claimed to the empty sentinel.
