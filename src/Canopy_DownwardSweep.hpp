@@ -880,10 +880,10 @@ class DownwardSweep
     // indexed by (level, dd, ii, jj, kk) with the level and dd axes present
     // only where the basis keeps them (key_needs_level, key_needs_dd): 3.0 M
     // slots for CartesianTaylorBasis at max_depth 10, 3.6 M for
-    // LaplaceKernel. INT_MAX means empty. During the classify a slot holds
-    // the smallest pair index that saw it; from the remap's first kernel
-    // until its reset kernel, the key's global op index (or -1); the reset
-    // returns every claimed slot to INT_MAX. Allocated on the first dense
+    // LaplaceKernel. INT_MAX means empty. From the classify until the
+    // remap's "ilist_s3_reset_slots" kernel a claimed slot holds the smallest
+    // pair index that saw it, the key's first occurrence; the reset returns
+    // every claimed slot to INT_MAX. Allocated on the first dense
     // build and kept, so a build touches only its own keys' slots.
     // _s3_slot_table_dirty is true from before the classify until after the
     // reset, so a build interrupted by an exception has its table refilled
@@ -2828,7 +2828,10 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
         CANOPY_SCOPED_TIMER_DETAILED( Canopy::Profiling::TIMER_ILIST_S3_MERGE );
         // The pairs that hold their slot are the first occurrences; the scan
         // writes their slots in increasing pair index, which is
-        // first-occurrence order.
+        // first-occurrence order, and gives each first occurrence its key's
+        // column (-1 past the cap). It writes only distinct and
+        // d_pair_op_idx, which it never reads.
+        const int op_cap = effective_op_cap;
         Kokkos::parallel_scan(
             "ilist_s3_compact",
             Kokkos::RangePolicy<execution_space>( 0, total_pairs ),
@@ -2837,7 +2840,10 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
                 if ( s >= 0 && table( s ) == p )
                 {
                     if ( final )
+                    {
                         distinct( update ) = s;
+                        d_pair_op_idx( p ) = ( update < op_cap ) ? update : -1;
+                    }
                     ++update;
                 }
             },
@@ -2892,20 +2898,21 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
         {
         CANOPY_SCOPED_TIMER_DETAILED(
             Canopy::Profiling::TIMER_ILIST_S3_REMAP_KERNELS );
-        const int op_cap = effective_op_cap;
-        Kokkos::parallel_for(
-            "ilist_s3_remap_slots",
-            Kokkos::RangePolicy<execution_space>( 0, n_distinct ),
-            KOKKOS_LAMBDA( const int i ) {
-                table( distinct( i ) ) = ( i < op_cap ) ? i : -1;
-            } );
-
+        // Every other pair copies its key's first occurrence p0, whose entry
+        // the compaction scan wrote and no thread here writes.
         Kokkos::parallel_for(
             "ilist_s3_remap_pairs",
             Kokkos::RangePolicy<execution_space>( 0, total_pairs ),
             KOKKOS_LAMBDA( const int p ) {
                 const int s = pair_slot( p );
-                d_pair_op_idx( p ) = ( s >= 0 ) ? table( s ) : -1;
+                if ( s < 0 )
+                {
+                    d_pair_op_idx( p ) = -1;
+                    return;
+                }
+                const int p0 = table( s );
+                if ( p0 != p )
+                    d_pair_op_idx( p ) = d_pair_op_idx( p0 );
             } );
 
 #ifdef CANOPY_ENABLE_PROFILING
