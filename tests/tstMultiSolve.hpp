@@ -2590,6 +2590,157 @@ TEST( MultiSolve, P2POccupancyCompaction )
 }
 
 //---------------------------------------------------------------------------//
+// sortKeyTableCache: sort_particles_by_leaf reuses its sorted cell-key table
+// while the cell keys are unchanged and rebuilds it when one changes. One
+// partitioner sorts twice on an unchanged tree, then once after a build on
+// moved particles that changes the cell keys. After each call the leaf
+// offsets and per-particle cell indices equal those of a fresh partitioner
+// and builder on a copy of the same particles.
+//---------------------------------------------------------------------------//
+TEST( MultiSolve, sortKeyTableCache )
+{
+    using DataTypes = Cabana::MemberTypes<double[3], double[1], int>;
+    using AoSoA_t = Cabana::AoSoA<DataTypes, TEST_MEMSPACE>;
+    using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
+    using Builder_t = TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE>;
+    using Partitioner_t = TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE>;
+
+    int rank, nprocs;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+    constexpr int npp = 400;
+
+    Canopy::FmmConfig cfg;
+    cfg.ncrit = 16;
+    cfg.max_depth = 8;
+    cfg.xmin_tol = cfg.xmax_tol = cfg.ymin_tol = cfg.ymax_tol =
+        cfg.zmin_tol = cfg.zmax_tol = 0.1;
+    cfg.replication_depth = 2;
+    auto make_builder = [&]()
+    {
+        return Builder_t( MPI_COMM_WORLD, cfg.ncrit, cfg.max_depth,
+                          std::array<double, 6>{ cfg.xmin_tol, cfg.xmax_tol,
+                                                 cfg.ymin_tol, cfg.ymax_tol,
+                                                 cfg.zmin_tol, cfg.zmax_tol },
+                          cfg.ncrit_tol, cfg.quantize_root_half_width,
+                          cfg.tree_balance_max_level_delta,
+                          cfg.complete_octants );
+    };
+
+    AoSoA_ht h( "sort_cache_h", npp );
+    {
+        auto hp = Cabana::slice<0>( h );
+        auto hq = Cabana::slice<1>( h );
+        auto hid = Cabana::slice<2>( h );
+        std::mt19937 gen( 5151 + 7919 * rank );
+        std::uniform_real_distribution<double> u( 0.2, 0.45 );
+        for ( int i = 0; i < npp; ++i )
+        {
+            for ( int d = 0; d < 3; ++d )
+                hp( i, d ) = u( gen );
+            hq( i, 0 ) = 1.0;
+            hid( i ) = rank * npp + i;
+        }
+    }
+    AoSoA_t particles( "sort_cache", npp );
+    Cabana::deep_copy( particles, h );
+
+    Builder_t builder = make_builder();
+    Partitioner_t part( MPI_COMM_WORLD, cfg.replication_depth );
+    builder.build( Cabana::slice<0>( particles ), npp );
+
+    auto to_host = []( const Kokkos::View<int*, TEST_MEMSPACE>& v )
+    {
+        auto vh = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), v );
+        return std::vector<int>( vh.data(), vh.data() + vh.extent( 0 ) );
+    };
+
+    // Sorts with `part`, compares with a fresh builder and partitioner on a
+    // copy of the particles taken before the sort; returns the mismatch count.
+    auto sort_and_compare = [&]()
+    {
+        AoSoA_t ref( "sort_cache_ref", npp );
+        Cabana::deep_copy( ref, particles );
+        part.sort_particles_by_leaf( builder, particles );
+
+        Builder_t ref_builder = make_builder();
+        ref_builder.build( Cabana::slice<0>( ref ), npp );
+        Partitioner_t ref_part( MPI_COMM_WORLD, cfg.replication_depth );
+        ref_part.sort_particles_by_leaf( ref_builder, ref );
+
+        long long mismatch = 0;
+        const auto& c = builder.cells();
+        const auto& rc = ref_builder.cells();
+        if ( c.size() != rc.size() )
+            ++mismatch;
+        else
+            for ( std::size_t i = 0; i < c.size(); ++i )
+                if ( c[i].key != rc[i].key )
+                    ++mismatch;
+        if ( to_host( part.leaf_particle_offsets() ) !=
+             to_host( ref_part.leaf_particle_offsets() ) )
+            ++mismatch;
+        if ( to_host( part.particle_leaf_cell_idx() ) !=
+             to_host( ref_part.particle_leaf_cell_idx() ) )
+            ++mismatch;
+        MPI_Allreduce( MPI_IN_PLACE, &mismatch, 1, MPI_LONG_LONG, MPI_SUM,
+                       MPI_COMM_WORLD );
+        return mismatch;
+    };
+
+    const long long m1 = sort_and_compare();
+    const int builds1 = part.sorted_key_table_builds();
+    const long long m2 = sort_and_compare();
+    const int builds2 = part.sorted_key_table_builds();
+
+    // Move every fourth particle towards the low corner and rebuild.
+    std::vector<MortonKey> keys_before;
+    for ( const auto& c : builder.cells() )
+        keys_before.push_back( c.key );
+    Cabana::deep_copy( h, particles );
+    {
+        auto hp = Cabana::slice<0>( h );
+        for ( int i = 0; i < npp; i += 4 )
+            for ( int d = 0; d < 3; ++d )
+                hp( i, d ) = 0.2 + 0.5 * ( hp( i, d ) - 0.2 );
+    }
+    Cabana::deep_copy( particles, h );
+    builder.build( Cabana::slice<0>( particles ), npp );
+    int keys_changed = 0;
+    {
+        const auto& c = builder.cells();
+        if ( c.size() != keys_before.size() )
+            keys_changed = 1;
+        else
+            for ( std::size_t i = 0; i < c.size(); ++i )
+                if ( c[i].key != keys_before[i] )
+                    keys_changed = 1;
+    }
+    MPI_Allreduce( MPI_IN_PLACE, &keys_changed, 1, MPI_INT, MPI_MAX,
+                   MPI_COMM_WORLD );
+    ASSERT_EQ( keys_changed, 1 ) << "moving particles changed no cell key";
+
+    const long long m3 = sort_and_compare();
+    const int builds3 = part.sorted_key_table_builds();
+
+    EXPECT_EQ( m1, 0 );
+    EXPECT_EQ( m2, 0 );
+    EXPECT_EQ( m3, 0 );
+    EXPECT_EQ( builds1, 1 );
+    EXPECT_EQ( builds2, 1 ) << "unchanged keys rebuilt the table";
+    EXPECT_EQ( builds3, 2 ) << "changed keys did not rebuild the table";
+    if ( rank == 0 )
+    {
+        std::printf( "[sortKeyTableCache] nprocs %d builds after call 1/2/3 "
+                     "(unchanged, unchanged, keys changed) %d %d %d "
+                     "keys_changed %d mismatch %lld %lld %lld\n",
+                     nprocs, builds1, builds2, builds3, keys_changed, m1, m2,
+                     m3 );
+        std::fflush( stdout );
+    }
+}
+
+//---------------------------------------------------------------------------//
 // Test 5: Key-refusal fallback — exercise the per-pair m2l_translate path.
 //
 // The batched-GEMM M2L pipeline gives each (target, source) pair a
