@@ -1944,6 +1944,303 @@ TEST( DownwardSweepCaching, denseKeyClassifyCartesianTaylor )
 }
 
 //---------------------------------------------------------------------------//
+// DownwardSweepCaching.csrMatchesPlan: stage 5's CSRs, shared depth offsets
+// and per-depth fallback table equal, element for element, a reference built
+// on the host from the plan's interaction lists, the cells and
+// m2l_realized_keys(). Kept targets are those found in key_to_cell_idx(),
+// shared ones on rank 0 only, in (depth, target_idx) order and partitioned
+// into non-shared and shared; sources in plan order; a pair's op_idx is its
+// canonical key's column in m2l_realized_keys(), or -1 when the range guards
+// refuse it or the key has no column. Fallback pairs (op_idx < 0) whose
+// target depth is in [0, max_depth] fill the fallback table by target depth,
+// targets in that order and each target's pairs in plan order. Checked for
+// both set_dense_key_classify settings, at the default count cap and under
+// the cap the denseKeyClassify tests use, for LaplaceKernel and
+// CartesianTaylorBasis. The comparator must also reject the reference with
+// two pairs of one row swapped.
+//---------------------------------------------------------------------------//
+
+namespace DownwardSweepTest
+{
+struct HostInteractionList
+{
+    std::vector<int> ns_targets, ns_offsets, ns_sources, ns_op_idx;
+    std::vector<int> sh_targets, sh_offsets, sh_sources, sh_op_idx;
+    std::vector<int> sh_depth_offsets;
+    std::vector<int> fallback_targets, fallback_sources;
+    std::vector<int> fallback_offsets;
+};
+
+template <class DS>
+HostInteractionList hostInteractionList( const DS& sweep )
+{
+    const auto il = sweep.m2l_interaction_list();
+    auto to_vec = []( const auto& v )
+    {
+        auto h = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), v );
+        return std::vector<int>( h.data(), h.data() + h.extent( 0 ) );
+    };
+    HostInteractionList out;
+    out.ns_targets = to_vec( il.ns_targets );
+    out.ns_offsets = to_vec( il.ns_offsets );
+    out.ns_sources = to_vec( il.ns_sources );
+    out.ns_op_idx = to_vec( il.ns_op_idx );
+    out.sh_targets = to_vec( il.sh_targets );
+    out.sh_offsets = to_vec( il.sh_offsets );
+    out.sh_sources = to_vec( il.sh_sources );
+    out.sh_op_idx = to_vec( il.sh_op_idx );
+    out.sh_depth_offsets = il.sh_depth_offsets;
+    out.fallback_targets = to_vec( il.fallback_targets );
+    out.fallback_sources = to_vec( il.fallback_sources );
+    out.fallback_offsets = il.fallback_offsets;
+    return out;
+}
+
+// The reference list of the sweep's last build, from the plan.
+template <class Fixture>
+HostInteractionList expectedInteractionList( const Fixture& fix )
+{
+    using KernelT = typename Fixture::kernel;
+    using DS = std::decay_t<decltype( fix.downward )>;
+    using Key = typename DS::m2l_key_type;
+    // DownwardSweep::M2L_KEY_OFFSET_MAX.
+    constexpr int key_offset_max = 32;
+    constexpr int key_dd_max = KernelT::m2l_key_dd_max;
+
+    int rank = 0;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    const int max_depth = fix.upward.max_depth();
+    const auto& key_to_idx = fix.upward.key_to_cell_idx();
+    const auto h_cells = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace(), fix.upward.device_cells() );
+
+    std::map<std::array<int, 5>, int> column;
+    const auto& realized = fix.downward.m2l_realized_keys();
+    for ( std::size_t i = 0; i < realized.size(); i++ )
+    {
+        const auto& k = realized[i];
+        column.emplace( std::array<int, 5>{ k.max_d, k.dd, k.ii, k.jj, k.kk },
+                        static_cast<int>( i ) );
+    }
+
+    auto op_idx_of = [&]( MortonKey t_key, MortonKey s_key )
+    {
+        int d_t, ix_t, iy_t, iz_t, d_s, ix_s, iy_s, iz_s;
+        decode_morton( t_key, d_t, ix_t, iy_t, iz_t );
+        decode_morton( s_key, d_s, ix_s, iy_s, iz_s );
+        const int max_d = std::max( d_t, d_s );
+        const int dd = d_s - d_t;
+        auto offset = [&]( int i_s, int i_t )
+        {
+            const long long s = ( 2LL * i_s + 1 - ( 1LL << d_s ) )
+                                * ( 1LL << ( max_d - d_s ) );
+            const long long t = ( 2LL * i_t + 1 - ( 1LL << d_t ) )
+                                * ( 1LL << ( max_d - d_t ) );
+            return s - t;
+        };
+        const long long ii = offset( ix_s, ix_t );
+        const long long jj = offset( iy_s, iy_t );
+        const long long kk = offset( iz_s, iz_t );
+        if ( max_d < 0 || max_d > max_depth || std::abs( dd ) > key_dd_max ||
+             std::llabs( ii ) > key_offset_max ||
+             std::llabs( jj ) > key_offset_max ||
+             std::llabs( kk ) > key_offset_max )
+            return -1;
+        const Key key = KernelT::canonicalize_key(
+            Key{ max_d, dd, static_cast<int>( ii ), static_cast<int>( jj ),
+                 static_cast<int>( kk ) } );
+        const auto it =
+            column.find( std::array<int, 5>{ key.max_d, key.dd, key.ii,
+                                             key.jj, key.kk } );
+        return it == column.end() ? -1 : it->second;
+    };
+
+    struct Target
+    {
+        int depth;
+        int idx;
+        MortonKey key;
+        bool shared;
+        const std::vector<std::pair<MortonKey, int>>* sources;
+    };
+    std::vector<Target> targets;
+    for ( const auto& [t_key, sources] :
+          fix.comm_plan.m2l_plan().interaction_lists )
+    {
+        const auto it = key_to_idx.find( t_key );
+        if ( it == key_to_idx.end() )
+            continue;
+        const auto& cell = h_cells( it->second );
+        const bool shared = cell.owner_rank == OWNER_SHARED;
+        if ( shared && rank != 0 )
+            continue;
+        targets.push_back(
+            Target{ cell.depth, it->second, t_key, shared, &sources } );
+    }
+    std::sort( targets.begin(), targets.end(),
+               []( const Target& a, const Target& b )
+               {
+                   return a.depth != b.depth ? a.depth < b.depth
+                                             : a.idx < b.idx;
+               } );
+
+    HostInteractionList out;
+    out.ns_offsets.push_back( 0 );
+    out.sh_offsets.push_back( 0 );
+    out.sh_depth_offsets.assign( max_depth + 2, 0 );
+    std::vector<std::vector<std::pair<int, int>>> fallback_by_depth(
+        max_depth + 1 );
+    for ( const auto& t : targets )
+    {
+        auto& tgt = t.shared ? out.sh_targets : out.ns_targets;
+        auto& off = t.shared ? out.sh_offsets : out.ns_offsets;
+        auto& src = t.shared ? out.sh_sources : out.ns_sources;
+        auto& op = t.shared ? out.sh_op_idx : out.ns_op_idx;
+        tgt.push_back( t.idx );
+        for ( const auto& [s_key, s_idx] : *t.sources )
+        {
+            const int o = op_idx_of( t.key, s_key );
+            src.push_back( s_idx );
+            op.push_back( o );
+            if ( o < 0 && t.depth >= 0 && t.depth <= max_depth )
+                fallback_by_depth[t.depth].emplace_back( t.idx, s_idx );
+        }
+        off.push_back( static_cast<int>( src.size() ) );
+        if ( t.shared )
+            for ( int d = t.depth + 1; d <= max_depth + 1; d++ )
+                out.sh_depth_offsets[d]++;
+    }
+    out.fallback_offsets.assign( max_depth + 2, 0 );
+    for ( int d = 0; d <= max_depth; d++ )
+    {
+        for ( const auto& [t, s] : fallback_by_depth[d] )
+        {
+            out.fallback_targets.push_back( t );
+            out.fallback_sources.push_back( s );
+        }
+        out.fallback_offsets[d + 1] =
+            static_cast<int>( out.fallback_targets.size() );
+    }
+    return out;
+}
+
+// Number of arrays of the two lists that differ; with report, each is
+// printed. Row lengths are compared first (R3 of tasks/optimizations1.md):
+// equal offsets with differing sources mean an ordering defect.
+inline int countInteractionListDiffs( const HostInteractionList& a,
+                                      const HostInteractionList& b,
+                                      const std::string& stage, bool report )
+{
+    int n_diff = 0;
+    auto cmp = [&]( const std::vector<int>& x, const std::vector<int>& y,
+                    const char* what )
+    {
+        if ( x == y )
+            return;
+        ++n_diff;
+        if ( !report )
+            return;
+        std::size_t first = 0;
+        while ( first < x.size() && first < y.size() && x[first] == y[first] )
+            ++first;
+        ADD_FAILURE() << stage << ": " << what << " differ (sizes "
+                      << x.size() << " and " << y.size()
+                      << ", first difference at " << first << ")";
+    };
+    cmp( a.ns_targets, b.ns_targets, "nonshared targets" );
+    cmp( a.ns_offsets, b.ns_offsets, "nonshared offsets" );
+    cmp( a.ns_sources, b.ns_sources, "nonshared sources" );
+    cmp( a.ns_op_idx, b.ns_op_idx, "nonshared op_idx" );
+    cmp( a.sh_targets, b.sh_targets, "shared targets" );
+    cmp( a.sh_offsets, b.sh_offsets, "shared offsets" );
+    cmp( a.sh_sources, b.sh_sources, "shared sources" );
+    cmp( a.sh_op_idx, b.sh_op_idx, "shared op_idx" );
+    cmp( a.sh_depth_offsets, b.sh_depth_offsets, "shared depth offsets" );
+    cmp( a.fallback_targets, b.fallback_targets, "fallback targets" );
+    cmp( a.fallback_sources, b.fallback_sources, "fallback sources" );
+    cmp( a.fallback_offsets, b.fallback_offsets, "fallback offsets" );
+    return n_diff;
+}
+
+template <class TEST_MS, class TEST_ES, class KernelT>
+void testCsrMatchesPlan( double softening, const char* basis )
+{
+    CachingFixture<TEST_MS, TEST_ES, KernelT> fix( softening );
+    auto& sweep = fix.downward;
+    int rank = 0;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+
+    auto build_and_compare = [&]( bool dense, const char* cap )
+    {
+        const std::string stage = std::string( basis ) + ", " +
+                                  ( dense ? "dense" : "hash-map" ) +
+                                  " classify, " + cap;
+        sweep.set_dense_key_classify( dense );
+        sweep.invalidate_interaction_list();
+        sweep.build_interaction_list_device( fix.comm_plan );
+        const auto actual = hostInteractionList( sweep );
+        const auto expected = expectedInteractionList( fix );
+        EXPECT_EQ( countInteractionListDiffs( actual, expected, stage, true ),
+                   0 );
+
+        // The reference with two pairs of one row swapped (source and op_idx
+        // together, an ordering defect) must be rejected.
+        auto swapped = expected;
+        bool found = false;
+        auto swap_in = [&]( const std::vector<int>& off,
+                            std::vector<int>& src, std::vector<int>& op )
+        {
+            for ( std::size_t r = 0; !found && r + 1 < off.size(); r++ )
+                if ( off[r + 1] - off[r] >= 2 )
+                {
+                    std::swap( src[off[r]], src[off[r] + 1] );
+                    std::swap( op[off[r]], op[off[r] + 1] );
+                    found = true;
+                }
+        };
+        swap_in( swapped.ns_offsets, swapped.ns_sources, swapped.ns_op_idx );
+        swap_in( swapped.sh_offsets, swapped.sh_sources, swapped.sh_op_idx );
+        ASSERT_TRUE( found ) << stage << ": no row with two pairs";
+        const int swapped_diffs =
+            countInteractionListDiffs( actual, swapped, stage, false );
+        EXPECT_GT( swapped_diffs, 0 ) << stage;
+
+        std::printf( "[csr-matches-plan] rank %d %s: ns_targets=%zu "
+                     "ns_pairs=%zu sh_targets=%zu sh_pairs=%zu "
+                     "fallback=%zu keys=%zu swapped_diffs=%d\n",
+                     rank, stage.c_str(), expected.ns_targets.size(),
+                     expected.ns_sources.size(), expected.sh_targets.size(),
+                     expected.sh_sources.size(),
+                     expected.fallback_targets.size(),
+                     sweep.m2l_realized_keys().size(), swapped_diffs );
+        std::fflush( stdout );
+    };
+
+    build_and_compare( true, "default cap" );
+    build_and_compare( false, "default cap" );
+    const int n_keys = sweep.m2l_n_unique_ops();
+    ASSERT_GT( n_keys, 0 );
+    const int small_cap = std::max( 1, n_keys / 2 );
+    sweep.set_m2l_op_count_cap( small_cap );
+    build_and_compare( true, "count cap" );
+    EXPECT_GT( sweep.total_fallback_pair_count(), 0 );
+    build_and_compare( false, "count cap" );
+    EXPECT_GT( sweep.total_fallback_pair_count(), 0 );
+}
+} // namespace DownwardSweepTest
+
+TEST( DownwardSweepCaching, csrMatchesPlan )
+{
+    DownwardSweepTest::testCsrMatchesPlan<TEST_MEMSPACE, TEST_EXECSPACE,
+                                          DownwardSweepTest::Kernel>(
+        0.0, "LaplaceKernel" );
+    // The softening of the denseKeyClassifyCartesianTaylor test.
+    DownwardSweepTest::testCsrMatchesPlan<
+        TEST_MEMSPACE, TEST_EXECSPACE, CartesianTaylorBasis<double, 3>>(
+        1.0e-3, "CartesianTaylorBasis" );
+}
+
+//---------------------------------------------------------------------------//
 
 namespace DownwardSweepTest
 {
