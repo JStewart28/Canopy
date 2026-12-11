@@ -2874,7 +2874,7 @@ TEST( MultiSolve, sharedOccupancy )
         occ_before[c.key] = c.global_count > 0 ? 1 : 0;
 
     // Reflect every eighth particle through the centre of the cloud. setup()
-    // migrated the particles, so the local count is no longer npp.
+    // migrated the particles, so the local count can differ from npp.
     h.resize( particles.size() );
     Cabana::deep_copy( h, particles );
     {
