@@ -213,6 +213,10 @@ class TreePartitioner
         return _particle_leaf_cell_idx;
     }
 
+    // Number of times sort_particles_by_leaf has built its sorted cell-key
+    // table (diagnostic; a call on unchanged cell keys reuses the table).
+    int sorted_key_table_builds() const { return _sorted_key_table_builds; }
+
   private:
     // MPI
     MPI_Comm _comm;
@@ -244,6 +248,15 @@ class TreePartitioner
     // Sort outputs (valid after sort_particles_by_leaf)
     Kokkos::View<int*, memory_space> _leaf_particle_offsets;
     Kokkos::View<int*, memory_space> _particle_leaf_cell_idx;
+
+    // sort_particles_by_leaf's lookup table, in memory_space: the cell keys in
+    // ascending order and each one's index into cells. _sorted_cell_keys_source
+    // holds the cells[i].key (cell order) the table was built from; the table
+    // is rebuilt only when those keys differ from the current cells' keys.
+    Kokkos::View<MortonKey*, memory_space> _sorted_cell_keys;
+    Kokkos::View<int*, memory_space> _sorted_cell_idx;
+    std::vector<MortonKey> _sorted_cell_keys_source;
+    int _sorted_key_table_builds = 0;
 
     // Persistent, grow-only staging buffers for the coalesced particle
     // migration in migrate_particles(). One stable registered device region
@@ -1293,8 +1306,9 @@ void TreePartitioner<MemorySpace, ExecutionSpace>::sort_particles_by_leaf(
     // counters (same pattern as LaplaceKernel M2M/L2L), NOT BinSort's pattern.
     //
     // Steps (all parallel):
-    //   1. Build sorted (key,cell_idx) lookup on host once (num_cells small),
-    //      deep_copy to device. Binary search per particle → cell_of_d.
+    //   1. Sorted (key,cell_idx) lookup, built on host and copied to device
+    //      only when the cell keys changed since the last build. Binary search
+    //      per particle → cell_of_d.
     //   2. Atomic per-cell count → cell_counts_d; exclusive scan → offsets_d.
     //   3. Atomic scatter into perm using offsets_d + per-cell running counter.
     //   4. Fill _particle_leaf_cell_idx on device from offsets_d.
@@ -1302,15 +1316,28 @@ void TreePartitioner<MemorySpace, ExecutionSpace>::sort_particles_by_leaf(
     // downstream consumers (P2P leaf iteration, P2M sums) only need the
     // [offsets(c), offsets(c+1)) grouping, not a specific within-cell order.
 
-    Kokkos::View<MortonKey*, memory_space> sorted_keys_d(
-        Kokkos::view_alloc( Kokkos::WithoutInitializing, "sorted_cell_keys" ),
-        static_cast<size_t>( num_cells ) );
-    Kokkos::View<int*, memory_space> sorted_cell_idx_d(
-        Kokkos::view_alloc( Kokkos::WithoutInitializing, "sorted_cell_idx" ),
-        static_cast<size_t>( num_cells ) );
+    bool keys_changed =
+        _sorted_cell_keys_source.size() != static_cast<size_t>( num_cells );
+    for ( int i = 0; i < num_cells && !keys_changed; i++ )
+        keys_changed = cells[i].key != _sorted_cell_keys_source[i];
+    if ( keys_changed )
     {
-        auto sk_h = Kokkos::create_mirror_view( sorted_keys_d );
-        auto sci_h = Kokkos::create_mirror_view( sorted_cell_idx_d );
+        _sorted_cell_keys_source.resize( num_cells );
+        for ( int i = 0; i < num_cells; i++ )
+            _sorted_cell_keys_source[i] = cells[i].key;
+        if ( _sorted_cell_keys.extent( 0 ) != static_cast<size_t>( num_cells ) )
+        {
+            _sorted_cell_keys = Kokkos::View<MortonKey*, memory_space>(
+                Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                                    "sorted_cell_keys" ),
+                static_cast<size_t>( num_cells ) );
+            _sorted_cell_idx = Kokkos::View<int*, memory_space>(
+                Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                                    "sorted_cell_idx" ),
+                static_cast<size_t>( num_cells ) );
+        }
+        auto sk_h = Kokkos::create_mirror_view( _sorted_cell_keys );
+        auto sci_h = Kokkos::create_mirror_view( _sorted_cell_idx );
         std::vector<std::pair<MortonKey, int>> pairs( num_cells );
         for ( int i = 0; i < num_cells; i++ )
             pairs[i] = { cells[i].key, i };
@@ -1324,8 +1351,9 @@ void TreePartitioner<MemorySpace, ExecutionSpace>::sort_particles_by_leaf(
             sk_h( i ) = pairs[i].first;
             sci_h( i ) = pairs[i].second;
         }
-        Kokkos::deep_copy( sorted_keys_d, sk_h );
-        Kokkos::deep_copy( sorted_cell_idx_d, sci_h );
+        Kokkos::deep_copy( _sorted_cell_keys, sk_h );
+        Kokkos::deep_copy( _sorted_cell_idx, sci_h );
+        ++_sorted_key_table_builds;
     }
 
     auto particle_keys = tree_builder.particle_keys();
@@ -1339,8 +1367,8 @@ void TreePartitioner<MemorySpace, ExecutionSpace>::sort_particles_by_leaf(
         Kokkos::view_alloc( Kokkos::WithoutInitializing, "cell_of" ),
         static_cast<size_t>( N ) );
     {
-        auto sk = sorted_keys_d;
-        auto sci = sorted_cell_idx_d;
+        auto sk = _sorted_cell_keys;
+        auto sci = _sorted_cell_idx;
         auto co = cell_of_d;
         auto pk = particle_keys;
         const int nc = num_cells;

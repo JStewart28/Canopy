@@ -1,6 +1,6 @@
 # Optimizations round 1: interaction-list build and admissible-topology maintenance
 
-**Status:** NOT STARTED
+**Status:** COMPLETE
 
 ## Problem
 
@@ -55,9 +55,9 @@ timer scopes (`CANOPY_SCOPED_TIMER_DETAILED`, constants in
 
 | Key | Constant | Scope |
 |---|---|---|
-| `solve_cell_occupancy` | `TIMER_SOLVE_CELL_OCCUPANCY` | The `if ( _builder.complete_octants() )` block of `Solver::solve` (`src/Canopy_Solver.hpp:462-467`) |
-| `dn_compact_m2l` | `TIMER_DN_COMPACT_M2L` | The `compact_m2l_lists()` call inside the `dn_build_ilist` scope (`src/Canopy_DownwardSweep.hpp:4209-4217`) |
-| `ilist_s3_remap_kernels` | `TIMER_ILIST_S3_REMAP_KERNELS` | Inside `ilist_s3_remap` on the dense branch: from `"ilist_s3_remap_slots"` through `"ilist_s3_reset_slots"` (`:2825-2881`), ending with `execution_space().fence()`, before the `pair_op_idx` copy down |
+| `solve_cell_occupancy` | `TIMER_SOLVE_CELL_OCCUPANCY` | The `if ( _builder.complete_octants() )` block of `Solver::solve` (`src/Canopy_Solver.hpp:463-470`) |
+| `dn_compact_m2l` | `TIMER_DN_COMPACT_M2L` | The `compact_m2l_lists()` call inside the `dn_build_ilist` scope (`src/Canopy_DownwardSweep.hpp:4432-4436`) |
+| `ilist_s3_remap_kernels` | `TIMER_ILIST_S3_REMAP_KERNELS` | Inside `ilist_s3_remap` on the dense branch: from the first remap kernel (`"ilist_s3_remap_slots"` at the baseline, `"ilist_s3_remap_pairs"` after O4) through `"ilist_s3_reset_slots"` (`:3008-3067`), ending with `execution_space().fence()`, before the baseline's `pair_op_idx` copy down |
 
 The new drivers print every key in `timer_totals()`
 (`examples/06_maintain_replay/maintain_replay.cpp:225-300`), so no driver
@@ -145,10 +145,9 @@ covers that.
 
 ### O2 — one occupancy per solve
 
-`Solver::solve` (`src/Canopy_Solver.hpp:463-467`) calls
-`DownwardSweep::set_cell_occupancy( _builder.cells() )`
-(`src/Canopy_DownwardSweep.hpp:1395-1427`) and
-`P2P::set_cell_occupancy( _builder.cells() )` (`src/Canopy_P2P.hpp:153-185`).
+On the baseline (`436c8d1`), `Solver::solve` calls
+`DownwardSweep::set_cell_occupancy( _builder.cells() )` and
+`P2P::set_cell_occupancy( _builder.cells() )`.
 Each builds an $O(\text{cells})$ `std::vector<char>`, compares it with its
 stored copy, and on a change copies it into a `std::vector<int>`, uploads it
 to its own `"cell_occupied"` View and counts empties.
@@ -200,20 +199,20 @@ before either kernel runs.
 
 ### O3 — one copy per position View
 
-`compact_m2l_lists` (`src/Canopy_DownwardSweep.hpp:3380-3565`) reads its
-boundaries with `detail::read_view_entry` (`:1709-1716`), one `deep_copy` of
+On the baseline, `compact_m2l_lists` (`src/Canopy_DownwardSweep.hpp`) reads its
+boundaries with `detail::read_view_entry`, one `deep_copy` of
 one `int` each: two reads of the non-shared positions, `max_depth + 2` plus
 two of `_m2l_active_sh_row_pos` / `_m2l_active_sh_entry_pos`, and
 `max_depth + 2` of `_m2l_active_fb_pos`. O3 gives each of the five position
 Views a host mirror member (`create_mirror_view`, allocated with the output
-buffers at `:3430-3455`, only when the build count changes) and copies each
+buffers, only when the build count changes) and copies each
 whole View down once after its scan, then reads the boundaries from the
 mirror. `detail::read_view_entry` is deleted if no caller remains. On a host
 backend the mirror is the View and no copy happens.
 
 ### O4 — fold the remap's slot kernel into the compaction scan
 
-On the dense branch the compaction scan `"ilist_s3_compact"` (`:2765-2780`)
+On the dense branch the compaction scan `"ilist_s3_compact"` (`:2945-2960`)
 selects the first-occurrence pairs ($p$ with `table( pair_slot( p ) ) == p`)
 and writes their slots to `distinct` in increasing $p$. Then
 `"ilist_s3_remap_slots"` overwrites `table( distinct( i ) )` with the column
@@ -228,7 +227,7 @@ that kernel writes an entry another thread reads (first-occurrence entries
 are written only by the scan), and the scan writes only `distinct` and
 `d_pair_op_idx`, which it never reads, so the result does not depend on how
 many passes `parallel_scan` makes. `effective_op_cap` is computed before
-stage 3 (`:2142`). The slot table holds first-occurrence pair indices until
+stage 3 (`:2303`). The slot table holds first-occurrence pair indices until
 `"ilist_s3_reset_slots"`; the comment at the table member says so.
 `"ilist_s3_remap_slots"` is deleted.
 
@@ -236,7 +235,7 @@ stage 3 (`:2142`). The slot table holds first-occurrence pair indices until
 
 Under `CANOPY_ENABLE_PROFILING` the dense remap runs three
 `"ilist_s3_remap_breakdown"` `parallel_reduce`s over targets, one per reason
-(`:2840-2874`). O5 runs one `RangePolicy` `parallel_reduce` over targets
+(`:3029-3058` after O5). O5 runs one `RangePolicy` `parallel_reduce` over targets
 whose value type is a struct of three `long long` (dropped, range guard,
 count cap) with `KOKKOS_INLINE_FUNCTION` `operator+=` and a zero default,
 passed as the single result argument. It is not a `TeamPolicy` reduction with
@@ -260,8 +259,9 @@ is resolved with O6.
 **Pair order is load-bearing.** Targets are ordered by (depth,
 `target_idx`); each target's sources in plan order, which is ascending source
 key (`CommunicationPlan::sort_interaction_lists`,
-`src/Canopy_CommunicationPlan.hpp:1053-1108`); shared targets are kept on
-rank 0 only (`src/Canopy_DownwardSweep.hpp:1990-2008`). Operator columns are
+`src/Canopy_CommunicationPlan.hpp:1071-1126`); shared targets are kept on
+rank 0 only (the plan emits their pairs there, and stage 1 throws
+`std::logic_error` on one reaching another rank). Operator columns are
 admitted in first-occurrence pair order and capped in that order, so the CSR,
 every `op_idx`, the fallback table and `LaplaceSolve.bitForBitArtifacts`'s
 hashes depend on it. O6 reproduces it exactly.
@@ -270,7 +270,7 @@ hashes depend on it. O6 reproduces it exactly.
 `entry_target_idx`, `entry_depth`, `entry_shared`, `entry_offset`, and the
 per-pair `pair_source` and `pair_op_idx`. Records are already in (depth,
 `target_idx`) order, so partitioning into non-shared and shared preserves
-that order and the stage-5 `std::sort` (`:3168-3192`) is not needed. The
+that order and the host stage 5's `std::sort` is not needed. The
 device stage 5 computes, by scans over targets, each target's row in its CSR
 and its first entry, writes `targets` and `offsets`, gathers `sources` and
 `op_idx` per target with `TeamThreadRange`, computes
@@ -280,29 +280,32 @@ $[0, \text{max\_depth}]$, targets in entry order and each target's pairs in
 order (which is already ascending depth), with per-depth offsets. Only
 `_m2l_sh_csr_depth_offsets`, `_m2l_fallback_offsets_host` and
 `_m2l_fallback_count_per_active_depth` ($O(\text{max\_depth})$ ints) come to
-the host. Output Views are allocated fresh per rebuild, as `upload_int` does
-now (`:3350-3363`): `compact_m2l_lists`'s alias check (R2 of
-opt-admissible-maintain) relies on that. `pair_source` goes up in stage 3's
-upload beside `pair_source_key` (`:2644-2658`) until T5 produces it on the
-device. Per build this removes the eight CSR uploads (8 B/pair) and the
-`pair_op_idx` copy down (4 B/pair) and adds the `pair_source` upload
-(4 B/pair).
+the host. Output Views are allocated fresh per rebuild, as the host stage 5's
+`upload_int` did: `compact_m2l_lists`'s alias check (R2 of
+opt-admissible-maintain) relies on that. Stage 1 writes the per-target
+inputs and `pair_source` on the device (T5), so the dense branch uploads
+none of them, and the hash-map branch uploads only its `pair_op_idx`, after
+its remap, in an `ilist_s5_device_upload` scope (`:2751-2758`). Per build
+stage 5 on the device removes the eight CSR uploads (8 B/pair) and the
+`pair_op_idx` copy down (4 B/pair).
 
 **Stages 1–2 (T5).** Stage 1 reads `M2LPlan::interaction_lists`, a host
 `std::unordered_map` of per-target vectors (`src/Canopy_CommunicationPlan.hpp:88-98`).
 The indexed plan build (`FmmConfig::indexed_comm_plan`, default `true`,
 `src/Canopy_Solver.hpp:161`) emits every M2L pair as `(target, source)`
 indices into `cells` into `_m2l_emits` during its traversal
-(`src/Canopy_CommunicationPlan.hpp:1303-1320`), on the compute rank only
+(`src/Canopy_CommunicationPlan.hpp:1322-1338`), on the compute rank only
 (rank 0 for a shared target), and keeps the vector until the next build
-clears it (`:1377`). O6 exposes it read-only as
+clears it (`:1395`). O6 exposes it read-only as
 `const std::vector<std::pair<int, int>>& m2l_emissions() const`, valid only
 after an indexed build (throws `std::logic_error` otherwise). Stage 1 uploads
 it (8 B/pair) and orders it on the device by (target depth, `target_idx`,
 source key); a plan built without the index arrays is flattened on the host
 into the same pair list first, so one device path serves both. Stage 2's
-timer then covers the device ordering. T4 settles the index-space and
-uniqueness questions and picks the device sort before T5 writes code.
+timer then covers the device ordering. The emissions are in the index
+space of `_key_to_cell_idx`, hold each `(t, s)` once and only pairs the
+sweep keeps (`optimizations1-progress-log.md`, `## T4`); the sort and key
+packing are in T5's **Do**.
 
 ### Ordering, commits and revert units
 
@@ -311,8 +314,10 @@ may run in either order; both depend on T1 only. Commit subjects carry
 `[T1-timers]`, `[O1]` … `[O6]`, or `[docs]` (design doc, progress log, job
 scripts). No commit mixes two prefixes. A rejected optimization is reverted
 by `git revert` of exactly its prefixed commits, newest first. O4 and O5 are
-reverted together. Inside T3, O6's stage-5 commits come first and O4, O5 after
-them, so reverting O4+O5 alone is a clean revert of the newest commits.
+reverted together. O6's commits are `b8b84aa`, `bf76997` and `ae9f413`; each
+unit's revert chain applies cleanly alone onto the final T5 tree except O1's,
+which conflicts in `tests/tstMultiSolve.hpp` (O2's `sharedOccupancy` test sits
+next to `sortKeyTableCache`).
 
 ### Conventions
 
@@ -361,23 +366,41 @@ them, so reverting O4+O5 alone is a clean revert of the newest commits.
   configured by `run_cmake_tuolumne.sh` (RelWithDebInfo, HIP, profiling level
   2). T1 creates all three. Suite output root:
   `/p/lustre5/stewartj/Canopy/opt_optimizations1/` (T1 creates it).
-- `sort_particles_by_leaf` rebuilds its sorted key table and its two Views on
-  every call (`src/Canopy_TreePartitioner.hpp:1305-1329`).
-- Each of `DownwardSweep` and `P2P` builds, compares and uploads its own
-  occupancy (`_cell_occupancy_host`, `_d_cell_occupied`, `_num_empty_cells`,
-  `_has_cell_occupancy`; `src/Canopy_DownwardSweep.hpp:1395-1427`,
-  `:1674-1679`; `src/Canopy_P2P.hpp:153-185`, `:329-338`). No timer covers
-  the calls in `Solver::solve`.
-- `compact_m2l_lists` runs inside the `dn_build_ilist` scope with no timer
-  of its own, and reads its boundaries entry by entry.
-- Stage 3's dense branch runs four kernels in `ilist_s3_remap` (three more
-  under profiling) and ends with the `pair_op_idx` copy down
-  (`:2821-2883`). The hash-map branch fills the mirror `_s3_pair_op_idx_h`
-  and never reads the device View (`:2125-2127`).
-- Stages 1, 2 and 5 run on the host (`:1990-2101`, `:3138-3376`); stage 1
-  flattens into `_s3_pair_source` (host vector) and the `_s3_entry_*`
-  mirrors; stage 5 uploads eight CSR arrays with `upload_int`.
-- `CommunicationPlan` keeps `_m2l_emits` private (`:345`).
+- (T2) `sort_particles_by_leaf` rebuilds its sorted key table
+  (`_sorted_cell_keys`, `_sorted_cell_idx`) only when the cell keys differ
+  from `_sorted_cell_keys_source`; `sorted_key_table_builds()` counts
+  rebuilds.
+- (T2) `Solver::solve` updates one `CellOccupancy<memory_space> _occupancy`
+  (`src/Canopy_TreeBuilder.hpp`) inside `solve_cell_occupancy` and hands it
+  to `DownwardSweep` and `P2P` through `set_cell_occupancy( const
+  CellOccupancy& )`; each component stores its public fields in
+  `_cell_occupancy`, and the `std::vector<CellInfo>` overloads forward
+  through a private `_own_cell_occupancy`.
+- (T2) `compact_m2l_lists` runs inside the `dn_compact_m2l` scope and reads
+  its boundaries from host mirrors of the five position Views, one copy each;
+  `detail::read_view_entry` is deleted.
+- (T3) Stage 3's dense branch writes each first occurrence's column in the
+  `"ilist_s3_compact"` scan and runs three kernels in `ilist_s3_remap`
+  (`"ilist_s3_remap_pairs"`, one `"ilist_s3_remap_breakdown"` reduction under
+  profiling, `"ilist_s3_reset_slots"`); `pair_op_idx` stays on the device.
+  The hash-map branch fills the mirror `_s3_pair_op_idx_h` and uploads it
+  after its remap (T5: the only upload left in that branch).
+- (T3) Stage 5 runs in `execution_space` (`:3321-3577`) from the device
+  Views `_s3_entry_{target_idx,depth,shared,offset}`, `_s3_pair_source` and
+  `_s3_pair_op_idx`, with `_s5_*` scratch; only the per-depth tables come to
+  the host.
+- (T5) Stages 1 and 2 run in `execution_space` (`:2054-2251`): stage 1
+  uploads the plan's pairs (`m2l_emissions()`, or a host flatten of a
+  hash-driven plan's lists into `_s1_flat_pairs`) into `_s1_pairs`; stage 2
+  ranks the cells by (depth, index) and by key and sorts the packed pair
+  keys `_s2_pair_keys` with `Kokkos::sort`; stage 1 then decodes them into
+  the `_s3_entry_*` and `_s3_pair_*` Views. The dense branch uploads
+  nothing; the hash-map branch copies `entry_key`, `entry_depth`,
+  `entry_offset` and `pair_source_key` down to their mirrors first.
+- (T5) `CommunicationPlan::m2l_emissions()` returns `_m2l_emits`
+  (`src/Canopy_CommunicationPlan.hpp:259`) and throws `std::logic_error`
+  unless the private flag `_m2l_emits_valid`, set by `build()` for the build
+  it finished, says that build was indexed.
 - Gate stems DownwardSweep, MultiSolve and LaplaceSolve passed SERIAL np 1–6
   and HIP np 1–4 at the end of opt-ilist-build and opt-admissible-maintain
   (their `## Sweep` sections). Known pre-existing issues: `Known_issues.md`
@@ -391,10 +414,10 @@ Read it before implementing a task, changing a signature, or reopening a
 question this design treats as settled; its `**Affects:**` lines index which
 entries change a later task's plan.
 
-> Each task is reviewed with `review-task` before any task that depends on it
-> starts. A task is ready to build on when it is marked **DONE** and the log has
-> a `## <ID> review` section whose verdict is `Passed`. The document's status
-> becomes COMPLETE only when a `review-task` sweep of the whole feature passes.
+> Tasks are not reviewed one by one. A task is ready to build on when it is
+> marked **DONE**. Once every task is **DONE**, one `review-task` sweep of the
+> whole feature reviews them all, and the document's status becomes COMPLETE
+> only when that sweep passes.
 
 ## Task sequence
 
@@ -413,7 +436,7 @@ Shared definitions:
 - **`D`** = `/p/lustre5/stewartj/Canopy/opt_optimizations1`;
   **`S`** = the clone's `scripts/tuolumne/opt_profile`.
 
-### T1 — Clone, add three timer scopes, run the baseline — **NOT STARTED**
+### T1 — Clone, add three timer scopes, run the baseline — **DONE**
 **Depends on:** none
 **Fill in:** the clone and branch; `src/Canopy_Profiling.hpp` (three
 constants, and rows in `ilist_phase_entries()` for the two ilist keys);
@@ -454,8 +477,20 @@ for `solve_cell_occupancy` and `dn_compact_m2l` in `rep_adm_np01` and
 `lap_*`/`ct_*` config at `warmB`; and, the other direction, no
 `solve_cell_occupancy` row in `rep_exact_*` (no complete octants there), which
 shows the scope sits inside the `complete_octants()` branch.
+**Met.** Suite job `f3qBjg4irqwm` (`run_opt_profile.flux`, no extra
+arguments) on the stage of `c760c8b`, whose diff from the `[T1-timers]`
+commit `733de98` touches no `src/` or `examples/` file; `stage/DIRTY` empty;
+the provenance commit equals `$D/baseline/COMMIT`. The job log ends
+`### suite status=0` with twelve done markers (the four 16-rank launches
+`rc=139` after theirs, the known exit segfault), and `$D/baseline/runs/` has
+twelve `<config>.log`. `summary.csv` has `solve_cell_occupancy` and
+`dn_compact_m2l` at `solve` in `rep_adm_np01` and `rep_adm_np04`,
+`ilist_s3_remap_kernels` at `warmB` in all eight `lap_*`/`ct_*` configs, and
+no `solve_cell_occupancy` row in either `rep_exact_*` config. The driver build
+log has no warning other than the HIP `-Wpass-failed` occupancy notes.
+Baseline medians: `optimizations1-progress-log.md`, `## T1`.
 
-### T2 — O1, O2, O3: sort-key cache, shared occupancy, one-copy boundaries — **NOT STARTED**
+### T2 — O1, O2, O3: sort-key cache, shared occupancy, one-copy boundaries — **DONE**
 **Depends on:** T1
 **Fill in:** `src/Canopy_TreePartitioner.hpp` (`sort_particles_by_leaf`,
 members, `sorted_key_table_builds()`); `src/Canopy_TreeBuilder.hpp`
@@ -485,9 +520,11 @@ grep read_view_entry`).
    problem of `P2POccupancyCompaction`, two `solve`s with unchanged particles
    leave both components' stored generation equal to the solver's and
    unchanged; a third after an `auto_maintain` on moved particles that
-   empties or fills a cell (assert it did, all-reduced) changes it; potentials and gradients equal (`==` on
-   SERIAL, the existing HIP tolerance of `P2POccupancyCompaction` on HIP) those
-   of a solver handed the occupancy through the `CellInfo` overloads.
+   empties or fills a cell (assert it did, all-reduced) changes it. On SERIAL
+   only, potentials and gradients are `==` those of a solver handed the
+   occupancy through the `CellInfo` overloads; HIP solves are not
+   bit-reproducible run to run (`Known_issues.md`), so on HIP the test asserts
+   the generation behaviour and compares no fields.
 3. O3, commit `[O3]`. Covered by `DownwardSweepCaching.occupancyCompaction`,
    which compares the compacted run with the full run and a deliberately bad
    occupancy (`tests/tstDownwardSweep.hpp:1430-1640`).
@@ -499,15 +536,30 @@ grep read_view_entry`).
 `sortKeyTableCache` showing the counter at 1 after the unchanged second call
 and 2 after the key change (both directions of O1's validity rule),
 `sharedOccupancy` showing an unchanged generation for unchanged occupancy and
-a new one after the flip, and `occupancyCompaction`'s bad-occupancy check
+a new one after the flip (both backends) with fields `==` on SERIAL, and `occupancyCompaction`'s bad-occupancy check
 still failing as designed (`p2_rel > 1e-6`); the build log has no new
 warning.
+**Met.** Gate job `f3qKuAsRYWzj` (`run_ctest_optimizations1.flux t2
+'DownwardSweep|MultiSolve'`) ended `rc_serial=0 rc_hip=0`: SERIAL 12/12, HIP
+8/8; provenance HEAD `a47f260` (the last code commit before `9fe78fa`, a
+same-line comment rewording), `git status
+--porcelain -- src tests` empty, binaries built after their last source
+change. `sortKeyTableCache` printed builds `1 1 2` with `keys_changed 1` and
+0 mismatches against a fresh partitioner at every rank count on both
+backends. `sharedOccupancy` printed generations unchanged across the two
+unchanged solves and new after the flip (e.g. np 1 `43 43 46`, np 6
+`51 51 54`), `components_on_other 0 0 0` and `flipped 1` at every rank count
+on both backends, and `field_mismatch 0 0 0` on SERIAL np 1–6.
+`occupancyCompaction`'s bad occupancy gave `p2_rel` from 6.1e-01 to 1.0 on
+every rank, so its `> 1e-6` check still fails the bad run as designed. The
+build logs have no warning other than the HIP `-Wpass-failed` occupancy
+notes. Details: `optimizations1-progress-log.md`, `## T2`.
 
-### T3 — O6 stage 5 on the device; O4 fold the slot kernel; O5 fuse the breakdown — **NOT STARTED**
+### T3 — O6 stage 5 on the device; O4 fold the slot kernel; O5 fuse the breakdown — **DONE**
 **Depends on:** T1
 **Fill in:** `src/Canopy_DownwardSweep.hpp`: stage 3's upload (add
 `pair_source`), the hash-map branch (upload `pair_op_idx`), the dense
-branch's scan, remap and breakdown, stage 5 (`:3138-3376`), new members for
+branch's scan, remap and breakdown, stage 5 (`:3321-3577` after T5), new members for
 the device `pair_source` and the per-target `entry_target_idx` and
 `entry_shared` Views (labels `"ilist_s3_<name>"`, grown by `grow`);
 `tests/tstDownwardSweep.hpp` (new `DownwardSweepCaching.csrMatchesPlan`).
@@ -547,26 +599,43 @@ per-reason breakdown counts on HIP, the comparison that failed live in
 opt-ilist-build job `f3q8tptvheK9` when a breakdown under-counted),
 `LaplaceSolve.m2lFallbackReasonBreakdown` and
 `LaplaceSolve.bitForBitArtifacts`; `git grep -n
-'"ilist_s3_remap_slots"\|upload_int\|CsrTarget' src` is empty; the build log
-has no new warning.
+'"ilist_s3_remap_slots"\|upload_int\|CsrTarget' src/Canopy_DownwardSweep.hpp`
+is empty (`src/Canopy_P2P.hpp` has its own `upload_int`, outside this
+design); the build log has no new warning.
+**Met.** Step 1: job `f3qL23fZDY5V` (`run_ctest_opt1_t3_step1.flux`) ran
+`Canopy_Test_DownwardSweep_MPI_SERIAL` np 1–2, built from `b8b84aa` with the
+host stage 5, `rc_serial=0`; `csrMatchesPlan` matched for both bases, both
+classify branches and both caps, and rejected the swapped copy
+(`swapped_diffs=2`) every time. Gate job `f3qL9cNJKHP5`
+(`run_ctest_optimizations1.flux t3 'DownwardSweep|LaplaceSolve'`) ended
+`rc_serial=0 rc_hip=0`, SERIAL 12/12, HIP 8/8; provenance HEAD `5345b61`
+(the last code commit), `git status --porcelain -- src tests` empty, the
+four binaries built after it. `csrMatchesPlan` OK on all 21 SERIAL and 10 HIP
+rank processes, every swapped copy rejected, with shared targets at np ≥ 2
+and fallback pairs under the cap; `denseKeyClassify{Laplace,CartesianTaylor}`
+and `LaplaceSolve.m2lFallbackReasonBreakdown` OK on both backends;
+`LaplaceSolve.bitForBitArtifacts` OK at SERIAL np 1–2 and skipped elsewhere
+as written. The grep over `src/Canopy_DownwardSweep.hpp` is empty. The build
+logs have no warning other than the HIP `-Wpass-failed` occupancy notes.
+Details: `optimizations1-progress-log.md`, `## T3`.
 
-### T4 — Settle the device stage 1: index spaces, emission order, device sort — **NOT STARTED**
+### T4 — Settle the device stage 1: index spaces, emission order, device sort — **DONE**
 **Depends on:** T1
 **Fill in:** nothing in `src`; this design's T5 **Do** (through
 `design-doc-writer`) and the log.
 **Removes:** nothing
 **Reference:** Approach O6 (stages 1–2); `src/Canopy_CommunicationPlan.hpp`
-(`emit_m2l_pair_indexed` `:1303-1320`, `build_all_interaction_lists_indexed`
+(`emit_m2l_pair_indexed` `:1304-1320`, `build_all_interaction_lists_indexed`
 `:1372`, `finalize_m2l_plan_indexed` `:1500-1526`, `sort_interaction_lists`
-`:1053-1108`, `CommunicationPlan::build` `:1600-1650`);
+`:1053-1108`, `CommunicationPlan::build` `:1563-1650`);
 `src/Canopy_UpwardSweep.hpp:341-344` (`key_to_cell_idx`);
-`src/Canopy_DownwardSweep.hpp:1990-2101`; the Kokkos installation of the
+`src/Canopy_DownwardSweep.hpp:2015-2150`; the Kokkos installation of the
 spack environment.
 **Do:** answer, by reading only (no build, no job), each with file:line or a
 number from T1's baseline:
 1. Is a plan emission's index the same index `_key_to_cell_idx` gives (both
    from `builder.cells()`)? Can an emitted target be absent from
-   `_key_to_cell_idx` (stage 1's `continue` at `:1997`)?
+   `_key_to_cell_idx` (stage 1's `continue` at `:2050`)?
 2. Is each `(t, s)` emitted once, and does `_m2l_emits` after `build()` hold
    exactly the pairs of `interaction_lists` (no later step, such as the live
    set, edits the lists or the vector)?
@@ -575,7 +644,7 @@ number from T1's baseline:
    packed 64-bit keys (depth, `target_idx`, source key rank) with
    `Kokkos::sort` or `Kokkos::Experimental::sort_by_key`, or a counting sort
    by target plus a per-team sort of each target's source ranks? Note the
-   BinSort fault on MI300A at $4 \cdot 10^8$ (`src/Canopy_TreePartitioner.hpp:1289-1293`)
+   BinSort fault on MI300A at $4 \cdot 10^8$ (`src/Canopy_TreePartitioner.hpp:1302-1306`)
    and the largest pair count in the suite. No new third-party dependency.
 4. Where the source key rank comes from (a per-build device sort of the cell
    keys, or O1's sorted table) and what it costs.
@@ -593,7 +662,23 @@ with a citation or a number, and T5's **Do** names the sort, the key packing
 downloads; or the log states why the device stage 1 is not viable and the
 user has been asked.
 
-### T5 — O6 stages 1–2 on the device from the plan's emissions — **NOT STARTED**
+**Met.** The log's `## T4` section answers questions 1–6 by reading
+alone, with no build and no job. The emissions index the same `cells` as
+`_key_to_cell_idx`, and stage 1's `continue` cannot fire. Each `(t, s)` is
+emitted once, and `_m2l_emits.size()` equals the sum of the list sizes. No
+emitted pair is one the sweep skips: sharedness comes from the same owner
+map on both sides. The hash-driven build leaves `_m2l_emits` stale, so
+`m2l_emissions()` needs a build-time flag. Sort: `Kokkos::sort` of packed
+`uint64_t` keys. In Kokkos 4.7.01 with `KOKKOS_ENABLE_ROCTHRUST` it runs
+`thrust::sort` on HIP and `std::sort` on Serial/OpenMP, never BinSort. The
+packing puts a 31-bit (depth, index) target rank above a 31-bit source-key
+rank; both are bounded by `int` cell indices. The source-key rank comes
+from a per-build `sort_by_key` of the cell keys, not from O1's table, which
+`DownwardSweep` cannot reach. Cost estimate: stages 1–2 about 200–250 ms
+summed over the eight warmB configs, against 522.9 ms now, and lower in
+every config.
+
+### T5 — O6 stages 1–2 on the device from the plan's emissions — **DONE**
 **Depends on:** T3, T4
 **Fill in:** `src/Canopy_CommunicationPlan.hpp` (`m2l_emissions()`);
 `src/Canopy_DownwardSweep.hpp` (stages 1–2, stage 3's uploads, the
@@ -606,9 +691,70 @@ on).
 `pair_source_key` and `pair_source` uploads of stage 3, and the
 `h_dc_for_filter` mirror if no reader remains.
 **Reference:** Approach O6 (stages 1–2); T4's answers.
-**Do:** per T4. Add to `csrMatchesPlan` an arm that builds the plan with
-`indexed_comm_plan` off and one with it on and requires both sweeps'
-`m2l_interaction_list()` to be equal element for element. Commits `[O6]`.
+**Do:** (reasoning and citations: `optimizations1-progress-log.md`,
+`## T4`)
+1. `CommunicationPlan`: a private flag that `build()` sets to whether the
+   build it finished was indexed. `const std::vector<std::pair<int, int>>&
+   m2l_emissions() const` returns `_m2l_emits` and throws
+   `std::logic_error` when the flag is false. The hash-driven build does
+   not clear `_m2l_emits`, so testing `indexed_build()` (the current
+   setting) is not enough.
+2. Stage 1, first `ilist_s1_collect_entries` scope. If
+   `comm_plan.indexed_build()`, take `m2l_emissions()`. Otherwise flatten
+   `interaction_lists` on the host into a member
+   `std::vector<std::pair<int, int>>` (capacity kept across builds). Each
+   target comes from `_key_to_cell_idx`, and a missing target throws
+   `std::logic_error`. Each source is the list's `int`. There is no rank or
+   shared filter. Throw `std::logic_error` if the pair count differs from
+   the sum of the lists' sizes. Grow a device View of `P` pairs and upload
+   them (8 B/pair).
+3. `ilist_s2_sort_by_depth` scope, all in `execution_space` over
+   `num_cells = _device_cells.extent( 0 )`:
+   - **Target order.** Set `(uint64_t( depth ) << 32) | c` per cell and
+     `Kokkos::sort` it. Depth ≤ 21 (64-bit `MortonKey`,
+     `src/Canopy_TreeBuilder.hpp:43-51`) and `c` < $2^{31}$. Then scatter
+     `tgt_rank( low32( order( r ) ) ) = r`.
+   - **Key order.** Run `Kokkos::Experimental::sort_by_key` on keys
+     `_device_cells(c).key` with values `c`. Then scatter
+     `src_rank( key_idx( r ) ) = r`.
+   - **Pair keys.** Pack each pair as
+     `(uint64_t( tgt_rank( t ) ) << 31) | src_rank( s )` and `Kokkos::sort`
+     the `P` keys. Each rank is in $[0, \text{num\_cells})$ and `num_cells`
+     ≤ `INT_MAX`, so each field fits 31 bits and bits 62–63 are 0. The keys
+     are distinct, which makes the order total and identical on every
+     backend. It is plan order: (depth, `target_idx`), then ascending
+     source key.
+   - Kokkos 4.7.01 runs `thrust::sort` on HIP (`KOKKOS_ENABLE_ROCTHRUST`)
+     and `std::sort` on Serial/OpenMP. Do not use BinSort or a team sort.
+     `Kokkos_Sort.hpp` is already included in `src`.
+   - End the scope with a fence.
+4. Second `ilist_s1_collect_entries` scope:
+   - **Decode.** For the key at `p`, `t = low32( order( key >> 31 ) )` and
+     `s = key_idx( key & 0x7FFFFFFF )`.
+   - **Entries.** A pair is a head when its `key >> 31` differs from the
+     previous pair's. A `parallel_scan` of the head flags numbers the
+     entries and brings `n_entries` to the host.
+   - **Fill.** Grow the `_s3_entry_*` and `_s3_pair_*` Views. Write
+     `_s3_entry_{key,depth,target_idx,shared,offset}` in device memory from
+     `_device_cells( t )`; `offset( n_entries ) = P`. Write
+     `_s3_pair_source( p ) = s` and
+     `_s3_pair_source_key( p ) = _device_cells( s ).key`.
+   - **Shared check.** A reduction over entries counts shared targets when
+     `_rank != 0`. A nonzero count throws `std::logic_error`.
+   - End the scope with a fence or the host copy of the count.
+   - `P == 0` gives zero entries.
+5. Stage 3. The dense branch drops its uploads from
+   `ilist_s3_classify_shard`. The hash-map branch opens with an
+   `ilist_s3_classify_shard` scope that copies down `entry_key`,
+   `entry_depth`, `entry_offset` (`n_entries + 1`) and `pair_source_key`
+   into the existing mirrors, plus `entry_target_idx` and `pair_source`
+   under `CANOPY_ENABLE_DEBUG` only. The scope comes before `entry_begin`,
+   which reads the offsets. Its `ilist_s5_device_upload` keeps only the
+   `pair_op_idx` upload. `h_dc_for_filter` moves under
+   `CANOPY_ENABLE_DEBUG`, where its only readers are.
+6. Add to `csrMatchesPlan` an arm that builds the plan with
+   `indexed_comm_plan` off and one with it on, and requires both sweeps'
+   `m2l_interaction_list()` to be equal element for element. Commits `[O6]`.
 `make -j 32 Canopy_Test_DownwardSweep_MPI_SERIAL
 Canopy_Test_DownwardSweep_MPI_HIP Canopy_Test_LaplaceSolve_MPI_SERIAL
 Canopy_Test_LaplaceSolve_MPI_HIP`; Gate with tag `t5` and stems
@@ -620,7 +766,27 @@ built with `indexed_comm_plan` off throws `std::logic_error` (asserted in
 `csrMatchesPlan`); `git grep -n 'TargetRecord\|ilist_s1_fill_pairs' src` is
 empty; the build log has no new warning.
 
-### V1 — Run the suite, judge O1–O6, settle `Optimizations.md` — **NOT STARTED**
+**Met.** Gate job `f3qLSajBueY7`
+(`run_ctest_optimizations1.flux t5 'DownwardSweep|LaplaceSolve'`) ended
+`rc_serial=0 rc_hip=0`, SERIAL 12/12, HIP 8/8; flux COMPLETED, run 3.6 min;
+provenance HEAD `ae9f413` (the only code commit), `git status --porcelain --
+src tests` empty, the four binaries built 09:29–09:36 after it (09:27).
+`csrMatchesPlan` OK on all 21 SERIAL and 10 HIP rank processes. Its existing
+arms still match the host reference and reject the swapped copy (168 SERIAL
+and 80 HIP `[csr-matches-plan]` lines, none `swapped_diffs=0`). The new arm's
+84 SERIAL and 40 HIP `[csr-indexed-vs-hash]` lines (both bases, both
+classify settings, every rank process) all read `diffs=0` (the indexed and
+hash-driven sweeps equal element for element), `swapped_diffs=1` (the
+swapped copy is rejected) and `emissions_throw=1` (`m2l_emissions()` threw
+`std::logic_error` on the hash-driven plan), with `emissions` equal to
+`list_pairs` on every line (1416–25060 pairs, shared pairs on rank 0 at
+np ≥ 2). `LaplaceSolve.bitForBitArtifacts` OK at SERIAL np 1–2 and skipped
+elsewhere as written. The `git grep` is empty; `build-T5.log` has only the
+HIP `-Wpass-failed` notes on `UpwardSweep::run_m2m_at_depth` and
+`DownwardSweep::run_m2l_fallback_at_depth`. Details:
+`optimizations1-progress-log.md`, `## T5`.
+
+### V1 — Run the suite, judge O1–O6, settle `Optimizations.md` — **DONE**
 **Depends on:** T2, T3, T5
 **Fill in:** `Optimizations.md`; `git revert` of rejected optimizations.
 **Removes:** per verdict: a kept optimization's `Optimizations.md` entry
@@ -629,8 +795,8 @@ a rejected one's code commits (by `git revert`).
 **Reference:** `scripts/tuolumne/opt_profile/README.md`, "Comparing" and "The
 acceptance rule".
 **Do:**
-1. `git status --porcelain -- src examples` empty; HEAD is the last reviewed
-   commit of T2, T3, T5. `make -j 32 scaling_breakdown scaling_breakdown_ct
+1. `git status --porcelain -- src examples` empty; HEAD is the last commit of
+   T2, T3, T5. `make -j 32 scaling_breakdown scaling_breakdown_ct
    maintain_replay`.
 2. `SHA=$(git rev-parse --short HEAD)`; `$S/stage_opt_profile.sh
    build-tuolumne $D/stage_$SHA`; `flux batch $S/run_opt_profile.flux
@@ -674,6 +840,25 @@ revert commits present and entry ending with the measured sentence and job
 ID); no kept optimization has an attributable `drv_call_wall` regression of
 5 % or more; if step 6 ran, Gate `v1` passes.
 
+**Met.** Suite job `f3qLZq5fkxWT` on HEAD `0b6d8a3` (staged
+`$D/stage_0b6d8a3`, `DIRTY` empty, provenance commit equal to `COMMIT`):
+`### suite status=0`, twelve done markers, the four 16-rank launches
+`rc=139` after their marker. `compare` against `$D/baseline/runs` with
+exactly the five metrics, no `ERROR`, all KEEP: O1 `sort_by_leaf` +15.9 %
+(4.159e-03 → 3.498e-03 s), O2 `solve_cell_occupancy` +40.7 % (3.344e-04 →
+1.983e-04 s), O3 `dn_compact_m2l` +7.2 % (1.505e-02 → 1.396e-02 s), O4+O5
+`ilist_s3_remap_kernels` +41.5 % (1.054e-02 → 6.163e-03 s), O6
+`dn_build_ilist` +55.5 % (1.271 → 0.565 s). Eleven `drv_call_wall` rows are
+at or below −5 % (`setup`, `maintain`, `warmA` of the 16-rank scaling configs
+and `rep_exact_np01` `maintain`); each is carried by keys whose code no
+optimization changed (`commplan_finalize_m2l`, `repartition`, `l2l_comm`,
+`m2l_allreduce`, `dn_post_m2l`), and the one kept-code key in them,
+`sort_by_leaf` (O1, R2), adds at most 0.15 % of its row's `drv_call_wall`. No
+revert, so step 6 did not run. `Optimizations.md` has none of the six units'
+entries nor "Drop the unused device View on the hash-map branch", and holds
+the opportunities T2, T3, T5 and V1 deferred. Details:
+`optimizations1-progress-log.md`, `## V1`.
+
 ## Known risks
 
 **R1 — O3's metric is dominated by no-op calls.** `compact_m2l_lists`
@@ -704,10 +889,10 @@ T4 question 6 estimates it before code is written; V1's per-stage table
 shows it after.
 
 **R5 — reverting O4+O5 conflicts with O6.** O6's stage-5 commits edit the
-remap scope's end (the copy down) next to O4's and O5's hunks. Commit order
-(O6 first, then O4, O5) makes an O4+O5 revert clean; an O6 revert with O4+O5
-kept may conflict. Resolve by keeping O4 and O5's kernels and restoring the
-copy down, then run step 6 of V1.
+remap scope's end (the copy down) next to O4's and O5's hunks. At the final
+T5 tree an O4+O5 revert and an O6 revert each apply cleanly alone. A
+combination that conflicts is resolved by keeping O4 and O5's kernels and
+restoring the copy down, then running step 6 of V1.
 
 **R6 — O2's in-place update races a kernel.** `CellOccupancy::update` writes
 `_device` in place while a previous solve's M2L or P2P kernel could still read

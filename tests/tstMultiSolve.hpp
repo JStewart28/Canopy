@@ -2590,6 +2590,351 @@ TEST( MultiSolve, P2POccupancyCompaction )
 }
 
 //---------------------------------------------------------------------------//
+// sortKeyTableCache: sort_particles_by_leaf reuses its sorted cell-key table
+// while the cell keys are unchanged and rebuilds it when one changes. One
+// partitioner sorts twice on an unchanged tree, then once after a build on
+// moved particles that changes the cell keys. After each call the leaf
+// offsets and per-particle cell indices equal those of a fresh partitioner
+// and builder on a copy of the same particles.
+//---------------------------------------------------------------------------//
+TEST( MultiSolve, sortKeyTableCache )
+{
+    using DataTypes = Cabana::MemberTypes<double[3], double[1], int>;
+    using AoSoA_t = Cabana::AoSoA<DataTypes, TEST_MEMSPACE>;
+    using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
+    using Builder_t = TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE>;
+    using Partitioner_t = TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE>;
+
+    int rank, nprocs;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+    constexpr int npp = 400;
+
+    Canopy::FmmConfig cfg;
+    cfg.ncrit = 16;
+    cfg.max_depth = 8;
+    cfg.xmin_tol = cfg.xmax_tol = cfg.ymin_tol = cfg.ymax_tol =
+        cfg.zmin_tol = cfg.zmax_tol = 0.1;
+    cfg.replication_depth = 2;
+    auto make_builder = [&]()
+    {
+        return Builder_t( MPI_COMM_WORLD, cfg.ncrit, cfg.max_depth,
+                          std::array<double, 6>{ cfg.xmin_tol, cfg.xmax_tol,
+                                                 cfg.ymin_tol, cfg.ymax_tol,
+                                                 cfg.zmin_tol, cfg.zmax_tol },
+                          cfg.ncrit_tol, cfg.quantize_root_half_width,
+                          cfg.tree_balance_max_level_delta,
+                          cfg.complete_octants );
+    };
+
+    AoSoA_ht h( "sort_cache_h", npp );
+    {
+        auto hp = Cabana::slice<0>( h );
+        auto hq = Cabana::slice<1>( h );
+        auto hid = Cabana::slice<2>( h );
+        std::mt19937 gen( 5151 + 7919 * rank );
+        std::uniform_real_distribution<double> u( 0.2, 0.45 );
+        for ( int i = 0; i < npp; ++i )
+        {
+            for ( int d = 0; d < 3; ++d )
+                hp( i, d ) = u( gen );
+            hq( i, 0 ) = 1.0;
+            hid( i ) = rank * npp + i;
+        }
+    }
+    AoSoA_t particles( "sort_cache", npp );
+    Cabana::deep_copy( particles, h );
+
+    Builder_t builder = make_builder();
+    Partitioner_t part( MPI_COMM_WORLD, cfg.replication_depth );
+    builder.build( Cabana::slice<0>( particles ), npp );
+
+    auto to_host = []( const Kokkos::View<int*, TEST_MEMSPACE>& v )
+    {
+        auto vh = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), v );
+        return std::vector<int>( vh.data(), vh.data() + vh.extent( 0 ) );
+    };
+
+    // Sorts with `part`, compares with a fresh builder and partitioner on a
+    // copy of the particles taken before the sort; returns the mismatch count.
+    auto sort_and_compare = [&]()
+    {
+        AoSoA_t ref( "sort_cache_ref", npp );
+        Cabana::deep_copy( ref, particles );
+        part.sort_particles_by_leaf( builder, particles );
+
+        Builder_t ref_builder = make_builder();
+        ref_builder.build( Cabana::slice<0>( ref ), npp );
+        Partitioner_t ref_part( MPI_COMM_WORLD, cfg.replication_depth );
+        ref_part.sort_particles_by_leaf( ref_builder, ref );
+
+        long long mismatch = 0;
+        const auto& c = builder.cells();
+        const auto& rc = ref_builder.cells();
+        if ( c.size() != rc.size() )
+            ++mismatch;
+        else
+            for ( std::size_t i = 0; i < c.size(); ++i )
+                if ( c[i].key != rc[i].key )
+                    ++mismatch;
+        if ( to_host( part.leaf_particle_offsets() ) !=
+             to_host( ref_part.leaf_particle_offsets() ) )
+            ++mismatch;
+        if ( to_host( part.particle_leaf_cell_idx() ) !=
+             to_host( ref_part.particle_leaf_cell_idx() ) )
+            ++mismatch;
+        MPI_Allreduce( MPI_IN_PLACE, &mismatch, 1, MPI_LONG_LONG, MPI_SUM,
+                       MPI_COMM_WORLD );
+        return mismatch;
+    };
+
+    const long long m1 = sort_and_compare();
+    const int builds1 = part.sorted_key_table_builds();
+    const long long m2 = sort_and_compare();
+    const int builds2 = part.sorted_key_table_builds();
+
+    // Move every fourth particle towards the low corner and rebuild.
+    std::vector<MortonKey> keys_before;
+    for ( const auto& c : builder.cells() )
+        keys_before.push_back( c.key );
+    Cabana::deep_copy( h, particles );
+    {
+        auto hp = Cabana::slice<0>( h );
+        for ( int i = 0; i < npp; i += 4 )
+            for ( int d = 0; d < 3; ++d )
+                hp( i, d ) = 0.2 + 0.5 * ( hp( i, d ) - 0.2 );
+    }
+    Cabana::deep_copy( particles, h );
+    builder.build( Cabana::slice<0>( particles ), npp );
+    int keys_changed = 0;
+    {
+        const auto& c = builder.cells();
+        if ( c.size() != keys_before.size() )
+            keys_changed = 1;
+        else
+            for ( std::size_t i = 0; i < c.size(); ++i )
+                if ( c[i].key != keys_before[i] )
+                    keys_changed = 1;
+    }
+    MPI_Allreduce( MPI_IN_PLACE, &keys_changed, 1, MPI_INT, MPI_MAX,
+                   MPI_COMM_WORLD );
+    ASSERT_EQ( keys_changed, 1 ) << "moving particles changed no cell key";
+
+    const long long m3 = sort_and_compare();
+    const int builds3 = part.sorted_key_table_builds();
+
+    EXPECT_EQ( m1, 0 );
+    EXPECT_EQ( m2, 0 );
+    EXPECT_EQ( m3, 0 );
+    EXPECT_EQ( builds1, 1 );
+    EXPECT_EQ( builds2, 1 ) << "unchanged keys rebuilt the table";
+    EXPECT_EQ( builds3, 2 ) << "changed keys did not rebuild the table";
+    if ( rank == 0 )
+    {
+        std::printf( "[sortKeyTableCache] nprocs %d builds after call 1/2/3 "
+                     "(unchanged, unchanged, keys changed) %d %d %d "
+                     "keys_changed %d mismatch %lld %lld %lld\n",
+                     nprocs, builds1, builds2, builds3, keys_changed, m1, m2,
+                     m3 );
+        std::fflush( stdout );
+    }
+}
+
+//---------------------------------------------------------------------------//
+// sharedOccupancy: solve() updates one CellOccupancy and hands it to
+// DownwardSweep and P2P. Two solves on unchanged particles keep its
+// generation, and both components hold it; a solve after an auto_maintain
+// on moved particles that changes the occupancy takes a new one. After each
+// solve the same components are handed the occupancy through the
+// std::vector<CellInfo> overloads and solve()'s three stages are rerun by
+// hand; on SERIAL those potentials and gradients are == solve()'s (HIP
+// solves are not bit-reproducible run to run, so HIP compares no fields).
+//---------------------------------------------------------------------------//
+TEST( MultiSolve, sharedOccupancy )
+{
+    using namespace MultiSolveTest;
+    using DataTypes = Cabana::MemberTypes<double[3], double[1], int>;
+    using AoSoA_t = Cabana::AoSoA<DataTypes, TEST_MEMSPACE>;
+    using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
+    using Solver_t =
+        Solver<TEST_MEMSPACE, TEST_EXECSPACE, double, P_ORDER, /*NComps=*/1>;
+
+    int rank, nprocs;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+    constexpr int npp = 400;
+
+    bool bitwise = false;
+#ifdef KOKKOS_ENABLE_SERIAL
+    bitwise = std::is_same<TEST_EXECSPACE, Kokkos::Serial>::value;
+#endif
+
+    AoSoA_ht h( "shared_occ_h", npp );
+    {
+        auto hp = Cabana::slice<0>( h );
+        auto hq = Cabana::slice<1>( h );
+        auto hid = Cabana::slice<2>( h );
+        std::mt19937 gen( 4242 + 7919 * rank );
+        std::uniform_real_distribution<double> u( 0.2, 0.45 );
+        for ( int i = 0; i < npp; ++i )
+        {
+            for ( int d = 0; d < 3; ++d )
+                hp( i, d ) = u( gen );
+            hq( i, 0 ) = 1.0;
+            hid( i ) = rank * npp + i;
+        }
+    }
+    AoSoA_t particles( "shared_occ", npp );
+    Cabana::deep_copy( particles, h );
+
+    Canopy::FmmConfig cfg;
+    cfg.ncrit = 16;
+    cfg.max_depth = 8;
+    cfg.xmin_tol = cfg.xmax_tol = cfg.ymin_tol = cfg.ymax_tol =
+        cfg.zmin_tol = cfg.zmax_tol = 0.1;
+    cfg.replication_depth = 2;
+    cfg.softening = 0.0;
+    cfg.complete_octants = true;
+    Solver_t solver( MPI_COMM_WORLD, cfg );
+    solver.template setup<0, 1>( particles, npp );
+
+    auto to_vector = []( const Solver_t::potential_view_type& pot,
+                         const Solver_t::gradient_view_type& grad )
+    {
+        auto pot_h =
+            Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), pot );
+        auto grad_h =
+            Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), grad );
+        const int n = static_cast<int>( pot_h.extent( 0 ) );
+        std::vector<double> f( 4 * n );
+        for ( int i = 0; i < n; ++i )
+        {
+            f[4 * i] = pot_h( i, 0 );
+            for ( int d = 0; d < 3; ++d )
+                f[4 * i + 1 + d] = grad_h( i, 0, d );
+        }
+        return f;
+    };
+
+    // Solve, then check both components hold the solver's generation.
+    // Returns the solver's generation and the number of components (summed
+    // over ranks) holding another.
+    auto solve = [&]( long long& held_other )
+    {
+        solver.template solve<0, 1>( particles, /*compute_gradient=*/true );
+        const std::uint64_t g = solver.cell_occupancy().generation;
+        held_other = ( solver.downward().cell_occupancy_generation() != g ) +
+                     ( solver.p2p().cell_occupancy_generation() != g );
+        MPI_Allreduce( MPI_IN_PLACE, &held_other, 1, MPI_LONG_LONG, MPI_SUM,
+                       MPI_COMM_WORLD );
+        return g;
+    };
+
+    // solve()'s stages rerun by hand with the occupancy handed in through the
+    // std::vector<CellInfo> overloads; returns the number of field entries
+    // (summed over ranks) that differ from solve()'s.
+    auto reference_mismatch = [&]()
+    {
+        auto& up = const_cast<Solver_t::upward_type&>( solver.upward() );
+        auto& dn = const_cast<Solver_t::downward_type&>( solver.downward() );
+        auto& p2p = const_cast<Solver_t::p2p_type&>( solver.p2p() );
+        const auto& cells = solver.builder().cells();
+        dn.set_cell_occupancy( cells );
+        p2p.set_cell_occupancy( cells );
+        const int n = solver.num_local_particles();
+        auto positions = Cabana::slice<0>( particles );
+        auto charges = Cabana::slice<1>( particles );
+        Solver_t::potential_view_type pot( "shared_occ_ref_pot", n );
+        Solver_t::gradient_view_type grad( "shared_occ_ref_grad", n );
+        up.execute( charges, positions, solver.comm_plan() );
+        dn.execute( up.multipoles(), positions, pot, grad, true,
+                    solver.comm_plan() );
+        p2p.execute( positions, charges, pot, grad, true );
+        Kokkos::fence();
+        const auto f_ref = to_vector( pot, grad );
+        const auto f = to_vector( solver.potential(), solver.gradient() );
+        long long mismatch = f.size() == f_ref.size() ? 0 : 1;
+        for ( std::size_t i = 0; i < f.size() && i < f_ref.size(); ++i )
+            if ( f[i] != f_ref[i] )
+                ++mismatch;
+        MPI_Allreduce( MPI_IN_PLACE, &mismatch, 1, MPI_LONG_LONG, MPI_SUM,
+                       MPI_COMM_WORLD );
+        return mismatch;
+    };
+
+    long long other1 = 0, other2 = 0, other3 = 0;
+    const std::uint64_t g1 = solve( other1 );
+    const long long mm1 = reference_mismatch();
+    const std::uint64_t g2 = solve( other2 );
+    const long long mm2 = reference_mismatch();
+
+    // Occupancy by cell key before the move.
+    std::unordered_map<MortonKey, int> occ_before;
+    for ( const auto& c : solver.builder().cells() )
+        occ_before[c.key] = c.global_count > 0 ? 1 : 0;
+
+    // Reflect every eighth particle through the centre of the cloud. setup()
+    // migrated the particles, so the local count can differ from npp.
+    h.resize( particles.size() );
+    Cabana::deep_copy( h, particles );
+    {
+        auto hp = Cabana::slice<0>( h );
+        const int n = static_cast<int>( h.size() );
+        for ( int i = 0; i < n; i += 8 )
+            for ( int d = 0; d < 3; ++d )
+                hp( i, d ) = 0.65 - hp( i, d );
+    }
+    Cabana::deep_copy( particles, h );
+    solver.template auto_maintain<0, 1>( particles );
+
+    int flipped = 0;
+    {
+        const auto& cells = solver.builder().cells();
+        if ( cells.size() != occ_before.size() )
+            flipped = 1;
+        for ( const auto& c : cells )
+        {
+            auto it = occ_before.find( c.key );
+            if ( it == occ_before.end() ||
+                 it->second != ( c.global_count > 0 ? 1 : 0 ) )
+                flipped = 1;
+        }
+    }
+    MPI_Allreduce( MPI_IN_PLACE, &flipped, 1, MPI_INT, MPI_MAX,
+                   MPI_COMM_WORLD );
+    ASSERT_EQ( flipped, 1 ) << "moving particles changed no cell's occupancy";
+
+    const std::uint64_t g3 = solve( other3 );
+    const long long mm3 = reference_mismatch();
+
+    EXPECT_NE( g1, 0u );
+    EXPECT_EQ( g2, g1 ) << "unchanged occupancy took a new generation";
+    EXPECT_NE( g3, g2 ) << "changed occupancy kept its generation";
+    EXPECT_EQ( other1, 0 );
+    EXPECT_EQ( other2, 0 );
+    EXPECT_EQ( other3, 0 );
+    if ( bitwise )
+    {
+        EXPECT_EQ( mm1, 0 );
+        EXPECT_EQ( mm2, 0 );
+        EXPECT_EQ( mm3, 0 );
+    }
+    if ( rank == 0 )
+    {
+        std::printf( "[sharedOccupancy] nprocs %d generation solve 1/2/3 "
+                     "(unchanged, unchanged, flipped) %llu %llu %llu "
+                     "components_on_other %lld %lld %lld flipped %d "
+                     "field_mismatch %lld %lld %lld (%s)\n",
+                     nprocs, static_cast<unsigned long long>( g1 ),
+                     static_cast<unsigned long long>( g2 ),
+                     static_cast<unsigned long long>( g3 ), other1, other2,
+                     other3, flipped, mm1, mm2, mm3,
+                     bitwise ? "compared" : "not compared on this backend" );
+        std::fflush( stdout );
+    }
+}
+
+//---------------------------------------------------------------------------//
 // Test 5: Key-refusal fallback — exercise the per-pair m2l_translate path.
 //
 // The batched-GEMM M2L pipeline gives each (target, source) pair a

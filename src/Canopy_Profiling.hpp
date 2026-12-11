@@ -107,6 +107,10 @@ static constexpr const char* TIMER_P2M            = "p2m";
 static constexpr const char* TIMER_M2M            = "m2m";
 static constexpr const char* TIMER_M2M_ALLREDUCE  = "m2m_allreduce";
 
+// Solver::solve() — the cell-occupancy updates of DownwardSweep and P2P on a
+// complete-octant tree, before the sweeps run.
+static constexpr const char* TIMER_SOLVE_CELL_OCCUPANCY = "solve_cell_occupancy";
+
 // solve() — downward sweep
 static constexpr const char* TIMER_DOWNWARD_TOTAL = "downward_total";
 static constexpr const char* TIMER_M2L_COMM       = "m2l_comm";
@@ -121,6 +125,8 @@ static constexpr const char* TIMER_L2P            = "l2p";
 // basic timers do not name explicitly.
 static constexpr const char* TIMER_DN_ZERO_LOCALS = "dn_zero_locals";
 static constexpr const char* TIMER_DN_BUILD_ILIST = "dn_build_ilist";
+// Nested in TIMER_DN_BUILD_ILIST: compact_m2l_lists().
+static constexpr const char* TIMER_DN_COMPACT_M2L = "dn_compact_m2l";
 static constexpr const char* TIMER_DN_PRE_M2L     = "dn_pre_m2l";
 static constexpr const char* TIMER_DN_M2L_CALL    = "dn_m2l_call";
 static constexpr const char* TIMER_DN_POST_M2L    = "dn_post_m2l";
@@ -147,6 +153,9 @@ static constexpr const char* TIMER_ILIST_S3_CLASSIFY_PAIRS    = "ilist_s3_classi
 static constexpr const char* TIMER_ILIST_S3_CLASSIFY_SHARD    = "ilist_s3_classify_shard";
 static constexpr const char* TIMER_ILIST_S3_MERGE             = "ilist_s3_merge";
 static constexpr const char* TIMER_ILIST_S3_REMAP             = "ilist_s3_remap";
+// Nested in TIMER_ILIST_S3_REMAP on the dense-key path: the remap's kernels,
+// from the slot fill through the slot reset, without the pair_op_idx copy.
+static constexpr const char* TIMER_ILIST_S3_REMAP_KERNELS     = "ilist_s3_remap_kernels";
 // Nested in TIMER_ILIST_S3_MERGE, and only on the dense-key path
 // (DownwardSweep::set_dense_key_classify): the profiling-only demanded-key
 // count, timed on its own. The hash-map path counts inside its merge loop,
@@ -352,6 +361,7 @@ inline std::vector<PhaseEntry> ilist_phase_entries()
 {
     return {
         { "Build ilist (total)",     TIMER_DN_BUILD_ILIST,           0 },
+        { "compact M2L lists",       TIMER_DN_COMPACT_M2L,           1 },
         { "S1 collect entries",      TIMER_ILIST_S1_COLLECT_ENTRIES, 1 },
         { "S2 sort by depth",        TIMER_ILIST_S2_SORT_BY_DEPTH,   1 },
         { "S3 classify pairs",       TIMER_ILIST_S3_CLASSIFY_PAIRS,  1 },
@@ -359,6 +369,7 @@ inline std::vector<PhaseEntry> ilist_phase_entries()
         { "S3b serial merge",        TIMER_ILIST_S3_MERGE,           2 },
         { "demanded-key set",        TIMER_ILIST_S3_INSTRUMENTATION, 3 },
         { "S3c remap",               TIMER_ILIST_S3_REMAP,           2 },
+        { "remap kernels",           TIMER_ILIST_S3_REMAP_KERNELS,   3 },
         { "S4 op-table build",       TIMER_ILIST_S4_OP_TABLE_BUILD,  1 },
         { "S4 op-table deep_copy",   TIMER_ILIST_S4_OP_TABLE_COPY,   1 },
         { "S5 CSR partition+sort",   TIMER_ILIST_S5_CSR_PARTITION_SORT, 1 },
