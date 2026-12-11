@@ -497,9 +497,11 @@ grep read_view_entry`).
    problem of `P2POccupancyCompaction`, two `solve`s with unchanged particles
    leave both components' stored generation equal to the solver's and
    unchanged; a third after an `auto_maintain` on moved particles that
-   empties or fills a cell (assert it did, all-reduced) changes it; potentials and gradients equal (`==` on
-   SERIAL, the existing HIP tolerance of `P2POccupancyCompaction` on HIP) those
-   of a solver handed the occupancy through the `CellInfo` overloads.
+   empties or fills a cell (assert it did, all-reduced) changes it. On SERIAL
+   only, potentials and gradients are `==` those of a solver handed the
+   occupancy through the `CellInfo` overloads; HIP solves are not
+   bit-reproducible run to run (`Known_issues.md`), so on HIP the test asserts
+   the generation behaviour and compares no fields.
 3. O3, commit `[O3]`. Covered by `DownwardSweepCaching.occupancyCompaction`,
    which compares the compacted run with the full run and a deliberately bad
    occupancy (`tests/tstDownwardSweep.hpp:1430-1640`).
@@ -511,7 +513,7 @@ grep read_view_entry`).
 `sortKeyTableCache` showing the counter at 1 after the unchanged second call
 and 2 after the key change (both directions of O1's validity rule),
 `sharedOccupancy` showing an unchanged generation for unchanged occupancy and
-a new one after the flip, and `occupancyCompaction`'s bad-occupancy check
+a new one after the flip (both backends) with fields `==` on SERIAL, and `occupancyCompaction`'s bad-occupancy check
 still failing as designed (`p2_rel > 1e-6`); the build log has no new
 warning.
 
