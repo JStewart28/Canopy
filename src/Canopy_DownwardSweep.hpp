@@ -1709,19 +1709,20 @@ class DownwardSweep
     Kokkos::View<int*, memory_space> _m2l_active_fb_targets;
     Kokkos::View<int*, memory_space> _m2l_active_fb_sources;
     Kokkos::View<int*, memory_space> _m2l_active_fb_pos;
+    // Host mirrors of the five *_pos Views, allocated with them;
+    // compact_m2l_lists copies each whole View down once after its scan and
+    // reads the boundaries from the mirror.
+    using int_host_mirror_type =
+        typename Kokkos::View<int*, memory_space>::host_mirror_type;
+    int_host_mirror_type _m2l_active_ns_row_pos_h;
+    int_host_mirror_type _m2l_active_ns_entry_pos_h;
+    int_host_mirror_type _m2l_active_sh_row_pos_h;
+    int_host_mirror_type _m2l_active_sh_entry_pos_h;
+    int_host_mirror_type _m2l_active_fb_pos_h;
 };
 
 namespace detail
 {
-
-// Read one entry of a device view on the host.
-template <class IntView>
-int read_view_entry( const IntView& v, int i )
-{
-    int h = 0;
-    Kokkos::deep_copy( h, Kokkos::subview( v, i ) );
-    return h;
-}
 
 // Copy into out_* the rows of a target-major CSR whose target is occupied,
 // keeping in each such row only the entries whose source is occupied, in
@@ -3465,6 +3466,15 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
         _m2l_active_fb_targets = alloc( "m2l_active_fb_targets", n_fb );
         _m2l_active_fb_sources = alloc( "m2l_active_fb_sources", n_fb );
         _m2l_active_fb_pos = alloc( "m2l_active_fb_pos", n_fb + 1 );
+        _m2l_active_ns_row_pos_h =
+            Kokkos::create_mirror_view( _m2l_active_ns_row_pos );
+        _m2l_active_ns_entry_pos_h =
+            Kokkos::create_mirror_view( _m2l_active_ns_entry_pos );
+        _m2l_active_sh_row_pos_h =
+            Kokkos::create_mirror_view( _m2l_active_sh_row_pos );
+        _m2l_active_sh_entry_pos_h =
+            Kokkos::create_mirror_view( _m2l_active_sh_entry_pos );
+        _m2l_active_fb_pos_h = Kokkos::create_mirror_view( _m2l_active_fb_pos );
 
         _m2l_built = std::move( built );
         _m2l_compacted_build_count = _interaction_list_build_count;
@@ -3502,10 +3512,11 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
             _m2l_active_ns_targets, _m2l_active_ns_offsets,
             _m2l_active_ns_sources, _m2l_active_ns_op_idx,
             _m2l_active_ns_row_pos, _m2l_active_ns_entry_pos );
-        const int rows =
-            detail::read_view_entry( _m2l_active_ns_row_pos, n_ns );
-        const int entries =
-            detail::read_view_entry( _m2l_active_ns_entry_pos, n_ns );
+        Kokkos::deep_copy( _m2l_active_ns_row_pos_h, _m2l_active_ns_row_pos );
+        Kokkos::deep_copy( _m2l_active_ns_entry_pos_h,
+                           _m2l_active_ns_entry_pos );
+        const int rows = _m2l_active_ns_row_pos_h( n_ns );
+        const int entries = _m2l_active_ns_entry_pos_h( n_ns );
         _m2l_ns_csr_targets = int_view( _m2l_active_ns_targets, range( rows ) );
         _m2l_ns_csr_offsets =
             int_view( _m2l_active_ns_offsets, range( rows + 1 ) );
@@ -3522,13 +3533,14 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
             _m2l_active_sh_targets, _m2l_active_sh_offsets,
             _m2l_active_sh_sources, _m2l_active_sh_op_idx,
             _m2l_active_sh_row_pos, _m2l_active_sh_entry_pos );
+        Kokkos::deep_copy( _m2l_active_sh_row_pos_h, _m2l_active_sh_row_pos );
+        Kokkos::deep_copy( _m2l_active_sh_entry_pos_h,
+                           _m2l_active_sh_entry_pos );
         for ( std::size_t d = 0; d < b.sh_depth_offsets.size(); ++d )
-            _m2l_sh_csr_depth_offsets[d] = detail::read_view_entry(
-                _m2l_active_sh_row_pos, b.sh_depth_offsets[d] );
-        const int rows =
-            detail::read_view_entry( _m2l_active_sh_row_pos, n_sh );
-        const int entries =
-            detail::read_view_entry( _m2l_active_sh_entry_pos, n_sh );
+            _m2l_sh_csr_depth_offsets[d] =
+                _m2l_active_sh_row_pos_h( b.sh_depth_offsets[d] );
+        const int rows = _m2l_active_sh_row_pos_h( n_sh );
+        const int entries = _m2l_active_sh_entry_pos_h( n_sh );
         _m2l_sh_csr_targets = int_view( _m2l_active_sh_targets, range( rows ) );
         _m2l_sh_csr_offsets =
             int_view( _m2l_active_sh_offsets, range( rows + 1 ) );
@@ -3566,9 +3578,10 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
                 out_s( j ) = fb_s( p );
             } );
         Kokkos::fence();
+        Kokkos::deep_copy( _m2l_active_fb_pos_h, pos );
         for ( std::size_t d = 0; d < b.fallback_offsets.size(); ++d )
             _m2l_fallback_offsets_host[d] =
-                detail::read_view_entry( pos, b.fallback_offsets[d] );
+                _m2l_active_fb_pos_h( b.fallback_offsets[d] );
         const int kept = _m2l_fallback_offsets_host.back();
         _m2l_fallback_targets = int_view( out_t, range( kept ) );
         _m2l_fallback_sources = int_view( out_s, range( kept ) );
