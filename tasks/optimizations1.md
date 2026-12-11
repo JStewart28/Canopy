@@ -55,7 +55,7 @@ timer scopes (`CANOPY_SCOPED_TIMER_DETAILED`, constants in
 
 | Key | Constant | Scope |
 |---|---|---|
-| `solve_cell_occupancy` | `TIMER_SOLVE_CELL_OCCUPANCY` | The `if ( _builder.complete_octants() )` block of `Solver::solve` (`src/Canopy_Solver.hpp:462-467`) |
+| `solve_cell_occupancy` | `TIMER_SOLVE_CELL_OCCUPANCY` | The `if ( _builder.complete_octants() )` block of `Solver::solve` (`src/Canopy_Solver.hpp:463-470`) |
 | `dn_compact_m2l` | `TIMER_DN_COMPACT_M2L` | The `compact_m2l_lists()` call inside the `dn_build_ilist` scope (`src/Canopy_DownwardSweep.hpp:4209-4217`) |
 | `ilist_s3_remap_kernels` | `TIMER_ILIST_S3_REMAP_KERNELS` | Inside `ilist_s3_remap` on the dense branch: from `"ilist_s3_remap_slots"` through `"ilist_s3_reset_slots"` (`:2825-2881`), ending with `execution_space().fence()`, before the `pair_op_idx` copy down |
 
@@ -145,10 +145,9 @@ covers that.
 
 ### O2 — one occupancy per solve
 
-`Solver::solve` (`src/Canopy_Solver.hpp:463-467`) calls
-`DownwardSweep::set_cell_occupancy( _builder.cells() )`
-(`src/Canopy_DownwardSweep.hpp:1395-1427`) and
-`P2P::set_cell_occupancy( _builder.cells() )` (`src/Canopy_P2P.hpp:153-185`).
+On the baseline (`436c8d1`), `Solver::solve` calls
+`DownwardSweep::set_cell_occupancy( _builder.cells() )` and
+`P2P::set_cell_occupancy( _builder.cells() )`.
 Each builds an $O(\text{cells})$ `std::vector<char>`, compares it with its
 stored copy, and on a change copies it into a `std::vector<int>`, uploads it
 to its own `"cell_occupied"` View and counts empties.
@@ -200,13 +199,13 @@ before either kernel runs.
 
 ### O3 — one copy per position View
 
-`compact_m2l_lists` (`src/Canopy_DownwardSweep.hpp:3380-3565`) reads its
-boundaries with `detail::read_view_entry` (`:1709-1716`), one `deep_copy` of
+On the baseline, `compact_m2l_lists` (`src/Canopy_DownwardSweep.hpp`) reads its
+boundaries with `detail::read_view_entry`, one `deep_copy` of
 one `int` each: two reads of the non-shared positions, `max_depth + 2` plus
 two of `_m2l_active_sh_row_pos` / `_m2l_active_sh_entry_pos`, and
 `max_depth + 2` of `_m2l_active_fb_pos`. O3 gives each of the five position
 Views a host mirror member (`create_mirror_view`, allocated with the output
-buffers at `:3430-3455`, only when the build count changes) and copies each
+buffers, only when the build count changes) and copies each
 whole View down once after its scan, then reads the boundaries from the
 mirror. `detail::read_view_entry` is deleted if no caller remains. On a host
 backend the mirror is the View and no copy happens.
@@ -361,15 +360,19 @@ them, so reverting O4+O5 alone is a clean revert of the newest commits.
   configured by `run_cmake_tuolumne.sh` (RelWithDebInfo, HIP, profiling level
   2). T1 creates all three. Suite output root:
   `/p/lustre5/stewartj/Canopy/opt_optimizations1/` (T1 creates it).
-- `sort_particles_by_leaf` rebuilds its sorted key table and its two Views on
-  every call (`src/Canopy_TreePartitioner.hpp:1305-1329`).
-- Each of `DownwardSweep` and `P2P` builds, compares and uploads its own
-  occupancy (`_cell_occupancy_host`, `_d_cell_occupied`, `_num_empty_cells`,
-  `_has_cell_occupancy`; `src/Canopy_DownwardSweep.hpp:1395-1427`,
-  `:1674-1679`; `src/Canopy_P2P.hpp:153-185`, `:329-338`). No timer covers
-  the calls in `Solver::solve`.
-- `compact_m2l_lists` runs inside the `dn_build_ilist` scope with no timer
-  of its own, and reads its boundaries entry by entry.
+- (T2) `sort_particles_by_leaf` rebuilds its sorted key table
+  (`_sorted_cell_keys`, `_sorted_cell_idx`) only when the cell keys differ
+  from `_sorted_cell_keys_source`; `sorted_key_table_builds()` counts
+  rebuilds.
+- (T2) `Solver::solve` updates one `CellOccupancy<memory_space> _occupancy`
+  (`src/Canopy_TreeBuilder.hpp`) inside `solve_cell_occupancy` and hands it
+  to `DownwardSweep` and `P2P` through `set_cell_occupancy( const
+  CellOccupancy& )`; each component stores its public fields in
+  `_cell_occupancy`, and the `std::vector<CellInfo>` overloads forward
+  through a private `_own_cell_occupancy`.
+- (T2) `compact_m2l_lists` runs inside the `dn_compact_m2l` scope and reads
+  its boundaries from host mirrors of the five position Views, one copy each;
+  `detail::read_view_entry` is deleted.
 - Stage 3's dense branch runs four kernels in `ilist_s3_remap` (three more
   under profiling) and ends with the `pair_op_idx` copy down
   (`:2821-2883`). The hash-map branch fills the mirror `_s3_pair_op_idx_h`
@@ -467,7 +470,7 @@ no `solve_cell_occupancy` row in either `rep_exact_*` config. The driver build
 log has no warning other than the HIP `-Wpass-failed` occupancy notes.
 Baseline medians: `optimizations1-progress-log.md`, `## T1`.
 
-### T2 — O1, O2, O3: sort-key cache, shared occupancy, one-copy boundaries — **NOT STARTED**
+### T2 — O1, O2, O3: sort-key cache, shared occupancy, one-copy boundaries — **DONE**
 **Depends on:** T1
 **Fill in:** `src/Canopy_TreePartitioner.hpp` (`sort_particles_by_leaf`,
 members, `sorted_key_table_builds()`); `src/Canopy_TreeBuilder.hpp`
@@ -516,6 +519,20 @@ and 2 after the key change (both directions of O1's validity rule),
 a new one after the flip (both backends) with fields `==` on SERIAL, and `occupancyCompaction`'s bad-occupancy check
 still failing as designed (`p2_rel > 1e-6`); the build log has no new
 warning.
+**Met.** Gate job `f3qKuAsRYWzj` (`run_ctest_optimizations1.flux t2
+'DownwardSweep|MultiSolve'`) ended `rc_serial=0 rc_hip=0`: SERIAL 12/12, HIP
+8/8; provenance HEAD `a47f260` (the last code commit), `git status
+--porcelain -- src tests` empty, binaries built after their last source
+change. `sortKeyTableCache` printed builds `1 1 2` with `keys_changed 1` and
+0 mismatches against a fresh partitioner at every rank count on both
+backends. `sharedOccupancy` printed generations unchanged across the two
+unchanged solves and new after the flip (e.g. np 1 `43 43 46`, np 6
+`51 51 54`), `components_on_other 0 0 0` and `flipped 1` at every rank count
+on both backends, and `field_mismatch 0 0 0` on SERIAL np 1–6.
+`occupancyCompaction`'s bad occupancy gave `p2_rel` from 6.1e-01 to 1.0 on
+every rank, so its `> 1e-6` check still fails the bad run as designed. The
+build logs have no warning other than the HIP `-Wpass-failed` occupancy
+notes. Details: `optimizations1-progress-log.md`, `## T2`.
 
 ### T3 — O6 stage 5 on the device; O4 fold the slot kernel; O5 fuse the breakdown — **NOT STARTED**
 **Depends on:** T1

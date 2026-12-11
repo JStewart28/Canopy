@@ -143,3 +143,145 @@ Observations:
 Gate script it runs first is `c760c8b`'s. T3, T5 — O4+O5 and O6 are judged
 against the fourth and fifth rows. T4 — reads the stage-key tables. V1 —
 compares against `$D/baseline/runs` from job `f3qBjg4irqwm`.
+
+## T2
+
+**Commits:** `d71c7e4` `[O1]`; `b491e5b`, `e7cbdc2`, `a47f260` `[O2]` (the
+last two fix `MultiSolve.sharedOccupancy` only, and land after `[O3]`);
+`21e887c` `[O3]`; this section's `[docs]` commit (design doc and log).
+**Jobs:** `f3qKuAsRYWzj`, `scripts/tuolumne/run_ctest_optimizations1.flux t2
+'DownwardSweep|MultiSolve'` (unchanged, `c760c8b`), job log
+`build-tuolumne/canopy-ctest-opt1.f3qKuAsRYWzj.log`, LastTest logs
+`build-tuolumne/ctest-opt1-t2-{serial,hip}.f3qKuAsRYWzj.LastTest.log`.
+`rc_serial=0 rc_hip=0`, SERIAL 12/12, HIP 8/8. Both directions shown:
+`sortKeyTableCache` builds `1 1 2` (reuse on unchanged keys, rebuild on
+changed keys) at every rank count on both backends; `sharedOccupancy`
+generation unchanged across unchanged solves and new after the flip (np 1–6
+SERIAL: `43 43 46`, `37 37 40`, `47 47 50`, `46 46 49`, `47 47 50`,
+`51 51 54`; HIP np 1–4 the same as SERIAL np 1–4), both components on the
+solver's generation after every solve (`components_on_other 0 0 0`), fields
+`==` on SERIAL (`field_mismatch 0 0 0`); `occupancyCompaction`'s bad
+occupancy `p2_rel` 6.1e-01–1.0, so the `> 1e-6` check still fails the bad run.
+An earlier Gate, `f3qKoLixmRgT` (HEAD `e7cbdc2`), failed only
+`sharedOccupancy` at np ≥ 2 on both backends with `Cabana::deep_copy:
+Attempted to deep copy AoSoA objects of different sizes` (a test bug, below);
+its logs are `build-tuolumne/canopy-ctest-opt1.f3qKoLixmRgT.log` and
+`ctest-opt1-t2-{serial,hip}.f3qKoLixmRgT.LastTest.log`.
+
+Decisions taken as given (not reopened):
+- Tasks are not reviewed one by one; T2 depended only on T1 being DONE, and
+  one `review-task` sweep after all tasks decides COMPLETE.
+- `sharedOccupancy` compares potentials and gradients `==` on SERIAL only;
+  on HIP it asserts only the generation behaviour (`Known_issues.md`, HIP not
+  bit-reproducible; `P2POccupancyCompaction` has no HIP tolerance to reuse).
+- Read-only diagnostics added for the test, and nothing else public beyond
+  the design's: `std::uint64_t cell_occupancy_generation() const` on
+  `DownwardSweep` and `P2P`, `const CellOccupancy<memory_space>&
+  cell_occupancy() const` on `Solver`.
+
+Signatures added: `int TreePartitioner::sorted_key_table_builds() const`;
+`template <class MemorySpace> struct CellOccupancy` with `bool update( const
+std::vector<CellInfo>& )` and `detail::next_cell_occupancy_generation()`
+(`src/Canopy_TreeBuilder.hpp`); `void set_cell_occupancy( const
+CellOccupancy<memory_space>& )` on `DownwardSweep` and `P2P`; the three
+diagnostics above. `detail::compact_csr_by_occupancy` and
+`detail::compact_nbr_list_by_occupancy` take the occupancy as a separate
+template parameter `OccView`, because `CellOccupancy::occupied` is a
+`View<const int*>` and the other arguments are `View<int*>` (my call; no
+caller outside the two components).
+
+Implementation choices (mine):
+- O1: the Views are reallocated only when the cell count changes, otherwise
+  rewritten in place on a rebuild; a rebuild happens after the previous
+  call's kernels have finished (the gather fences), and the host-to-device
+  `deep_copy` fences too. Validity is the key comparison only; `rebin` does
+  not invalidate.
+- O2: `CellOccupancy::update` compares the cells with its host copy without
+  allocating and returns early when they match. On a change it reallocates
+  `"cell_occupied"` if the extent differs, otherwise calls `Kokkos::fence`
+  before the in-place `deep_copy` (R6; the code comment says so). Each
+  component stores the handed-in occupancy's public fields in
+  `CellOccupancy<memory_space> _cell_occupancy` (its private host vector and
+  device View stay empty, so no $O(\text{cells})$ copy) and owns a private
+  `_own_cell_occupancy` behind the `std::vector<CellInfo>` overload, which
+  checks setup and the cell count with the existing texts, updates the own
+  occupancy and forwards. Generation 0 means "none set". The
+  `CellOccupancy` overload throws `std::invalid_argument` "the occupancy's
+  extent differs from the cell count of the last setup()" for a wrong extent.
+- O3: the five host mirrors are created next to the output buffers (only when
+  the build count changes); each position View is copied down once after its
+  scan. The fallback path keeps its explicit `Kokkos::fence()` before the
+  copy. `detail::read_view_entry` had no caller left and is deleted.
+- Reference mechanism of `sharedOccupancy`: the same solver. After each
+  `solve` (and after the generation checks), the test reaches the components
+  through `const_cast` (the `P2POccupancyCompaction` pattern), hands them the
+  occupancy through the `std::vector<CellInfo>` overloads, and reruns
+  `solve`'s three stages by hand (`upward.execute`, `downward.execute`,
+  `p2p.execute`) into fresh views, then compares with `solver.potential()` /
+  `gradient()`. The next `solve` hands the solver's occupancy back (a new
+  generation from the components' view), so the generation checks after it
+  also cover switching back from the own occupancy. The reference runs on
+  both backends; HIP prints its mismatch count but asserts nothing on it.
+- Occupancy flip: every eighth particle is reflected through the cloud
+  centre (`x -> 0.65 - x`), then `auto_maintain`; the test asserts (all-reduced)
+  that the occupancy by cell key changed.
+- `sortKeyTableCache` uses its own `TreeBuilder` and `TreePartitioner` (no
+  partition step); the reference is a fresh builder and partitioner on a copy
+  of the particles taken before each sort, compared on cell keys,
+  `leaf_particle_offsets()` and `particle_leaf_cell_idx()`. Moving every
+  fourth particle halfway toward the low corner changed the cell keys at
+  every rank count.
+
+Build (from `build-tuolumne/`, spack env active):
+`make -j 32 Canopy_Test_DownwardSweep_MPI_SERIAL Canopy_Test_DownwardSweep_MPI_HIP Canopy_Test_MultiSolve_MPI_SERIAL Canopy_Test_MultiSolve_MPI_HIP 2>&1 | tee build-T2.log`,
+271 s, built both DownwardSweep targets and stopped at
+`Canopy_Test_MultiSolve_MPI_SERIAL` (my test used `P_ORDER` without
+`using namespace MultiSolveTest`). Rebuilds of only the fix's targets:
+`make -j 32 Canopy_Test_MultiSolve_MPI_SERIAL Canopy_Test_MultiSolve_MPI_HIP`,
+436 s (`build-T2b.log`, after `e7cbdc2`) and 433 s (`build-T2c.log`, after
+`a47f260`). No warning in any of the three logs other than the HIP
+`-Wpass-failed` occupancy notes. No `.clang-tidy` or `compile_commands.json`
+exists, so clang-tidy was not run.
+
+Only running revealed:
+- `sharedOccupancy` first copied the particles to a host AoSoA of size `npp`
+  after `setup`, which had migrated them; at np ≥ 2 the sizes differ and
+  `Cabana::deep_copy` throws. Fixed by resizing the host copy (`a47f260`).
+- On HIP the by-hand reference differs from `solve()` in a few field entries
+  at np ≥ 2 (`field_mismatch` 5/2/3, 0/4/3, 10/6/10 at np 2/3/4) and in none
+  at np 1: the known run-to-run non-reproducibility, not asserted.
+- The Gate script prints `jobid: nojob` and names its LastTest copies
+  `ctest-opt1-<tag>-{serial,hip}.nojob.LastTest.log`: `FLUX_JOB_ID` is not set
+  in the batch script's environment. I copied each run's pair to the
+  `.<jobid>.` names given above; the `.nojob.` files are overwritten by every
+  Gate run. The script is left unchanged (the prompt said to use it as is).
+
+Checks: `git diff 436c8d1 -- src | grep -nE
+'KOKKOS_CLASS_LAMBDA|\[=\]|this->|KOKKOS_ENABLE_|MPI_'` hits only the
+unchanged context line `MPI_Comm _comm;` of `TreePartitioner`; no added line
+matches. The history-wording grep over the T2 diff is empty. `git diff
+733de98 -- src/Canopy_Profiling.hpp` is empty; `solve_cell_occupancy` wraps
+the `_occupancy.update` and the two hand-offs. **Removes** confirmed by
+`grep` over `src` and `tests`: no `sorted_keys_d`, `sorted_cell_idx_d`,
+`_cell_occupancy_host`, `_d_cell_occupied`, `_num_empty_cells`,
+`_has_cell_occupancy` or `read_view_entry` remains.
+
+Revert note for V1: `[O2]` and `[O3]` both edit `compact_m2l_lists`
+(`[O2]` the occupancy reads, `[O3]` the boundary reads a few lines below).
+Reverting `[O2]` alone while keeping `[O3]` may need a manual merge there;
+reverting `[O3]` alone is clean.
+
+Design-doc corrections (in this section's `[docs]` commit): the Measurement
+table cites `src/Canopy_Solver.hpp:463-470`; Approach O2 and O3 describe the
+baseline without line numbers that T2 moved; Current state describes the
+code after T2 (the "No timer covers ..." sentence is gone).
+
+Optimization opportunity noticed (recorded here only; `Optimizations.md` is
+V1's): `CellOccupancy::update` still walks all cells on every solve to
+compare; a `TreeBuilder` counter of `global_count` writes would make the
+unchanged case O(1), at the cost of the same "every writer must bump it" risk
+that O1's deviation avoids.
+
+**Affects:** V1 — judges O1–O3 against T1's rows; the revert note above
+applies if O2 is rejected and O3 kept. Gate users (T3, T5) — the LastTest
+copies are named `.nojob.`, so copy them to the job ID after each run.
