@@ -57,7 +57,7 @@ timer scopes (`CANOPY_SCOPED_TIMER_DETAILED`, constants in
 |---|---|---|
 | `solve_cell_occupancy` | `TIMER_SOLVE_CELL_OCCUPANCY` | The `if ( _builder.complete_octants() )` block of `Solver::solve` (`src/Canopy_Solver.hpp:463-470`) |
 | `dn_compact_m2l` | `TIMER_DN_COMPACT_M2L` | The `compact_m2l_lists()` call inside the `dn_build_ilist` scope (`src/Canopy_DownwardSweep.hpp:4209-4217`) |
-| `ilist_s3_remap_kernels` | `TIMER_ILIST_S3_REMAP_KERNELS` | Inside `ilist_s3_remap` on the dense branch: from the first remap kernel (`"ilist_s3_remap_slots"` at the baseline, `"ilist_s3_remap_pairs"` after O4) through `"ilist_s3_reset_slots"` (`:2918-2977`), ending with `execution_space().fence()`, before the baseline's `pair_op_idx` copy down |
+| `ilist_s3_remap_kernels` | `TIMER_ILIST_S3_REMAP_KERNELS` | Inside `ilist_s3_remap` on the dense branch: from the first remap kernel (`"ilist_s3_remap_slots"` at the baseline, `"ilist_s3_remap_pairs"` after O4) through `"ilist_s3_reset_slots"` (`:3008-3067`), ending with `execution_space().fence()`, before the baseline's `pair_op_idx` copy down |
 
 The new drivers print every key in `timer_totals()`
 (`examples/06_maintain_replay/maintain_replay.cpp:225-300`), so no driver
@@ -212,7 +212,7 @@ backend the mirror is the View and no copy happens.
 
 ### O4 — fold the remap's slot kernel into the compaction scan
 
-On the dense branch the compaction scan `"ilist_s3_compact"` (`:2855-2870`)
+On the dense branch the compaction scan `"ilist_s3_compact"` (`:2945-2960`)
 selects the first-occurrence pairs ($p$ with `table( pair_slot( p ) ) == p`)
 and writes their slots to `distinct` in increasing $p$. Then
 `"ilist_s3_remap_slots"` overwrites `table( distinct( i ) )` with the column
@@ -227,7 +227,7 @@ that kernel writes an entry another thread reads (first-occurrence entries
 are written only by the scan), and the scan writes only `distinct` and
 `d_pair_op_idx`, which it never reads, so the result does not depend on how
 many passes `parallel_scan` makes. `effective_op_cap` is computed before
-stage 3 (`:2201`). The slot table holds first-occurrence pair indices until
+stage 3 (`:2303`). The slot table holds first-occurrence pair indices until
 `"ilist_s3_reset_slots"`; the comment at the table member says so.
 `"ilist_s3_remap_slots"` is deleted.
 
@@ -235,7 +235,7 @@ stage 3 (`:2201`). The slot table holds first-occurrence pair indices until
 
 Under `CANOPY_ENABLE_PROFILING` the dense remap runs three
 `"ilist_s3_remap_breakdown"` `parallel_reduce`s over targets, one per reason
-(`:2939-2968` after O5). O5 runs one `RangePolicy` `parallel_reduce` over targets
+(`:3029-3058` after O5). O5 runs one `RangePolicy` `parallel_reduce` over targets
 whose value type is a struct of three `long long` (dropped, range guard,
 count cap) with `KOKKOS_INLINE_FUNCTION` `operator+=` and a zero default,
 passed as the single result argument. It is not a `TeamPolicy` reduction with
@@ -259,8 +259,9 @@ is resolved with O6.
 **Pair order is load-bearing.** Targets are ordered by (depth,
 `target_idx`); each target's sources in plan order, which is ascending source
 key (`CommunicationPlan::sort_interaction_lists`,
-`src/Canopy_CommunicationPlan.hpp:1053-1108`); shared targets are kept on
-rank 0 only (`src/Canopy_DownwardSweep.hpp:2046-2060`). Operator columns are
+`src/Canopy_CommunicationPlan.hpp:1071-1126`); shared targets are kept on
+rank 0 only (the plan emits their pairs there, and stage 1 throws
+`std::logic_error` on one reaching another rank). Operator columns are
 admitted in first-occurrence pair order and capped in that order, so the CSR,
 every `op_idx`, the fallback table and `LaplaceSolve.bitForBitArtifacts`'s
 hashes depend on it. O6 reproduces it exactly.
@@ -281,23 +282,21 @@ order (which is already ascending depth), with per-depth offsets. Only
 `_m2l_fallback_count_per_active_depth` ($O(\text{max\_depth})$ ints) come to
 the host. Output Views are allocated fresh per rebuild, as the host stage 5's
 `upload_int` did: `compact_m2l_lists`'s alias check (R2 of
-opt-admissible-maintain) relies on that. `pair_source` goes up in the dense
-branch's stage-3 upload beside `pair_source_key` (`:2736-2745`), with
-`entry_target_idx` and `entry_shared`, until T5 produces it on the device;
-the hash-map branch uploads the per-target inputs, `pair_source` and its
-`pair_op_idx` together after its remap, in an `ilist_s5_device_upload`
-scope (`:2627-2648`). Per build this removes the eight CSR uploads (8 B/pair) and the
-`pair_op_idx` copy down (4 B/pair) and adds the `pair_source` upload
-(4 B/pair).
+opt-admissible-maintain) relies on that. Stage 1 writes the per-target
+inputs and `pair_source` on the device (T5), so the dense branch uploads
+none of them, and the hash-map branch uploads only its `pair_op_idx`, after
+its remap, in an `ilist_s5_device_upload` scope (`:2751-2758`). Per build
+stage 5 on the device removes the eight CSR uploads (8 B/pair) and the
+`pair_op_idx` copy down (4 B/pair).
 
 **Stages 1–2 (T5).** Stage 1 reads `M2LPlan::interaction_lists`, a host
 `std::unordered_map` of per-target vectors (`src/Canopy_CommunicationPlan.hpp:88-98`).
 The indexed plan build (`FmmConfig::indexed_comm_plan`, default `true`,
 `src/Canopy_Solver.hpp:161`) emits every M2L pair as `(target, source)`
 indices into `cells` into `_m2l_emits` during its traversal
-(`src/Canopy_CommunicationPlan.hpp:1304-1320`), on the compute rank only
+(`src/Canopy_CommunicationPlan.hpp:1322-1338`), on the compute rank only
 (rank 0 for a shared target), and keeps the vector until the next build
-clears it (`:1377`). O6 exposes it read-only as
+clears it (`:1395`). O6 exposes it read-only as
 `const std::vector<std::pair<int, int>>& m2l_emissions() const`, valid only
 after an indexed build (throws `std::logic_error` otherwise). Stage 1 uploads
 it (8 B/pair) and orders it on the device by (target depth, `target_idx`,
@@ -383,13 +382,23 @@ them, so reverting O4+O5 alone is a clean revert of the newest commits.
   (`"ilist_s3_remap_pairs"`, one `"ilist_s3_remap_breakdown"` reduction under
   profiling, `"ilist_s3_reset_slots"`); `pair_op_idx` stays on the device.
   The hash-map branch fills the mirror `_s3_pair_op_idx_h` and uploads it
-  with stage 5's other inputs after its remap.
-- (T3) Stage 5 runs in `execution_space` (`:3231-3487`) from the device
+  after its remap (T5: the only upload left in that branch).
+- (T3) Stage 5 runs in `execution_space` (`:3321-3577`) from the device
   Views `_s3_entry_{target_idx,depth,shared,offset}`, `_s3_pair_source` and
   `_s3_pair_op_idx`, with `_s5_*` scratch; only the per-depth tables come to
-  the host. Stages 1 and 2 run on the host (`:2015-2150`); stage 1 fills the
-  host mirrors of the `_s3_entry_*` and `_s3_pair_*` Views.
-- `CommunicationPlan` keeps `_m2l_emits` private (`:345`).
+  the host.
+- (T5) Stages 1 and 2 run in `execution_space` (`:2054-2251`): stage 1
+  uploads the plan's pairs (`m2l_emissions()`, or a host flatten of a
+  hash-driven plan's lists into `_s1_flat_pairs`) into `_s1_pairs`; stage 2
+  ranks the cells by (depth, index) and by key and sorts the packed pair
+  keys `_s2_pair_keys` with `Kokkos::sort`; stage 1 then decodes them into
+  the `_s3_entry_*` and `_s3_pair_*` Views. The dense branch uploads
+  nothing; the hash-map branch copies `entry_key`, `entry_depth`,
+  `entry_offset` and `pair_source_key` down to their mirrors first.
+- (T5) `CommunicationPlan::m2l_emissions()` returns `_m2l_emits`
+  (`src/Canopy_CommunicationPlan.hpp:259`) and throws `std::logic_error`
+  unless the private flag `_m2l_emits_valid`, set by `build()` for the build
+  it finished, says that build was indexed.
 - Gate stems DownwardSweep, MultiSolve and LaplaceSolve passed SERIAL np 1–6
   and HIP np 1–4 at the end of opt-ilist-build and opt-admissible-maintain
   (their `## Sweep` sections). Known pre-existing issues: `Known_issues.md`
@@ -548,7 +557,7 @@ notes. Details: `optimizations1-progress-log.md`, `## T2`.
 **Depends on:** T1
 **Fill in:** `src/Canopy_DownwardSweep.hpp`: stage 3's upload (add
 `pair_source`), the hash-map branch (upload `pair_op_idx`), the dense
-branch's scan, remap and breakdown, stage 5 (`:3231-3487` after T3), new members for
+branch's scan, remap and breakdown, stage 5 (`:3321-3577` after T5), new members for
 the device `pair_source` and the per-target `entry_target_idx` and
 `entry_shared` Views (labels `"ilist_s3_<name>"`, grown by `grow`);
 `tests/tstDownwardSweep.hpp` (new `DownwardSweepCaching.csrMatchesPlan`).
@@ -667,7 +676,7 @@ from a per-build `sort_by_key` of the cell keys, not from O1's table, which
 summed over the eight warmB configs, against 522.9 ms now, and lower in
 every config.
 
-### T5 — O6 stages 1–2 on the device from the plan's emissions — **NOT STARTED**
+### T5 — O6 stages 1–2 on the device from the plan's emissions — **DONE**
 **Depends on:** T3, T4
 **Fill in:** `src/Canopy_CommunicationPlan.hpp` (`m2l_emissions()`);
 `src/Canopy_DownwardSweep.hpp` (stages 1–2, stage 3's uploads, the
@@ -754,6 +763,26 @@ and HIP and `LaplaceSolve.bitForBitArtifacts`; `m2l_emissions()` on a plan
 built with `indexed_comm_plan` off throws `std::logic_error` (asserted in
 `csrMatchesPlan`); `git grep -n 'TargetRecord\|ilist_s1_fill_pairs' src` is
 empty; the build log has no new warning.
+
+**Met.** Gate job `f3qLSajBueY7`
+(`run_ctest_optimizations1.flux t5 'DownwardSweep|LaplaceSolve'`) ended
+`rc_serial=0 rc_hip=0`, SERIAL 12/12, HIP 8/8; flux COMPLETED, run 3.6 min;
+provenance HEAD `ae9f413` (the only code commit), `git status --porcelain --
+src tests` empty, the four binaries built 09:29–09:36 after it (09:27).
+`csrMatchesPlan` OK on all 21 SERIAL and 10 HIP rank processes. Its existing
+arms still match the host reference and reject the swapped copy (168 SERIAL
+and 80 HIP `[csr-matches-plan]` lines, none `swapped_diffs=0`). The new arm's
+84 SERIAL and 40 HIP `[csr-indexed-vs-hash]` lines (both bases, both
+classify settings, every rank process) all read `diffs=0` (the indexed and
+hash-driven sweeps equal element for element), `swapped_diffs=1` (the
+swapped copy is rejected) and `emissions_throw=1` (`m2l_emissions()` threw
+`std::logic_error` on the hash-driven plan), with `emissions` equal to
+`list_pairs` on every line (1416–25060 pairs, shared pairs on rank 0 at
+np ≥ 2). `LaplaceSolve.bitForBitArtifacts` OK at SERIAL np 1–2 and skipped
+elsewhere as written. The `git grep` is empty; `build-T5.log` has only the
+HIP `-Wpass-failed` notes on `UpwardSweep::run_m2m_at_depth` and
+`DownwardSweep::run_m2l_fallback_at_depth`. Details:
+`optimizations1-progress-log.md`, `## T5`.
 
 ### V1 — Run the suite, judge O1–O6, settle `Optimizations.md` — **NOT STARTED**
 **Depends on:** T2, T3, T5

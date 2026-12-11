@@ -855,3 +855,165 @@ no prompt file `tasks/optimizations1_T4.md` remains.
    21; either fits the 5 bits the packing reserves.
 
 **Affects:** none
+
+## T5
+
+**Commits:** `[O6]` `ae9f413` (stages 1–2 in `execution_space`,
+`m2l_emissions()`, the stage-3 upload changes, the new `csrMatchesPlan` arm,
+the `README.md` `indexed_comm_plan` row); `[docs]` this section's commit
+(design doc and log).
+**Jobs:** Gate `f3qLSajBueY7`, `scripts/tuolumne/run_ctest_optimizations1.flux
+t5 'DownwardSweep|LaplaceSolve'` (unchanged, `c760c8b`), job log
+`build-tuolumne/canopy-ctest-opt1.f3qLSajBueY7.log`, LastTest copies
+`build-tuolumne/ctest-opt1-t5-{serial,hip}.f3qLSajBueY7.LastTest.log` (copied
+from the `.nojob.` files right after the job ended). Flux COMPLETED, queue
+wait 1 s, run 3.6 min. Provenance HEAD `ae9f413`, `git status --porcelain --
+src tests` empty, binaries stamped 09:29:40 (DownwardSweep SERIAL), 09:32:40
+(DownwardSweep HIP), 09:34:18 (LaplaceSolve SERIAL), 09:36:53 (LaplaceSolve
+HIP), all after the commit (09:27:44). `rc_serial=0 rc_hip=0`, SERIAL 12/12,
+HIP 8/8. Both directions, from the LastTest logs:
+- Pass direction: `csrMatchesPlan` OK on 21 SERIAL and 10 HIP rank processes,
+  none FAILED. Its existing arms (device stages 1–2 against the host
+  reference from the plan's lists) match for both bases, both classify
+  settings and both caps. The new arm prints 84 SERIAL and 40 HIP
+  `[csr-indexed-vs-hash]` lines, all `diffs=0`: the sweep built from the
+  hash-driven plan (host flatten) equals the one built from the indexed
+  plan (emissions) element for element. `emissions` equals `list_pairs` on
+  every line (1416–25060 pairs per rank; np 2 rank 0: 12517 pairs, 657 of
+  them shared). `LaplaceSolve.bitForBitArtifacts` OK on the 3 SERIAL np 1–2
+  processes, skipped elsewhere as written.
+- Failure direction: all 168 SERIAL and 80 HIP `[csr-matches-plan]` lines
+  have `swapped_diffs=2`, and all new-arm lines `swapped_diffs=1` (the arm
+  swaps sources only), so the comparator still rejects a permuted row;
+  every new-arm line has `emissions_throw=1`, so `m2l_emissions()` threw
+  `std::logic_error` on the plan built with `set_indexed_build( false )`.
+
+Decisions taken as given (not reopened):
+- T5 **Do** as T4 settled it: `Kokkos::sort` of packed `uint64_t` pair keys
+  `(tgt_rank << 31) | src_rank`; the target order from `Kokkos::sort` of
+  `(uint64_t( depth ) << 32) | c`; the key order from
+  `Kokkos::Experimental::sort_by_key`; no BinSort, no team sort; no device
+  rank or shared filter, a shared target on a rank ≠ 0 throws; the host
+  flatten of a non-indexed plan throws on a target missing from
+  `_key_to_cell_idx`.
+- `m2l_emissions()` tests the private flag `_m2l_emits_valid`, which `build()`
+  clears on entry and sets to `_indexed_build` on completion, not
+  `indexed_build()`: the hash-driven build leaves `_m2l_emits` stale
+  (`## T4`, answer 2). Clearing it on entry also leaves it false after a
+  build that throws.
+- The pair-count check runs on both paths: the uploaded vector's size
+  (`m2l_emissions().size()` or the flatten's) against the sum of
+  `interaction_lists`' sizes, `std::logic_error` on a difference.
+- The source-key rank does not use O1's sorted table (`## T4`, answer 4).
+- New device Views are labelled members grown with the existing
+  `grow_view`/`grow`; the host flatten vector is a member. On host backends
+  `sort_by_key` allocates its own permutation View
+  (`Kokkos::sort_by_key_via_sort::permute`) on every call; that allocation
+  is Kokkos's, not ours.
+
+Signatures and members added:
+- `const std::vector<std::pair<int, int>>& CommunicationPlan::m2l_emissions()
+  const`; private `bool _m2l_emits_valid`.
+- `DownwardSweep` private members: `_s1_pairs`
+  (`View<std::pair<int, int>*, memory_space>`, `"ilist_s1_pairs"`),
+  `_s1_flat_pairs` (`std::vector<std::pair<int, int>>`), `_s2_cell_order`
+  and `_s2_pair_keys` (`View<std::uint64_t*>`), `_s2_tgt_rank`,
+  `_s2_key_idx`, `_s2_src_rank` (`View<int*>`), `_s2_cell_keys`
+  (`View<MortonKey*>`), labels `"ilist_s2_<name>"`. `_s3_entry_shared_h`
+  is deleted: nothing reads it once stage 1 writes `_s3_entry_shared` on the
+  device.
+- No signature changed.
+
+Implementation choices (mine):
+- The emissions go up as a `View<std::pair<int, int>*>` filled by one
+  `deep_copy` from an unmanaged host View over the vector's storage, so no
+  host repacking; the kernel reads `.first`/`.second` by reference.
+- No head-flag scratch View: one `parallel_scan` (`"ilist_s1_fill_entries"`)
+  over the sorted pair keys decodes each pair, writes `_s3_pair_source` and
+  `_s3_pair_source_key` in its final pass, and on a head writes the entry's
+  key, depth, target index, shared flag and offset at the exclusive count.
+  So the entry Views are grown before the scan to `min( pairs, cells )`, an
+  upper bound on the entry count; the count comes back as the scan's
+  result, and `offset( n_entries ) = P` is one scalar `deep_copy`.
+- The shared check is a `parallel_reduce` over entries, run only when
+  `_rank != 0`.
+- Kernels: `"ilist_s2_cell_sort_keys"`, `"ilist_s2_cell_ranks"`,
+  `"ilist_s2_pair_keys"`, `"ilist_s1_fill_entries"`,
+  `"ilist_s1_shared_check"`; all `KOKKOS_LAMBDA` over local copies inside
+  the public `build_interaction_list_device`.
+- Scopes: first `ilist_s1_collect_entries` (list-size sum on the host,
+  flatten or emissions, count check, upload; ends with the fencing
+  `deep_copy`); `ilist_s2_sort_by_depth` (the three sorts and scatters; ends
+  with `exec.fence()`); second `ilist_s1_collect_entries` (grow, scan, offset
+  `deep_copy`, shared check; ends with the scan's host result and the
+  scalar `deep_copy`). The hash-map branch opens with an
+  `ilist_s3_classify_shard` scope holding its copies down (`entry_key`,
+  `entry_depth`, `entry_offset` to `n_entries + 1`, `pair_source_key`, and
+  `entry_target_idx`, `pair_source` under `CANOPY_ENABLE_DEBUG`), ahead of
+  `entry_begin`; its `ilist_s5_device_upload` uploads only `pair_op_idx`.
+  The dense branch's `ilist_s3_classify_shard` holds only its classify
+  kernel and the `key_outside` copy down.
+- The new `csrMatchesPlan` arm runs at the default cap after the existing
+  default-cap arms and before the cap change, for both classify settings,
+  with a second `DownwardSweep` set up from the fixture's `upward` (same
+  softening and root half-width) and a second plan with
+  `set_indexed_build( false )` on the fixture's cells, ownership and owner
+  map. It checks `m2l_emissions().size()` of the fixture's plan against the
+  list sizes and that the hash-driven plan's `m2l_emissions()` throws.
+
+Build (from `build-tuolumne/`, spack env active):
+`make -j 32 Canopy_Test_DownwardSweep_MPI_SERIAL Canopy_Test_DownwardSweep_MPI_HIP Canopy_Test_LaplaceSolve_MPI_SERIAL Canopy_Test_LaplaceSolve_MPI_HIP 2>&1 | tee build-T5.log`,
+540 s, `make rc=0`, one build. Before it, a `-fsyntax-only` compile of the
+HIP DownwardSweep test source with its target's flags (no object written)
+was clean. `build-T5.log` has no warning other than the four HIP
+`-Wpass-failed` occupancy notes on `UpwardSweep::run_m2m_at_depth` and
+`DownwardSweep::run_m2l_fallback_at_depth` (two each). No
+`compile_commands.json` or `.clang-tidy`, so clang-tidy was not run.
+
+Checks: `git grep -n 'TargetRecord\|ilist_s1_fill_pairs' src` is empty;
+`git grep -w` over `src` and `tests` finds no `TargetRecord` or
+`PlanSources`, and `records` only in unrelated comments
+(`src/Canopy_CommunicationPlan.hpp:748-749`,
+`src/Canopy_CartesianTaylorBasis.hpp`, test data); the stage-2 `std::sort`
+is gone (the two left in `src/Canopy_DownwardSweep.hpp`, `:3825` and
+`:4300`, sort other lists in other functions); neither stage-3 branch
+uploads `pair_source_key` or `pair_source`; every `h_dc_for_filter` line is
+under `CANOPY_ENABLE_DEBUG` (`:2049-2052`, readers `:2317`, `:2415`, `:2507`,
+the first in the classify-pairs block before the branch split). Over the
+added lines of `git diff 436c8d1 -- src`, no `KOKKOS_CLASS_LAMBDA`, `[=]`,
+`this->`, `KOKKOS_ENABLE_` or `MPI_`; the history-wording grep over `git diff
+436c8d1` hits only this log's earlier text and the Conventions table's own
+row. `git diff 733de98 -- src/Canopy_Profiling.hpp` and `git diff 436c8d1 --
+Optimizations.md` are empty.
+
+Only running revealed: nothing; the build and the Gate passed first time.
+
+Design-doc corrections (in this section's `[docs]` commit): Current state's
+`(T3)` stage-5 bullet cites `:3321-3577` and describes stage 5 only;
+new `(T5)` bullets describe the device stages 1–2 (`:2054-2251`) and
+`m2l_emissions()` with its flag (replacing "`CommunicationPlan` keeps
+`_m2l_emits` private"); the hash-map bullet says `pair_op_idx` is that
+branch's only upload. Approach "Stage 5 (T3)" says, in the present tense,
+that the dense branch uploads none of stage 5's inputs and the hash-map
+branch only `pair_op_idx` (`:2751-2758`). "Pair order" cites
+`sort_interaction_lists` at `:1071-1126` and states the rank-0 rule as the
+plan's emission rule checked by stage 1. Moved citations: Measurement
+`ilist_s3_remap_kernels` `:3008-3067`, O4 `:2945-2960` and `:2303`, O5
+`:3029-3058`, T3 **Fill in** `:3321-3577`, "Stages 1–2 (T5)"
+`emit_m2l_pair_indexed` `:1322-1338` and the clear `:1395`. In code: the
+`set_indexed_build` comment and the `README.md:63` row say that the
+emissions are grouped and only the sends, receives and ghosts
+de-duplicated (`## T4 review`, nit 1).
+
+Optimization opportunities noticed (recorded here only; `Optimizations.md`
+is V1's): on host backends the emission upload is a host-to-host copy of
+8 B/pair into `_s1_pairs`, which an unmanaged View over the plan's vector
+would avoid; `sort_by_key` allocates its permutation on every build on host
+backends, and rocThrust probably its temporary storage on HIP (`## T4`,
+answer 6), both visible in `ilist_s2_sort_by_depth`; the host sum of list
+sizes for the count check walks every target's list once per build.
+
+**Affects:** V1 — stage 3's uploads leave `ilist_s3_classify_shard` (dense
+branch) and the hash-map branch gains its copies down there, so O6's gain
+reads over `ilist_s1_* + ilist_s2_* + ilist_s3_classify_shard` together, as
+`## T4` said; the new `ilist_s2_*` kernel labels carry no timer key.
