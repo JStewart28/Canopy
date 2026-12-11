@@ -57,7 +57,7 @@ timer scopes (`CANOPY_SCOPED_TIMER_DETAILED`, constants in
 |---|---|---|
 | `solve_cell_occupancy` | `TIMER_SOLVE_CELL_OCCUPANCY` | The `if ( _builder.complete_octants() )` block of `Solver::solve` (`src/Canopy_Solver.hpp:463-470`) |
 | `dn_compact_m2l` | `TIMER_DN_COMPACT_M2L` | The `compact_m2l_lists()` call inside the `dn_build_ilist` scope (`src/Canopy_DownwardSweep.hpp:4209-4217`) |
-| `ilist_s3_remap_kernels` | `TIMER_ILIST_S3_REMAP_KERNELS` | Inside `ilist_s3_remap` on the dense branch: from `"ilist_s3_remap_slots"` through `"ilist_s3_reset_slots"` (`:2825-2881`), ending with `execution_space().fence()`, before the `pair_op_idx` copy down |
+| `ilist_s3_remap_kernels` | `TIMER_ILIST_S3_REMAP_KERNELS` | Inside `ilist_s3_remap` on the dense branch: from the first remap kernel (`"ilist_s3_remap_slots"` at the baseline, `"ilist_s3_remap_pairs"` after O4) through `"ilist_s3_reset_slots"` (`:2918-2977`), ending with `execution_space().fence()`, before the baseline's `pair_op_idx` copy down |
 
 The new drivers print every key in `timer_totals()`
 (`examples/06_maintain_replay/maintain_replay.cpp:225-300`), so no driver
@@ -212,7 +212,7 @@ backend the mirror is the View and no copy happens.
 
 ### O4 — fold the remap's slot kernel into the compaction scan
 
-On the dense branch the compaction scan `"ilist_s3_compact"` (`:2765-2780`)
+On the dense branch the compaction scan `"ilist_s3_compact"` (`:2855-2870`)
 selects the first-occurrence pairs ($p$ with `table( pair_slot( p ) ) == p`)
 and writes their slots to `distinct` in increasing $p$. Then
 `"ilist_s3_remap_slots"` overwrites `table( distinct( i ) )` with the column
@@ -227,7 +227,7 @@ that kernel writes an entry another thread reads (first-occurrence entries
 are written only by the scan), and the scan writes only `distinct` and
 `d_pair_op_idx`, which it never reads, so the result does not depend on how
 many passes `parallel_scan` makes. `effective_op_cap` is computed before
-stage 3 (`:2142`). The slot table holds first-occurrence pair indices until
+stage 3 (`:2201`). The slot table holds first-occurrence pair indices until
 `"ilist_s3_reset_slots"`; the comment at the table member says so.
 `"ilist_s3_remap_slots"` is deleted.
 
@@ -235,7 +235,7 @@ stage 3 (`:2142`). The slot table holds first-occurrence pair indices until
 
 Under `CANOPY_ENABLE_PROFILING` the dense remap runs three
 `"ilist_s3_remap_breakdown"` `parallel_reduce`s over targets, one per reason
-(`:2840-2874`). O5 runs one `RangePolicy` `parallel_reduce` over targets
+(`:2939-2968` after O5). O5 runs one `RangePolicy` `parallel_reduce` over targets
 whose value type is a struct of three `long long` (dropped, range guard,
 count cap) with `KOKKOS_INLINE_FUNCTION` `operator+=` and a zero default,
 passed as the single result argument. It is not a `TeamPolicy` reduction with
@@ -260,7 +260,7 @@ is resolved with O6.
 `target_idx`); each target's sources in plan order, which is ascending source
 key (`CommunicationPlan::sort_interaction_lists`,
 `src/Canopy_CommunicationPlan.hpp:1053-1108`); shared targets are kept on
-rank 0 only (`src/Canopy_DownwardSweep.hpp:1990-2008`). Operator columns are
+rank 0 only (`src/Canopy_DownwardSweep.hpp:2046-2060`). Operator columns are
 admitted in first-occurrence pair order and capped in that order, so the CSR,
 every `op_idx`, the fallback table and `LaplaceSolve.bitForBitArtifacts`'s
 hashes depend on it. O6 reproduces it exactly.
@@ -269,7 +269,7 @@ hashes depend on it. O6 reproduces it exactly.
 `entry_target_idx`, `entry_depth`, `entry_shared`, `entry_offset`, and the
 per-pair `pair_source` and `pair_op_idx`. Records are already in (depth,
 `target_idx`) order, so partitioning into non-shared and shared preserves
-that order and the stage-5 `std::sort` (`:3168-3192`) is not needed. The
+that order and the host stage 5's `std::sort` is not needed. The
 device stage 5 computes, by scans over targets, each target's row in its CSR
 and its first entry, writes `targets` and `offsets`, gathers `sources` and
 `op_idx` per target with `TeamThreadRange`, computes
@@ -279,11 +279,14 @@ $[0, \text{max\_depth}]$, targets in entry order and each target's pairs in
 order (which is already ascending depth), with per-depth offsets. Only
 `_m2l_sh_csr_depth_offsets`, `_m2l_fallback_offsets_host` and
 `_m2l_fallback_count_per_active_depth` ($O(\text{max\_depth})$ ints) come to
-the host. Output Views are allocated fresh per rebuild, as `upload_int` does
-now (`:3350-3363`): `compact_m2l_lists`'s alias check (R2 of
-opt-admissible-maintain) relies on that. `pair_source` goes up in stage 3's
-upload beside `pair_source_key` (`:2644-2658`) until T5 produces it on the
-device. Per build this removes the eight CSR uploads (8 B/pair) and the
+the host. Output Views are allocated fresh per rebuild, as the host stage 5's
+`upload_int` did: `compact_m2l_lists`'s alias check (R2 of
+opt-admissible-maintain) relies on that. `pair_source` goes up in the dense
+branch's stage-3 upload beside `pair_source_key` (`:2736-2745`), with
+`entry_target_idx` and `entry_shared`, until T5 produces it on the device;
+the hash-map branch uploads the per-target inputs, `pair_source` and its
+`pair_op_idx` together after its remap, in an `ilist_s5_device_upload`
+scope (`:2627-2648`). Per build this removes the eight CSR uploads (8 B/pair) and the
 `pair_op_idx` copy down (4 B/pair) and adds the `pair_source` upload
 (4 B/pair).
 
@@ -373,13 +376,17 @@ them, so reverting O4+O5 alone is a clean revert of the newest commits.
 - (T2) `compact_m2l_lists` runs inside the `dn_compact_m2l` scope and reads
   its boundaries from host mirrors of the five position Views, one copy each;
   `detail::read_view_entry` is deleted.
-- Stage 3's dense branch runs four kernels in `ilist_s3_remap` (three more
-  under profiling) and ends with the `pair_op_idx` copy down
-  (`:2821-2883`). The hash-map branch fills the mirror `_s3_pair_op_idx_h`
-  and never reads the device View (`:2125-2127`).
-- Stages 1, 2 and 5 run on the host (`:1990-2101`, `:3138-3376`); stage 1
-  flattens into `_s3_pair_source` (host vector) and the `_s3_entry_*`
-  mirrors; stage 5 uploads eight CSR arrays with `upload_int`.
+- (T3) Stage 3's dense branch writes each first occurrence's column in the
+  `"ilist_s3_compact"` scan and runs three kernels in `ilist_s3_remap`
+  (`"ilist_s3_remap_pairs"`, one `"ilist_s3_remap_breakdown"` reduction under
+  profiling, `"ilist_s3_reset_slots"`); `pair_op_idx` stays on the device.
+  The hash-map branch fills the mirror `_s3_pair_op_idx_h` and uploads it
+  with stage 5's other inputs after its remap.
+- (T3) Stage 5 runs in `execution_space` (`:3231-3487`) from the device
+  Views `_s3_entry_{target_idx,depth,shared,offset}`, `_s3_pair_source` and
+  `_s3_pair_op_idx`, with `_s5_*` scratch; only the per-depth tables come to
+  the host. Stages 1 and 2 run on the host (`:2020-2150`); stage 1 fills the
+  host mirrors of the `_s3_entry_*` and `_s3_pair_*` Views.
 - `CommunicationPlan` keeps `_m2l_emits` private (`:345`).
 - Gate stems DownwardSweep, MultiSolve and LaplaceSolve passed SERIAL np 1–6
   and HIP np 1–4 at the end of opt-ilist-build and opt-admissible-maintain
@@ -539,7 +546,7 @@ notes. Details: `optimizations1-progress-log.md`, `## T2`.
 **Depends on:** T1
 **Fill in:** `src/Canopy_DownwardSweep.hpp`: stage 3's upload (add
 `pair_source`), the hash-map branch (upload `pair_op_idx`), the dense
-branch's scan, remap and breakdown, stage 5 (`:3138-3376`), new members for
+branch's scan, remap and breakdown, stage 5 (`:3231-3487` after T3), new members for
 the device `pair_source` and the per-target `entry_target_idx` and
 `entry_shared` Views (labels `"ilist_s3_<name>"`, grown by `grow`);
 `tests/tstDownwardSweep.hpp` (new `DownwardSweepCaching.csrMatchesPlan`).

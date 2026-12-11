@@ -342,3 +342,169 @@ No prompt file `tasks/optimizations1_T2.md` remains.
    save T3, T5 and V1 the step.
 
 **Affects:** none
+
+## T3
+
+**Commits:** `[O6]` `b8b84aa` (`DownwardSweepCaching.csrMatchesPlan`),
+`bf76997` (stage 5 in `execution_space`); `[O4]` `16be180`; `[O5]`
+`5345b61`; `[docs]` `f05d90d` (step-1 job script
+`scripts/tuolumne/run_ctest_opt1_t3_step1.flux`) and this section's commit
+(design doc and log).
+**Jobs:**
+- Step 1: `f3qL23fZDY5V`, `scripts/tuolumne/run_ctest_opt1_t3_step1.flux`
+  (no arguments), job log
+  `build-tuolumne/canopy-ctest-opt1-t3s1.f3qL23fZDY5V.log`, LastTest copy
+  `build-tuolumne/ctest-opt1-t3s1-serial.f3qL23fZDY5V.LastTest.log`.
+  COMPLETED, 54 s run. `rc_serial=0`, `Canopy_Test_DownwardSweep_MPI_SERIAL`
+  np 1 and 2 passed. Ran against the host stage 5: the binary
+  (08:43:03, md5 `58c3f7d7…`) was built from `b8b84aa`'s test with `src/`
+  equal to `743a5f0`; the provenance HEAD reads `bf76997` because that
+  commit landed (08:48:47) while the job was starting, after the build.
+  `csrMatchesPlan` matched the reference for both bases, both classify
+  branches and both caps on every rank (np 2 rank 0: 23 shared targets,
+  657 shared pairs; under the cap 4899/7762 fallback pairs for
+  Laplace/CartesianTaylor), and the swapped copy was rejected
+  (`swapped_diffs=2`, sources and op_idx) every time.
+- Gate: `f3qL9cNJKHP5`, `scripts/tuolumne/run_ctest_optimizations1.flux t3
+  'DownwardSweep|LaplaceSolve'` (unchanged), job log
+  `build-tuolumne/canopy-ctest-opt1.f3qL9cNJKHP5.log`, LastTest copies
+  `build-tuolumne/ctest-opt1-t3-{serial,hip}.f3qL9cNJKHP5.LastTest.log`.
+  COMPLETED, queue wait 1 s, run 3.7 min. Provenance HEAD `5345b61`, `git
+  status --porcelain -- src tests` empty, the four binaries built
+  08:53–08:59, after `5345b61` (08:51). `rc_serial=0 rc_hip=0`, SERIAL
+  12/12, HIP 8/8. From the LastTest logs, on the device stage 5:
+  `csrMatchesPlan` OK on all 21 SERIAL and 10 HIP rank processes, its 168
+  SERIAL and 80 HIP `[csr-matches-plan]` lines all `swapped_diffs=2` (none
+  0), with shared targets on rank 0 at np ≥ 2 and fallback pairs under the
+  cap; `denseKeyClassify{Laplace,CartesianTaylor}` (op tables, per-pair keys,
+  per-reason breakdown counts of the two classify branches) and
+  `LaplaceSolve.m2lFallbackReasonBreakdown` OK on every rank of both
+  backends; `LaplaceSolve.bitForBitArtifacts` OK at SERIAL np 1–2 (3 rank
+  processes) and SKIPPED elsewhere, as the test is written (Kokkos::Serial,
+  np 1–2 only).
+
+Decisions taken as given (not reopened):
+- Both branches give stage 5 device inputs. The dense branch's uploads stay
+  in the `ilist_s3_classify_shard` scope and gain `entry_target_idx`,
+  `entry_shared` and `pair_source`. The hash-map branch uploads
+  `entry_depth`, `entry_offset`, `entry_target_idx`, `entry_shared`,
+  `pair_source` and its `pair_op_idx` mirror after its remap; **scope
+  chosen: `ilist_s5_device_upload`** (opened right after the hash-map
+  branch's `ilist_s3_remap` scope), so `ilist_s3_remap` keeps timing the
+  remap alone.
+- New device scratch uses `grow`: `_s3_entry_target_idx`
+  (`"ilist_s3_entry_target_idx"`), `_s3_entry_shared`
+  (`"ilist_s3_entry_shared"`, `unsigned char`) and `_s3_pair_source`
+  (`"ilist_s3_pair_source"`) are Views with host mirrors `_h`; stage 1
+  fills the mirrors in place of the deleted `std::vector`s. The
+  `CANOPY_ENABLE_DEBUG` readers read the mirrors. `_s3_pair_op_idx_h` stays
+  (the hash-map branch writes it).
+- Every `ilist_s5_*` key keeps a scope, each ending with a fence or a host
+  copy: `ilist_s5_csr_partition_sort` around the two scans over targets
+  (row and first slot); `ilist_s5_csr_build` around the per-target gather
+  (targets, offsets, sources, op_idx) and the shared-depth counts;
+  `ilist_s5_fallback_table` around the fallback count and scan and, when
+  there are fallback pairs, the fill; `ilist_s5_device_upload` around the
+  fresh allocation of the ten output Views and, in a second scope at the
+  end, the copy down of the $O(\text{max\_depth})$ depth counts. The scopes
+  run in the order partition, fallback count, upload (allocate), build,
+  fallback fill, upload (copy down): the fallback table's size must be on
+  the host before its Views are allocated. Keys accumulate across scopes
+  (`Profiling::accumulate`), so splitting two keys over two scopes keeps one
+  total per key.
+- Step 1 used its own job script (`f05d90d`); the Gate script is unchanged.
+- `csrMatchesPlan`'s expected `op_idx` comes from each pair's raw key, range
+  guards, `canonicalize_key` and the key's column in `m2l_realized_keys()`,
+  −1 otherwise; a fallback pair enters the table only for a target depth in
+  $[0, \text{max\_depth}]$ and stays in the CSR.
+
+Implementation choices (mine):
+- `csrMatchesPlan` is one `TEST` running LaplaceKernel (softening 0) and
+  CartesianTaylorBasis (softening 1e-3, as `denseKeyClassifyCartesianTaylor`)
+  on `CachingFixture`, building on one sweep with `set_dense_key_classify`
+  true then false, at the default cap and then at `max(1, n_keys / 2)`. The
+  reference reads the target index and sharedness from `UpwardSweep`'s
+  `key_to_cell_idx()` and `device_cells()` (the same sources stage 1 reads)
+  and hard-codes the offset bound 32 (`M2L_KEY_OFFSET_MAX` is private). The
+  comparator returns the number of differing arrays and prints each,
+  offsets before sources (R3). The swapped copy swaps the first two pairs
+  (source and op_idx together) of the first row with two.
+- Device stage 5: two `parallel_scan`s over entries give each entry its row
+  (shared count before it, or its index less that) and first slot (shared
+  pair count before it, or its pair offset less that). One team per entry
+  writes `targets(row)` and `offsets(row + 1)` and copies its pairs with
+  `TeamThreadRange`; offsets are allocated zero-filled for their leading 0.
+  The fallback count is a team `TeamThreadRange` sum per entry (zero outside
+  $[0, \text{max\_depth}]$), a scan gives each entry its first table slot,
+  and one thread per entry with fallback pairs fills its slots in pair
+  order. Because entries are in ascending depth, entry order is the table's
+  per-depth order. Shared-target counts by `clamp(depth + 1, 0, max_depth +
+  2)` and fallback counts by depth are integer atomics into
+  `_s5_depth_hist`; their prefix sums on the host give
+  `_m2l_sh_csr_depth_offsets`, `_m2l_fallback_offsets_host` and
+  `_m2l_fallback_count_per_active_depth`.
+- New private members: `_s5_entry_row`, `_s5_entry_first`, `_s5_entry_fb`,
+  `_s5_entry_fb_first`, `_s5_depth_hist` (+ `_h`), grown by `grow_view`/
+  `grow`. New public nested type `FallbackBreakdown` (under
+  `CANOPY_ENABLE_PROFILING`), O5's reduction value type. No signature
+  changed.
+- O4: `op_cap` moved from the remap scope to the compaction scan; the remap
+  kernel writes −1 for refused pairs and copies `d_pair_op_idx( p0 )` for
+  pairs that are not their key's first occurrence.
+
+Build (from `build-tuolumne/`, spack env active):
+- `make -j 32 Canopy_Test_DownwardSweep_MPI_SERIAL`, 97 s
+  (`build-T3a.log`), after `b8b84aa`'s test edit only.
+- `make -j 32 Canopy_Test_DownwardSweep_MPI_SERIAL
+  Canopy_Test_DownwardSweep_MPI_HIP Canopy_Test_LaplaceSolve_MPI_SERIAL
+  Canopy_Test_LaplaceSolve_MPI_HIP`, 496 s (`build-T3b.log`), at `5345b61`.
+  Between the two, stage 5, O4 and O5 were checked with `-fsyntax-only`
+  compiles of the DownwardSweep test source for SERIAL and HIP (no object
+  written), so the step-1 binary was not overwritten while its job was
+  queued.
+- Neither log has a warning other than the HIP `-Wpass-failed` occupancy
+  notes, which name the same two kernels as T2's log
+  (`UpwardSweep::run_m2m_at_depth`, `DownwardSweep::run_m2l_fallback_at_depth`).
+
+Checks: over `git diff 436c8d1 -- src`, no added line matches
+`KOKKOS_CLASS_LAMBDA|\[=\]|this->` or `KOKKOS_ENABLE_|MPI_`; the
+history-wording grep over `git diff 436c8d1` hits only the log's and the
+Conventions table's own text. `git diff 733de98 --
+src/Canopy_Profiling.hpp` is empty. **Removes** confirmed by `git grep` in
+`src`: no `CsrTarget`, `build_csr`, `ns_target_entries`/`sh_target_entries`,
+`sort_by_depth`, `*_targets_h`/`*_offsets_h`/`*_sources_h`/`*_op_idx_h`,
+`fb_targets_h`, `fb_sources_h`, `fb_counts` or `"ilist_s3_remap_slots"`;
+the dense branch's `pair_op_idx` copy down is gone; the three `std::vector`
+members are gone. `git grep -n
+'"ilist_s3_remap_slots"\|upload_int\|CsrTarget' src` is **not** empty: it
+hits `src/Canopy_P2P.hpp:752-771`, P2P's own `upload_int` lambda (present
+at `436c8d1`, `:742-761`, untouched by this design), while
+`src/Canopy_DownwardSweep.hpp` has none. Put to the user (see below).
+
+Only running revealed: nothing; the test passed first time on the host
+stage 5 and on the device stage 5.
+
+Design-doc corrections (in this section's `[docs]` commit): line citations
+moved by T2 and T3 (Measurement row `ilist_s3_remap_kernels`, O4, O5, O6
+"Pair order" and "Stage 5 (T3)", T3 **Fill in**), with the stage-5
+`std::sort` and `upload_int` citations dropped (removed code); "Stage 5
+(T3)" says the hash-map branch uploads its inputs, `pair_source` and
+`pair_op_idx` after its remap; Current state's stage-3 and stage-5 bullets
+describe the code after T3, tagged `(T3)`.
+
+Optimization opportunity noticed (recorded here only; `Optimizations.md` is
+V1's): the fallback count pass reads every pair's `op_idx` once more on every
+build although fallback pairs are rare; the dense remap's breakdown (under
+profiling) and the hash-map remap already see each fallback pair, so a
+per-entry fallback count could be produced there and the count pass skipped.
+
+**Affects:** T5 — stage 5 reads the device Views `_s3_entry_target_idx`,
+`_s3_entry_depth`, `_s3_entry_shared`, `_s3_entry_offset`, `_s3_pair_source`
+and `_s3_pair_op_idx`, entries in (depth, `target_idx`) order; a device
+stage 1 must fill those Views (not only the mirrors) and can drop the
+uploads of `entry_target_idx`, `entry_shared` and `pair_source` from the
+dense branch's `ilist_s3_classify_shard` scope and the hash-map branch's
+`ilist_s5_device_upload` scope. V1 — O4 moves the first-occurrence
+`d_pair_op_idx` writes into `"ilist_s3_compact"`, inside `ilist_s3_merge`
+and outside `ilist_s3_remap_kernels`, so report `ilist_s3_merge` beside
+O4+O5's metric.
