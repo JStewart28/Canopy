@@ -521,7 +521,8 @@ still failing as designed (`p2_rel > 1e-6`); the build log has no new
 warning.
 **Met.** Gate job `f3qKuAsRYWzj` (`run_ctest_optimizations1.flux t2
 'DownwardSweep|MultiSolve'`) ended `rc_serial=0 rc_hip=0`: SERIAL 12/12, HIP
-8/8; provenance HEAD `a47f260` (the last code commit), `git status
+8/8; provenance HEAD `a47f260` (the last code commit before `9fe78fa`, a
+same-line comment rewording), `git status
 --porcelain -- src tests` empty, binaries built after their last source
 change. `sortKeyTableCache` printed builds `1 1 2` with `keys_changed 1` and
 0 mismatches against a fresh partitioner at every rank count on both

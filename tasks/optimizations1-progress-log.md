@@ -146,9 +146,10 @@ compares against `$D/baseline/runs` from job `f3qBjg4irqwm`.
 
 ## T2
 
-**Commits:** `d71c7e4` `[O1]`; `b491e5b`, `e7cbdc2`, `a47f260` `[O2]` (the
-last two fix `MultiSolve.sharedOccupancy` only, and land after `[O3]`);
-`21e887c` `[O3]`; this section's `[docs]` commit (design doc and log).
+**Commits:** `d71c7e4` `[O1]`; `b491e5b`, `e7cbdc2`, `a47f260`, `9fe78fa`
+`[O2]` (the last three touch `MultiSolve.sharedOccupancy` only, and land
+after `[O3]`); `21e887c` `[O3]`; `01f0f2d` and this section's follow-up
+`[docs]` commit (design doc and log).
 **Jobs:** `f3qKuAsRYWzj`, `scripts/tuolumne/run_ctest_optimizations1.flux t2
 'DownwardSweep|MultiSolve'` (unchanged, `c760c8b`), job log
 `build-tuolumne/canopy-ctest-opt1.f3qKuAsRYWzj.log`, LastTest logs
@@ -259,7 +260,10 @@ Only running revealed:
 Checks: `git diff 436c8d1 -- src | grep -nE
 'KOKKOS_CLASS_LAMBDA|\[=\]|this->|KOKKOS_ENABLE_|MPI_'` hits only the
 unchanged context line `MPI_Comm _comm;` of `TreePartitioner`; no added line
-matches. The history-wording grep over the T2 diff is empty. `git diff
+matches. The history-wording grep over the T2 diff first found "no longer" in a
+`sharedOccupancy` comment; `9fe78fa` rewords it on the same line (no line
+moves, so the gated binaries are what that source compiles to), and the grep
+now hits only the Conventions table's own text. `git diff
 733de98 -- src/Canopy_Profiling.hpp` is empty; `solve_cell_occupancy` wraps
 the `_occupancy.update` and the two hand-offs. **Removes** confirmed by
 `grep` over `src` and `tests`: no `sorted_keys_d`, `sorted_cell_idx_d`,
