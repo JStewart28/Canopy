@@ -46,8 +46,11 @@ export OMP_PROC_BIND=close
 export OMP_PLACES=cores
 export OMP_WAIT_POLICY=PASSIVE
 export OMP_NUM_THREADS=8
-# Cray static-TLS workaround (systems/tuolumne/claude.md).
-export GLIBC_TUNABLES=glibc.rtld.optional_static_tls=2000000
+# Cray static-TLS workaround (systems/tuolumne/claude.md). libsci_cray_mp's
+# TLS block is 185 KB. glibc carves the whole static TLS, surplus included,
+# out of every thread's stack, so the surplus stays small: at 2000000 a ROCr
+# helper thread overflows its stack in start-up (tasks/multinode-comm-scaling.md, T4a).
+export GLIBC_TUNABLES=glibc.rtld.optional_static_tls=524288
 
 cd ${CANOPY_BUILD}
 
