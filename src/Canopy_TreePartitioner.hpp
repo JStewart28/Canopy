@@ -25,7 +25,6 @@
 #include <mpi.h>
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
@@ -68,15 +67,6 @@ struct PartitionBand
 {
     int depth_lo;
     int depth_hi;
-};
-
-// ParMETIS constraint 0 of a leaf: its particle count, or its near-field
-// (P2P) pair work r_t = n_t * sum_{s in N(t)} n_s (CommunicationPlan::
-// p2p_leaf_work), scaled into idx_t.
-enum class PartitionWeight
-{
-    ParticleCount,
-    NearFieldWork
 };
 
 // FNV-1a-64 over (key, owner) pairs in key order: one number that names an
@@ -228,19 +218,6 @@ class TreePartitioner
     int sorted_key_table_builds() const { return _sorted_key_table_builds; }
 
   private:
-    // Body of both partition_cells overloads; leaf_work nullptr selects the
-    // particle-count constraint 0.
-    std::unordered_map<MortonKey, int>
-    _partition_cells( const std::vector<CellInfo>& cells, bool adaptive,
-                      const std::vector<std::int64_t>* leaf_work );
-
-    // Body of both repartition overloads.
-    template <class AoSoAType>
-    void
-    _repartition( const TreeBuilder<MemorySpace, ExecutionSpace>& tree_builder,
-                  AoSoAType& particles, int num_local_particles_before,
-                  const std::vector<std::int64_t>* leaf_work );
-
     // MPI
     MPI_Comm _comm;
     int _rank;
@@ -305,30 +282,9 @@ class TreePartitioner
     // Returns non-shared cell MortonKey -> owning rank, identical on every
     // rank. Throws std::runtime_error if ranks disagree on the vertex count,
     // ParMETIS fails on any rank, or a part falls outside [0, comm_size).
-    //
-    // Without leaf_work, constraint 0 of a leaf is its global_count
-    // (PartitionWeight::ParticleCount). With leaf_work (indexed like cells;
-    // r_t >= 0 in particle pairs per evaluation, unscaled, or -1 when unknown,
-    // as CommunicationPlan::p2p_leaf_work returns), it is the leaf's
-    // near-field work (PartitionWeight::NearFieldWork): r_t, or n_t * rho for
-    // an occupied leaf with r_t < 0, where rho is the global sum of the known
-    // r_t over that of their n_t (n_t itself when no leaf is known); scaled so
-    // the global sum is 2^26, floor 1 per occupied leaf. Only the supplier of
-    // a vertex reads its leaf_work entry, so in adaptive mode each rank needs
-    // the entries of the leaves it currently owns. A leaf_work whose size is
-    // not cells.size() throws std::invalid_argument on every rank.
     // -----------------------------------------------------------------------
     std::unordered_map<MortonKey, int>
-    partition_cells( const std::vector<CellInfo>& cells, bool adaptive )
-    {
-        return _partition_cells( cells, adaptive, nullptr );
-    }
-    std::unordered_map<MortonKey, int>
-    partition_cells( const std::vector<CellInfo>& cells, bool adaptive,
-                     const std::vector<std::int64_t>& leaf_work )
-    {
-        return _partition_cells( cells, adaptive, &leaf_work );
-    }
+    partition_cells( const std::vector<CellInfo>& cells, bool adaptive );
 
     // -----------------------------------------------------------------------
     // vote_internal_owners
@@ -381,27 +337,12 @@ class TreePartitioner
                   AoSoAType& particles, int num_local_particles_before );
 
     // -----------------------------------------------------------------------
-    // repartition() — full re-partitioning after tree topology change.
-    // Constraint 0 is the particle count, or with leaf_work the near-field
-    // work (see partition_cells).
+    // repartition() — full re-partitioning after tree topology change
     // -----------------------------------------------------------------------
     template <class AoSoAType>
     void
     repartition( const TreeBuilder<MemorySpace, ExecutionSpace>& tree_builder,
-                 AoSoAType& particles, int num_local_particles_before )
-    {
-        _repartition( tree_builder, particles, num_local_particles_before,
-                      nullptr );
-    }
-    template <class AoSoAType>
-    void
-    repartition( const TreeBuilder<MemorySpace, ExecutionSpace>& tree_builder,
-                 AoSoAType& particles, int num_local_particles_before,
-                 const std::vector<std::int64_t>& leaf_work )
-    {
-        _repartition( tree_builder, particles, num_local_particles_before,
-                      &leaf_work );
-    }
+                 AoSoAType& particles, int num_local_particles_before );
 
     // -----------------------------------------------------------------------
     // refresh_ownership_for_current_tree()
@@ -471,23 +412,9 @@ find_sorted_key( const std::vector<std::pair<MortonKey, int>>& sorted_keys,
 
 template <class MemorySpace, class ExecutionSpace>
 std::unordered_map<MortonKey, int>
-TreePartitioner<MemorySpace, ExecutionSpace>::_partition_cells(
-    const std::vector<CellInfo>& cells, bool adaptive,
-    const std::vector<std::int64_t>* leaf_work )
+TreePartitioner<MemorySpace, ExecutionSpace>::partition_cells(
+    const std::vector<CellInfo>& cells, bool adaptive )
 {
-    const bool bad_work_size =
-        leaf_work != nullptr && leaf_work->size() != cells.size();
-    auto throw_bad_work_size = [&]()
-    {
-        throw std::invalid_argument(
-            "TreePartitioner::partition_cells: leaf_work size is not "
-            "cells.size() on at least one rank (rank " +
-            std::to_string( _rank ) + ": " +
-            std::to_string( leaf_work ? leaf_work->size() : 0 ) + " entries, " +
-            std::to_string( cells.size() ) + " cells)" );
-    };
-    // Supplied occupied leaves without r_t (global, NearFieldWork only).
-    [[maybe_unused]] long long fallback_leaves = 0;
     std::vector<int> vtx; // index into cells, per Morton position m
     int n = 0;
     std::vector<int> band_cells;
@@ -559,24 +486,19 @@ TreePartitioner<MemorySpace, ExecutionSpace>::_partition_cells(
         result.reserve( n );
         if ( _comm_size == 1 )
         {
-            if ( bad_work_size )
-                throw_bad_work_size();
             for ( int m = 0; m < n; ++m )
                 result[cells[vtx[m]].key] = 0;
             return result;
         }
 
-        long long n_minmax[3] = { n, -static_cast<long long>( n ),
-                                  bad_work_size ? 1 : 0 };
-        MPI_Allreduce( MPI_IN_PLACE, n_minmax, 3, MPI_LONG_LONG, MPI_MAX, _comm );
+        long long n_minmax[2] = { n, -static_cast<long long>( n ) };
+        MPI_Allreduce( MPI_IN_PLACE, n_minmax, 2, MPI_LONG_LONG, MPI_MAX, _comm );
         if ( n_minmax[0] != -n_minmax[1] )
             throw std::runtime_error(
                 "TreePartitioner::partition_cells: ranks disagree on the vertex "
                 "count (max " +
                 std::to_string( n_minmax[0] ) + ", min " +
                 std::to_string( -n_minmax[1] ) + ")" );
-        if ( n_minmax[2] != 0 )
-            throw_bad_work_size();
 
         // Supplier rank of each vertex. partition: rank r supplies the r-th
         // contiguous block of the Morton list. repartition: a cell's previous
@@ -674,65 +596,12 @@ TreePartitioner<MemorySpace, ExecutionSpace>::_partition_cells(
                     }
             xadj.push_back( static_cast<idx_t>( adjncy.size() ) );
 
-            // Constraint 0: particles (P2P, P2M, L2P work; NearFieldWork
-            // replaces it below). Constraint 1 + b: one per cell in band b
-            // (M2M, M2L, L2L work).
+            // Constraint 0: particles (P2P, P2M, L2P work). Constraint 1 + b: one
+            // per cell in band b (M2M, M2L, L2L work).
             vwgt[l * ncon] = c.is_leaf ? c.global_count : 0;
             for ( int b = 0; b < num_bands; ++b )
                 if ( c.depth >= _bands[b].depth_lo && c.depth <= _bands[b].depth_hi )
                     vwgt[l * ncon + 1 + b] = 1;
-        }
-
-        // NearFieldWork: constraint 0 of each supplied occupied leaf becomes
-        // its pair work r_t (or the estimate n_t * rho), scaled so the global
-        // sum is K. Raw sums stay in long long; idx_t (32-bit) sees only the
-        // scaled values.
-        if ( leaf_work != nullptr )
-        {
-            constexpr double K = double( 1 << 26 );
-            std::vector<long long> r_local( n_local, 0 );
-            long long known[3] = { 0, 0, 0 }; // R_known, N_known, fallback
-            for ( idx_t l = 0; l < n_local; ++l )
-            {
-                const int i = vtx[m_of_gid[g_lo + l]];
-                if ( !cells[i].is_leaf || cells[i].global_count <= 0 )
-                    continue;
-                if ( ( *leaf_work )[i] >= 0 )
-                {
-                    known[0] += ( *leaf_work )[i];
-                    known[1] += cells[i].global_count;
-                }
-                else
-                    known[2]++;
-            }
-            MPI_Allreduce( MPI_IN_PLACE, known, 3, MPI_LONG_LONG, MPI_SUM, _comm );
-            fallback_leaves = known[2];
-            const double rho =
-                known[1] > 0 ? double( known[0] ) / double( known[1] ) : 0.0;
-            long long r_sum = 0;
-            for ( idx_t l = 0; l < n_local; ++l )
-            {
-                const int i = vtx[m_of_gid[g_lo + l]];
-                if ( !cells[i].is_leaf || cells[i].global_count <= 0 )
-                    continue;
-                r_local[l] = ( *leaf_work )[i] >= 0
-                                 ? ( *leaf_work )[i]
-                                 : std::llround( cells[i].global_count * rho );
-                r_sum += r_local[l];
-            }
-            MPI_Allreduce( MPI_IN_PLACE, &r_sum, 1, MPI_LONG_LONG, MPI_SUM, _comm );
-            // With no known leaf, constraint 0 stays the particle count.
-            for ( idx_t l = 0; l < n_local && known[1] > 0; ++l )
-            {
-                const int i = vtx[m_of_gid[g_lo + l]];
-                if ( !cells[i].is_leaf || cells[i].global_count <= 0 )
-                    continue;
-                const long long w =
-                    r_sum > 0 ? std::llround( double( r_local[l] ) * K /
-                                              double( r_sum ) )
-                              : 1;
-                vwgt[l * ncon] = static_cast<idx_t>( std::max( 1LL, w ) );
-            }
         }
     }
 
@@ -821,22 +690,6 @@ TreePartitioner<MemorySpace, ExecutionSpace>::_partition_cells(
         result[cells[vtx[m_of_gid[g]]].key] = all_parts[g];
 
 #if defined( CANOPY_ENABLE_PROFILING )
-    // Constraint-0 weights ParMETIS saw, by global ID. Every rank takes part.
-    std::vector<long long> all_w0( n, 0 );
-    {
-        std::vector<int> counts( _comm_size ), displs( _comm_size );
-        for ( int r = 0; r < _comm_size; ++r )
-        {
-            displs[r] = static_cast<int>( vtxdist[r] );
-            counts[r] = static_cast<int>( vtxdist[r + 1] - vtxdist[r] );
-        }
-        std::vector<long long> local_w0( n_local );
-        for ( idx_t l = 0; l < n_local; ++l )
-            local_w0[l] = vwgt[l * ncon];
-        MPI_Allgatherv( local_w0.data(), static_cast<int>( n_local ),
-                        MPI_LONG_LONG, all_w0.data(), counts.data(),
-                        displs.data(), MPI_LONG_LONG, _comm );
-    }
     if ( _rank == 0 && Profiling::reporting_enabled() )
     {
         // Per-constraint max/mean, the non-shared parent-child cut fraction
@@ -849,9 +702,11 @@ TreePartitioner<MemorySpace, ExecutionSpace>::_partition_cells(
         {
             const CellInfo& c = cells[vtx[m]];
             const int r = all_parts[gid_of_m[m]];
-            load[r] += static_cast<double>( all_w0[gid_of_m[m]] );
             if ( c.is_leaf )
+            {
+                load[r] += c.global_count;
                 leaves_per_rank[r]++;
+            }
             for ( int b = 0; b < num_bands; ++b )
                 if ( c.depth >= _bands[b].depth_lo &&
                      c.depth <= _bands[b].depth_hi )
@@ -899,18 +754,26 @@ TreePartitioner<MemorySpace, ExecutionSpace>::_partition_cells(
         int no_leaf = 0;
         for ( int r = 0; r < _comm_size; ++r )
             no_leaf += ( leaves_per_rank[r] == 0 );
+        { // H2 SCRATCH: granularity lower bound and greedy (LPT) bound
+            std::vector<double> lw; double tot = 0; // H2 SCRATCH
+            for ( int m = 0; m < n; ++m ) if ( cells[vtx[m]].is_leaf ) { lw.push_back( cells[vtx[m]].global_count ); tot += lw.back(); } // H2 SCRATCH
+            std::sort( lw.rbegin(), lw.rend() ); // H2 SCRATCH
+            std::vector<double> bins( _comm_size, 0.0 ); // H2 SCRATCH
+            for ( double w : lw ) *std::min_element( bins.begin(), bins.end() ) += w; // H2 SCRATCH
+            std::fprintf( stderr, "[H2SCR] np=%d nleaves=%zu lb=%.4f lpt=%.4f\n", _comm_size, lw.size(), // H2 SCRATCH
+                std::max( 1.0, lw.empty() ? 0.0 : lw[0] * _comm_size / tot ), // H2 SCRATCH
+                *std::max_element( bins.begin(), bins.end() ) * _comm_size / tot ); // H2 SCRATCH
+        } // H2 SCRATCH
         std::fprintf(
             stderr,
             "[Canopy diag] partition method=%s np=%d nverts=%d B=%d bands=%s "
             "band_cells=%s imbalance=%s pc_pairs=%lld pc_cut=%.4f pc_cut_vote=%.4f "
-            "ranks_without_leaf=%d weight=%s fallback_leaves=%lld "
-            "hash=0x%016llx\n",
+            "ranks_without_leaf=%d hash=0x%016llx\n",
             adaptive && n_keep >= 2 ? "AdaptiveRepart" : "PartKway",
             _comm_size, n, num_bands, band_str.empty() ? "none" : band_str.c_str(),
             band_count_str.empty() ? "none" : band_count_str.c_str(),
             imb.c_str(), pairs, pairs ? double( cut ) / pairs : 0.0,
             pairs ? double( cut_vote ) / pairs : 0.0, no_leaf,
-            leaf_work ? "near_field" : "count", fallback_leaves,
             static_cast<unsigned long long>( owner_map_hash( result ) ) );
     }
 #endif
@@ -1286,16 +1149,15 @@ RedistributeResult TreePartitioner<MemorySpace, ExecutionSpace>::redistribute(
 
 template <class MemorySpace, class ExecutionSpace>
 template <class AoSoAType>
-void TreePartitioner<MemorySpace, ExecutionSpace>::_repartition(
+void TreePartitioner<MemorySpace, ExecutionSpace>::repartition(
     const TreeBuilder<MemorySpace, ExecutionSpace>& tree_builder,
-    AoSoAType& particles, int num_local_particles_before,
-    const std::vector<std::int64_t>* leaf_work )
+    AoSoAType& particles, int num_local_particles_before )
 {
     const auto& cells = tree_builder.cells();
 
     // Starts from the current owners, so _cell_owner_map is read before
     // derive_internal_ownership replaces it.
-    auto cell_owners = _partition_cells( cells, true, leaf_work );
+    auto cell_owners = partition_cells( cells, true );
     derive_internal_ownership( cells, cell_owners );
     _cached_cell_owners = std::move( cell_owners );
 

@@ -251,17 +251,6 @@ class CommunicationPlan
     const P2PPlan& p2p_plan() const { return _p2p_plan; }
     bool valid() const { return _valid; }
 
-    // Per-leaf near-field (P2P) work, indexed like `cells`: for each leaf of
-    // `cells` that has a neighbour list in this rank's last build() (its
-    // owned leaves), r_t = n_t * sum over the list of n_s, in particle pairs
-    // per evaluation (unscaled); -1 for every other cell. n is the
-    // global_count of the `cells` passed in, which may be a newer tree than
-    // the build's: a listed neighbour absent from `cells` contributes 0.
-    // Throws std::logic_error unless valid(). Host code over replicated data;
-    // no MPI.
-    std::vector<std::int64_t>
-    p2p_leaf_work( const std::vector<CellInfo>& cells ) const;
-
     // The M2L pairs of the last build() as (target, source) indices into its
     // `cells`, in traversal order: each pair once, on its compute rank only
     // (rank 0 for a shared target), exactly the pairs of
@@ -1488,37 +1477,6 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::
                     stack.push_back( { t, ch[oct] } );
         }
     }
-}
-
-template <class MemorySpace, class ExecutionSpace>
-std::vector<std::int64_t>
-CommunicationPlan<MemorySpace, ExecutionSpace>::p2p_leaf_work(
-    const std::vector<CellInfo>& cells ) const
-{
-    if ( !_valid )
-        throw std::logic_error( "Canopy::CommunicationPlan::p2p_leaf_work: "
-                                "the plan is not valid (no build())" );
-    std::vector<std::pair<MortonKey, int>> idx_by_key( cells.size() );
-    for ( std::size_t i = 0; i < cells.size(); i++ )
-        idx_by_key[i] = { cells[i].key, static_cast<int>( i ) };
-    std::sort( idx_by_key.begin(), idx_by_key.end() );
-
-    std::vector<std::int64_t> work( cells.size(), -1 );
-    for ( const auto& [t, list] : _p2p_plan.neighbor_lists )
-    {
-        const int ti = impl::find_sorted_key( idx_by_key, t );
-        if ( ti < 0 || !cells[ti].is_leaf )
-            continue;
-        std::int64_t n_near = 0;
-        for ( MortonKey s : list )
-        {
-            const int si = impl::find_sorted_key( idx_by_key, s );
-            if ( si >= 0 )
-                n_near += cells[si].global_count;
-        }
-        work[ti] = static_cast<std::int64_t>( cells[ti].global_count ) * n_near;
-    }
-    return work;
 }
 
 namespace impl
