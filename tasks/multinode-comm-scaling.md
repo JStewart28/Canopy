@@ -341,7 +341,7 @@ Rules (the Conventions table repeats them as checkable rows):
   in a serial pre-pass, then builds one column per key in a `parallel_for`
   over `DefaultHostExecutionSpace` (commit `6bb48e7`, T4). Its bitwise test
   `cartesian_taylor.m2l_operators_parallel_bitwise` passes at host concurrency
-  1 and 2.
+  1 and 8, under the Gate (T4).
 - The caller of `build_m2l_operators` times it as `ilist_s4_op_table_build`
   (`src/Canopy_DownwardSweep.hpp:3196-3197`) and builds only the keys missing
   from the cache (`:3168-3243`).
@@ -630,16 +630,21 @@ of the `index_map_bijection` command at 8 threads, rc 0 each. The
 `CartesianTaylor` stem passed under ctest (`rc_serial=0`, 1 of 1), with
 `rc_extra=0` and `### gate status=0`.
 
-### T4 — S4 over host threads — **NOT STARTED**
+### T4 — S4 over host threads — **DONE**
 **Depends on:** T1, T4a
-Do steps 1–3 are committed in `6bb48e7` (log `## T4`).
-What remains is the Gate run (step 4) at a HEAD that carries T4a's fix, and
-the task's log section and docs.
+**Met.** Code commit `6bb48e7`. Exit-criterion Gate job `f3qyBK6EoW2K` (`t4`,
+HEAD `bc98f50`, clean `src tests`, binary md5 `1e827640…`, the `6bb48e7`
+build, not rebuilt) passed the `CartesianTaylor` stem under ctest (1 of 1, 13
+gtest cases) with `rc_serial=0`. The extra command printed
+`1368 keys, 35 x 35 entries each, host concurrency 8, 0 differing entries` and
+`PASSED`, with `rc_extra=0` and `### gate status=0`. `build-tuolumne/build_T4.log`
+has 0 warnings. The guards run once, in the serial pre-pass; the
+`parallel_for` body has none (log `## T4 (exit criterion)`).
 **Fill in:**
 - `src/Canopy_CartesianTaylorBasis.hpp`: `build_m2l_operators`
   (`:1190-1261`) and its comment block above it (`:1120-1189`).
 - `tests/tstCartesianTaylor.hpp`: a new `TEST( cartesian_taylor, m2l_operators_parallel_bitwise )`
-  beside `m2l_fused_vs_fallback` (`:2217`).
+  (`:2295`), beside `m2l_fused_vs_fallback` (`:2293`).
 **Removes:** the serial per-key loop body of `build_m2l_operators`. The
 per-key guards move to the serial pre-pass and are not duplicated.
 **Reference:** Approach, "Fixes"; the existing key-set construction in

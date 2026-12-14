@@ -618,8 +618,8 @@ no new timer key, no history wording. No prompt file
 
 ## T4
 
-**Status: blocked on the exit criterion's 8-thread run; not DONE.** This
-section is completed when T4 is.
+**Status:** DONE; the exit-criterion run and its record are in
+`## T4 (exit criterion)` below.
 
 **Commits:** `6bb48e7` ([T4]: parallel build and the bitwise test); the
 [docs] commit of this note, `Known_issues.md` and `scripts/tuolumne/t4_diag.sh`.
@@ -877,3 +877,59 @@ kernel excess 168.8 / 442.7 / 470.8 ms; M2M Allreduce first call 271 / 144 /
 154.2 ms. The design doc is unchanged; T5's heading stays **NOT TAKEN**.
 
 **Affects:** V0 (T5 counts as NOT TAKEN; no T5 metric)
+
+## T4 (exit criterion)
+
+**Commits:** `6bb48e7` ([T4]: the code and the bitwise test; no fix commit);
+the [docs] commit of this section and of T4's **DONE** in the design doc.
+**Jobs:** Gate job `f3qyBK6EoW2K`, `scripts/tuolumne/run_ctest_mncs.flux -- t4
+'^Canopy_Test_CartesianTaylor_SERIAL$' - 'OMP_NUM_THREADS=8
+./tests/Canopy_Test_CartesianTaylor_SERIAL
+--gtest_filter=cartesian_taylor.m2l_operators_parallel_bitwise
+--kokkos-num-threads=8'`. Log
+`/p/lustre5/stewartj/Canopy/opt_multinode_comm_scaling/logs/canopy-ctest-mncs.f3qyBK6EoW2K.log`;
+`LastTest.log` copy `build-tuolumne/ctest-mncs-t4-serial.f3qyBK6EoW2K.LastTest.log`.
+It shows the pass direction at concurrency 8 (the direction that can fail).
+Runtime 27 s on `tuolumne1010`.
+**Build:** `build-tuolumne/`, not rebuilt. `git diff 6bb48e7..HEAD -- src tests
+examples cmake CMakeLists.txt` was empty and the binary
+`build-tuolumne/tests/Canopy_Test_CartesianTaylor_SERIAL` had md5
+`1e827640c12d61c364c939cad5c95abc` (the `6bb48e7` build) before submission;
+the job's provenance shows the same md5, HEAD `bc98f50`, and an empty
+`git status --porcelain -- src tests`. Warning evidence:
+`build-tuolumne/build_T4.log`, 0 warnings. No clang-tidy (no
+`compile_commands.json` or `.clang-tidy`).
+
+Results:
+- ctest, `^Canopy_Test_CartesianTaylor_SERIAL$`: 1 of 1 passed (13 gtest
+  cases), `rc_serial=0`. Under ctest's pinned `OMP_NUM_THREADS=1` the bitwise
+  case printed `1368 keys, 35 x 35 entries each, host concurrency 1, 0
+  differing entries`.
+- Extra command at 8 threads: `1368 keys, 35 x 35 entries each, host
+  concurrency 8, 0 differing entries`, `[  PASSED  ] 1 test.` (129 ms),
+  `rc_extra=0`. `### gate status=0`.
+- No start-up segfault at 8 threads under T4a's surplus 524288.
+- **Removes** holds by reading `src/Canopy_CartesianTaylorBasis.hpp:1190-1261`:
+  the softening guard and the two per-key guards (`max_d` range,
+  `unit_w[max_d] > 0`) each appear once, before the `parallel_for`
+  (`:1198-1232`); the lambda body (`:1238-1258`) has no guard and there is no
+  serial per-key build loop.
+
+Decisions (made before this session, recorded here):
+- No rebuild; the run uses the `6bb48e7` binary as is, after re-checking the
+  empty diff and the md5.
+- No code change; `6bb48e7`'s serial guard pre-pass with unchanged
+  `Kokkos::abort` texts, per-iteration `op[]`, fence after the `parallel_for`,
+  and the 1368-key `P = 4` test stand.
+- The Gate's `GLIBC_TUNABLES=glibc.rtld.optional_static_tls=524288` (T4a) stays.
+  `run_scale_profile.flux`, `run_opt_profile.flux`, `mncs_t1_smoke.flux` and
+  `systems/tuolumne/claude.md` still export 2000000; out of scope here, tracked
+  in `Known_issues.md` and the T4a review's follow-up.
+- Design doc cosmetic corrections: T4's **Fill in** test location (`:2295`,
+  beside `m2l_fused_vs_fallback` at `:2293`); the held-note paragraph replaced
+  by **Met.**; the Current state bullet now says the bitwise test passes at
+  concurrency 1 and 8 under the Gate.
+
+No bug surfaced from running. Nothing bears on R4 beyond what V0 measures.
+
+**Affects:** none
