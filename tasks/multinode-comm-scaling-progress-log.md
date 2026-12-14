@@ -195,3 +195,48 @@ variants" line reduces to `_hl`, and H2 is judged from the np 16→64 growth of
 the cold excess alone. T5: its H2 candidate (`MPICH_OFI_STARTUP_CONNECT=1`)
 has no measurement to be taken on, unless the user reinstates the variant.
 V2: hand-over row B6 depends on that H2 candidate.
+
+## T1 review
+
+**Verdict:** Passed
+**Reviewed:** `627f09f^..627f09f` (the `[docs]` commit `6207157` touches only
+`tasks/`). `git diff 627f09f..HEAD -- src tests examples cmake CMakeLists.txt`
+is empty, so nothing was recompiled; the review reused `$D/stage_T1` and the
+smoke output.
+**Evidence:** implementing session's job `fGEdcbYyu`, output read —
+`scripts/tuolumne/mncs_t1_smoke.flux`, job log
+`$D/logs/mncs-t1-smoke.fGEdcbYyu.log`, launch logs and `summary.csv` in
+`$D/smoke_T1/`. Flux: COMPLETED, rc 0, queue wait 0 s (inside the
+allocation), run time 1.29 min. Provenance commit `627f09f`, `DIRTY` empty,
+binary md5s match the log. All four launches print their done marker and the
+job ends `### smoke status=0`. New direction: `ct_np04_wt` and
+`rep_exact_np04_wt` print `CANOPY_TIMER` lines for all six `*_wait` keys;
+`repartition_wait` is present at every one of the replay's 12 `maintain`
+levels (12 `action=Rebalance` lines) and in the `ct` `maintain` records.
+Both `ct` launches print 64 `state=resetup` lines and `recold` records.
+`summary.csv` has `first_solve` rows for both replay configs and `cold_w0`
+rows for both `ct` configs. Failure direction: `ct_np04.log` and
+`rep_exact_np04.log` contain zero `key=*_wait` lines. The build log
+(`build-tuolumne/build_T1.log`) has no warning; `review_checks.py` over the
+range reported no candidates.
+
+Reading: each `comm_wait` site matches the reachability argument in the T1
+section (M2M inside the replicated `!shared_cell_indices.empty()` block,
+after the pack fence; M2L Allreduce after the replicated `nshared == 0`
+return; three function-entry sites; both `_finish_topology_change` sites
+unbranched). `comm_wait`'s definition sits inside `#ifdef
+CANOPY_ENABLE_PROFILING`, so the no-profiling stubs do not collide with it. No
+`MPI_COMM_WORLD`, no class lambda, no history wording in the diff; existing
+timer keys and scopes are unchanged. `parse_scaling`'s `rep <= 0` matches the
+driver's `rep_id` (warm-ups are numbered `-(warmups-1) … 0`).
+
+1. [follow-up] `tasks/multinode-comm-scaling.md`, T2 step 1 and its exit
+   criterion — they still say 15 launches and 15 done markers. With the `_sc`
+   configs dropped (T1, settled), `run_scale_profile.flux` runs 13 launches
+   (12 in the np loop plus `rep_exact_np64_hl`). T2's prompt should use 13.
+2. [follow-up] `figures/CLAUDE.md` — the `resetup`/`recold` states edit from
+   **Fill in** is not applied, because the loop may not edit a `CLAUDE.md`
+   (settled in the T1 section, which holds the text). The user applies it.
+
+**Affects:** T2: the suite has 13 launches, so step 1's count and the exit
+criterion's "15 done markers" read 13.
