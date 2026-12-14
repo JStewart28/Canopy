@@ -799,3 +799,51 @@ the backtrace's frames, not a pre-T4 build.
 - V0: its Gate runs get the same export. Production metric launches
   (`run_scale_profile.flux`) keep 2000000, so the host-thread set-up those
   runs use is unchanged and R4 is not affected.
+
+## T4a review
+
+**Verdict:** Passed
+**Reviewed:** `4f48f4b^..8b01feb` (`4f48f4b` is the fix in
+`scripts/tuolumne/run_ctest_mncs.flux`; `8b01feb` updates `Known_issues.md`,
+deletes `scripts/tuolumne/t4_diag.sh` and touches `tasks/`).
+`git diff 4f48f4b..HEAD -- src tests examples cmake CMakeLists.txt` is empty,
+and T4a compiled nothing, so nothing was recompiled.
+**Evidence:** implementing session's job `f3qy2QtKKN5M`, output read —
+`scripts/tuolumne/run_ctest_mncs.flux t4a '^Canopy_Test_CartesianTaylor_SERIAL$' -`
+with the 15-run `index_map_bijection` extra command, job log
+`$D/logs/canopy-ctest-mncs.f3qy2QtKKN5M.log`. Flux: COMPLETED, rc 0, queue
+wait 0 s, run 46 s. Provenance: git HEAD `4f48f4b` echoed, `git status` of
+`src tests` empty, binary md5 `1e827640…` (T4's `6bb48e7` binary). The
+commit after it does not touch the Gate script. Passing direction: `run 1 rc=0`
+… `run 15 rc=0`, `rc_extra=0`. The ctest stem passed, `rc_serial=0`, and the job ends
+`### gate status=0`. Failure direction: job `f3qxzkPWCe6b` (HEAD `c98a0bf`,
+same binary, COMPLETED rc 0, queue wait 35 s, run 2.2 min) runs the same
+command under the old surplus 2000000 and fails 11 of 15 (rc 139). It fails
+0 of 15 at 524288 in that job too, so 524288 has two independent clean
+15-run samples. The backtrace (core from `f3qxx5RC2sMR`) has no Canopy frame.
+Its faulting `rsp` is in the guard page below the ROCr thread's stack. The
+crash therefore predates T4, and the cause is the stack space that the TLS
+surplus takes, not a thread-count or retry workaround.
+`review_checks.py` over the range reported no candidates. There is no
+`compile_commands.json` and no build, so clang-tidy and warnings do not apply.
+
+Reading: the change sits in the Gate's environment, which **Fill in** names,
+and nothing outside `scripts/tuolumne` and `Known_issues.md` changed. **Removes**
+holds: `git grep` finds the old `Known_issues.md` heading only in the design
+doc's own Removes field, and `t4_diag.sh` is deleted with no remaining
+reference outside `tasks/`. The script comment describes the code as it now
+is. No prompt file `tasks/multinode-comm-scaling_T4a.md` remains. The fix
+choice (524288 over `arena_max=8` and 262144) and keeping the other scripts
+at 2000000 are recorded under the log's Decisions. No blocking finding.
+
+1. [follow-up] `scripts/tuolumne/opt_profile/run_scale_profile.flux:49`,
+   `run_opt_profile.flux:47`, `mncs_t1_smoke.flux:41`, and
+   `systems/tuolumne/claude.md` still export
+   `optional_static_tls=2000000`. T4 makes the production S4 build use host
+   threads, so a V0 metric launch on the HIP backend with 8 or more host
+   threads can hit the same start-up overflow. That launch would show the
+   crash rather than a wrong number. `Known_issues.md` records the risk. If
+   the surplus should change for production launches, or in the system doc
+   (read-only to the loop), the user decides; R4 then applies.
+
+**Affects:** none
