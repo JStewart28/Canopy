@@ -34,7 +34,13 @@ spack env activate ${HOME}/spack_envs/tuolumne_trilinos
 
 CANOPY_SRC=/g/g20/stewartj/research-bridges/canopy-dev/Canopy-multinode-comm-scaling
 CANOPY_BUILD=${CANOPY_SRC}/build-tuolumne
-JOBID=${FLUX_JOB_ID:-nojob}
+# Inside a flux batch instance FLUX_JOB_ID is unset; the instance's jobid
+# attribute is the batch job's ID.
+JOBID=${FLUX_JOB_ID:-$(flux getattr jobid 2>/dev/null)}
+if [ -n "${JOBID}" ]; then
+    JOBID=$(FLUX_F58_FORCE_ASCII=1 flux job id --to=f58 "${JOBID}" 2>/dev/null || echo "${JOBID}")
+fi
+JOBID=${JOBID:-nojob}
 
 export OMP_PROC_BIND=close
 export OMP_PLACES=cores
