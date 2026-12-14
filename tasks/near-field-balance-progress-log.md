@@ -832,3 +832,60 @@ The near-field weight lowers $P$ by 2–5 % under `ex`, and by 6–8 % under
 The table points to neither R2 nor R4 as the cause. It points to a P2P
 inter-kernel time that does not follow pair work (the R1 signature at every
 np) and to R3's extra `RankImbalance` Rebalances under `adm`. Name those.
+
+## T4 review
+
+**Verdict:** Passed
+**Reviewed:** `17f6739` (`tasks/` only; T4's **Fill in** is nothing in the
+tree). `git diff 9ac0492..HEAD -- src tests examples CMakeLists.txt cmake` is
+empty, and `git diff 9ac0492..HEAD -- scripts README.md docs` shows only
+`3b9a373` (T3, reviewed), so nothing was recompiled.
+**Evidence:** implementing session's jobs, output read, no verification job.
+Flux shows all seven COMPLETED with return code 0, at the nodes and queues of
+the `**Jobs:**` table: `f3qxmkoZxAxo` (1, `pdebug`, wait 0.9 min, run
+1.6 min), `f3qxmm5kQLM5` (4, `pdebug`, 1.8, 2.8), `f3qxmmNctALf` (8, `pbatch`,
+2.8, 1.6), `f3qxmmemrLSb` (16, `pbatch`, 39.1, 3.2), `f3qxp2BSarsH` (4,
+`pdebug`, 0.9, 2.9), `f3qxp2TPh8iT` (8, `pbatch`, 0.6, 1.7), `f3qy7GocYGZV`
+(16, `pbatch`, 0.7, 3.2). Provenance: every job log
+`N/logs/canopy-nfb-replay.<id>.log` echoes stage `COMMIT` `13d890d…`, empty
+`DIRTY`, and binary md5 `fef663c0…` equal to `MD5`; the staged binary and
+`build-tuolumne/examples/06_maintain_replay/maintain_replay` still hash to
+`fef663c0…`. Completion: each job ends `### nfb status=0`, every `### launch`
+line has `done=1` (`rc=139` at np ≥ 16 is the exit segfault in
+`Known_issues.md`). Audit re-done independently over all 44 launch logs (4 at
+np 4, 16 at np 16, 8 at np 32, 16 at np 64, matching the arms × reps a–d,
+np 4 a–b): each has one `REPLAY_DONE`, a `REPLAY_CONFIG` matching its tag in
+`maintain_policy`, `np` and `partition_weight`, and only `n=12`
+`REPLAY_MEDIAN` lines. `compare_weight.py` at HEAD rerun on the login node
+over `N/runs/np04 np16 np32 np64` exits 0, and its output is byte-identical to
+`N/results/compare_weight.txt`, ending `VERDICT REJECT` with no
+`NEEDS-REPEAT`. Both directions: the void check passes (every `count` $P$ at
+np ≥ 16 is 3.15–6.54), and the verdict follows from failing clauses that the
+table states with both numbers (`ex` $E^{*}$ at np 4, 32, 64; every `adm`
+clause). The `adm` $B$ figures were spot-checked: every `adm_near` log at
+np 16 has 2 and at np 64 has 8 `action=Rebalance` lines, all
+`reason=RankImbalance`; every `adm_count` log has 0.
+
+Checks made by reading:
+- Exit criterion: the `## T4` section holds the comparison table, exactly one
+  verdict (REJECT) matching the script's final line, the void check with its
+  five values, every $E^{*}$, $P$ and $B$ clause with both numbers and
+  PASS/FAIL, and every job's ID, nodes, queue, limit and run time.
+- The noise rule was followed: np 16 and 32 were repeated from the interim
+  CLOSE clauses, np 64 from the full run's `NEEDS-REPEAT 64`, and the final
+  judgement uses four reps at np 16–64.
+- The design-doc edits in `17f6739` are the DONE mark, the **Met.**
+  paragraph and the logged cosmetic **Do** corrections; no exit criterion,
+  rule or tolerance changed.
+- No prompt file `tasks/near-field-balance_T4.md` remains.
+- The R1–R7 readings and the decision not to record R2 in `Optimizations.md`
+  are logged decisions and are not findings.
+
+1. [follow-up] the clone's root holds the 1536 untracked
+   `tuolumne*-maintain_replay-*.core` files the exit segfaults left (logged in
+   `## T4`); they are outside every session's writable paths, so the user
+   deletes them.
+2. [follow-up] `tasks/near-field-balance.md:3` still reads
+   `**Status:** NOT STARTED` with T1–T4 DONE; the sweep sets the final status.
+
+**Affects:** none
