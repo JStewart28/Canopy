@@ -847,3 +847,33 @@ at 2000000 are recorded under the log's Decisions. No blocking finding.
    (read-only to the loop), the user decides; R4 then applies.
 
 **Affects:** none
+
+## T5
+
+**Commits:** this section's commit ([docs]). T5 changes no code and no file
+outside this log.
+**Jobs:** none
+
+**Decisions (settled before this session):**
+- T5 is NOT TAKEN. By T2 step 5's rule, no component that H2, H5 or H6
+  explains exceeds 10 % of the np 64 cold solve's `drv_call_wall`: the
+  largest is 9.6 ms (per-Solver `m2l_comm`, np 16) against the 126.5 ms
+  threshold. The decision rests on T2's reviewed numbers (`## T2 review`,
+  Passed); nothing was re-measured.
+- T5 has no metric, no build (Build budget: 0 targets), no Gate run and no
+  job.
+- The M2M Allreduce first-call cost, the largest cold cost no task targets,
+  is V2's to record in `Optimizations.md` (T2's **Affects:** line). It is not
+  written here.
+
+**Figure check:** every figure in the T5 entry of
+`tasks/multinode-comm-scaling.md` matches `## T2`: threshold 126.5 ms of
+`drv_call_wall` 1264.9 ms; H5 ≤ 9.6 ms; H6 ≤ 2.3 ms (np 32 `m2l_comm`);
+retry 10.3 / 5.1 ms; H2 `p2p_ghost_comm` transfers 7.3 / 8.0 / 10.1 against
+4.9 / 5.1 / 9.0 ms steady, the other keys' split transfers 0.9–6.8 ms;
+`_wait` sums 1033.9 / 426.0 / 614.6 ms; cold S4 excess 148.8 ms; cold M2L
+kernel excess 168.8 / 442.7 / 470.8 ms; M2M Allreduce first call 271 / 144 /
+216 ms (271.0 / 143.7 / 216.3 rounded); `_hl` M2L kernel excess 138.8 vs
+154.2 ms. The design doc is unchanged; T5's heading stays **NOT TAKEN**.
+
+**Affects:** V0 (T5 counts as NOT TAKEN; no T5 metric)
