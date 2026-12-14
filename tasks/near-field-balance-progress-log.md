@@ -1058,3 +1058,44 @@ are `d5fe89d` lines restored by the reverts, not T5 code. No prompt file
    the clone's root (T4 review, item 1) remain for the user to delete.
 
 **Affects:** none
+
+## Sweep
+
+**Verdict:** Passed
+**Reviewed:** `d5fe89d..b1a266d` (parent of T1's first commit `77e0061` through
+the T5 review), the whole `[NFB-T*]`, revert and `docs(tasks)` history.
+**Evidence:** no job. The verdict is REJECT, so the feature's end state is the
+pre-feature code: `git merge-base origin/develop HEAD` = `origin/develop` =
+`d5fe89d`, and `git diff --stat d5fe89d..HEAD -- . ':!tasks'` lists only
+`Optimizations.md` (20 insertions). `src`, `tests`, `examples`, `scripts`,
+`README.md`, `docs`, CMake are byte-identical to `d5fe89d`, so no test tier
+can differ from `develop`'s and nothing was built or run.
+
+Checks:
+- Cross-task staleness: `git grep -nE 'NearFieldWork|PartitionWeight|partition_weight|p2p_leaf_work|partition-weight|near_field_balance|run_ctest_near_field|_partition_cells|nfb' -- . ':!tasks'`
+  is empty. Everything T1–T3 added (types, overloads, the work pass, tests,
+  `--partition-weight`, both script directories) is gone with its docs.
+- `review_checks.py --range d5fe89d..HEAD` flags one S4 candidate:
+  `H2SCR` at `src/Canopy_TreePartitioner.hpp:763`. That block is in `d5fe89d`
+  and was restored by the revert of `96cfa46`, as T5's REJECT **Removes**
+  requires (all T1 changes reverted); not a finding.
+- `Optimizations.md:46-64` records the rejection with T4's figures and job IDs,
+  and the replaced "Avoid the second ParMETIS solve" bullet is gone.
+  `Known_issues.md` names nothing from this design.
+- `tasks/handover_near-field-balance.md` is committed (`c448b49`, `f38eb6e`),
+  names REJECT and carries B1–B9 with only B8 as an edit (checked in
+  `## T5 review`).
+- No prompt file `tasks/near-field-balance_*.md` remains.
+- The doc's Current state describes `d5fe89d`, which is again the code. Known
+  risks R1–R8 are settled by T4's REJECT and the `Optimizations.md` entry
+  (R1 and R3 signatures named there; R2, R4 not indicated by T4's table).
+  The status line read NOT STARTED; it is set to COMPLETE with this sweep.
+
+1. [follow-up] The `H2 SCRATCH` diag block (`src/Canopy_TreePartitioner.hpp:757-766`
+   on `develop`) prints a granularity bound for a finished investigation. T1
+   removed it and the REJECT revert restored it; removing it on `develop` is
+   its own small change.
+2. [follow-up] The 1536 untracked `tuolumne*-maintain_replay-*.core` files in
+   the clone's root remain for the user to delete (T4 review, T5 review).
+
+**Affects:** none

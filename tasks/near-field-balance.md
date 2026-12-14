@@ -1,6 +1,6 @@
 # Near-field balance: weight the partition by P2P pair work
 
-**Status:** NOT STARTED
+**Status:** COMPLETE
 
 ## Problem
 
