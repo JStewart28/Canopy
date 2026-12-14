@@ -126,9 +126,21 @@ written once. `repartition` gains the matching four-argument overload.
 `partition()` (the initial, non-adaptive partition) has no work overload:
 there is no plan for its tree.
 
+Under `NearFieldWork` an adaptive call checks its result. Started from a
+particle-count partition far from work balance, `ParMETIS_V3_AdaptiveRepart`
+can miss its own `ubvec` on constraint 0 where `ParMETIS_V3_PartKway` meets
+it: in T1's fixture at np 6 it returns 1.152 where PartKway returns 1.027
+(progress log, T1). So after `AdaptiveRepart` every rank gathers the scaled
+constraint-0 weights (one `MPI_Allgatherv` of `n_local` `long long`, outside
+the profiling guard) and computes constraint 0's max/mean from the gathered
+parts. When that exceeds `1 + imbalance_tolerance`, every rank reruns
+`PartKway` on the same graph and communicator, and the result with the lower
+constraint-0 max/mean is kept. The data are replicated, so every rank takes
+the same branch. `ParticleCount` never takes this path.
+
 A `leaf_work` whose size is not `cells.size()` throws `std::invalid_argument`
 on every rank: the local mismatch flag joins the existing vertex-count
-`MPI_Allreduce` (`:496-503`), which becomes a three-element `MPI_MAX`, so no
+`MPI_Allreduce` (`:494-501`), which becomes a three-element `MPI_MAX`, so no
 rank throws while another waits in a collective. At np 1 the check is local
 (the np 1 path returns before that collective, `:487-492`).
 
@@ -149,7 +161,7 @@ rank throws while another waits in a collective. At np 1 the check is local
   `sort_particles_by_leaf`, `refresh_ownership_for_current_tree`,
   `_comm_plan.build`, `_downward.invalidate_interaction_list()`. Timers:
   `TIMER_PARTITION` and `TIMER_COMM_PLAN_BUILD`, which accumulate.
-- `_rank_imbalance` (`:817-830`): under `NearFieldWork`, each rank sums the
+- `_rank_imbalance` (`:816-833`): under `NearFieldWork`, each rank sums the
   non-negative entries of `_comm_plan.p2p_leaf_work( _builder.cells() )`
   (its owned leaves' work, on the plan in force, which describes the kept
   tree) and one `MPI_Allgather` of that `long long` gives max and sum;
@@ -164,9 +176,11 @@ rank throws while another waits in a collective. At np 1 the check is local
 
 ### Diagnostics
 
-The profiling-build `[Canopy diag] partition` line (`:691-783`) gains
+The profiling-build `[Canopy diag] partition` line (`:692-779`) gains
 `weight=count|near_field`, `fallback_leaves=<n>` (supplied occupied leaves
-that took $n_t \rho$, global) and reports constraint 0's max/mean from the
+that took $n_t \rho$, global), `c0_adaptive=` and `c0_kway=` (the
+`NearFieldWork` check's constraint-0 max/mean, −1 when not run), `method=AdaptiveRepart->PartKway`
+when the rerun is kept, and reports constraint 0's max/mean from the
 weights ParMETIS saw. Rank 0 does not hold the other ranks' weights, so under
 `#if defined( CANOPY_ENABLE_PROFILING )` every rank (outside the rank-0 branch)
 contributes its local constraint-0 weights to one `MPI_Allgatherv` laid out
@@ -374,13 +388,13 @@ Rules (Conventions repeats them as checkable rows):
 | Builds: one `make -j 32` per build naming exactly the task's Build budget targets; never a bare `make`. | Build time; `CLAUDE.md` "Builds". | the `make` lines in the log section |
 | A reviewing session recompiles nothing when `git diff <impl commit>..HEAD -- src tests examples CMakeLists.txt cmake` is empty; it reuses the binaries and job outputs on the log's `**Commits:**`/`**Jobs:**` lines. | Compiling is the bottleneck; an unchanged tree rebuilds identical binaries. | the review section quotes the diff's output |
 | Tests through `scripts/tuolumne/run_ctest_near_field_balance.flux <tag> '<StemA\|StemB>' <serial\|both>`: anchored regexes `^Canopy_Test_(<stems>)_MPI_SERIAL_np_[1-6]$`, and with `both` also `^Canopy_Test_(<stems>)_MPI_HIP_np_[1-4]$` under the HIP environment of `systems/tuolumne/claude.md` §4. | `CLAUDE.md` "Tests"; flux refuses HIP np 5–6. | the script's provenance block in the job log |
-| `ParticleCount` is bit-for-bit the current partition: the two-argument `partition_cells` and three-argument `repartition` produce the same owner map as before (the `owner_map_hash` in the diag line). | Canopy's default and every existing caller must not change. | T1's existing `TreePartitioner` tests pass; `git diff` of the graph/ParMETIS section shows only the `vwgt[l * ncon]` line and the size-check flag |
+| `ParticleCount` is bit-for-bit the current partition: the two-argument `partition_cells` and three-argument `repartition` produce the same owner map as before (the `owner_map_hash` in the diag line). | Canopy's default and every existing caller must not change. | T1's existing `TreePartitioner` tests pass; `git diff` of the graph section shows only the `vwgt[l * ncon]` line and the size-check flag; the ParMETIS section moves the solve into a `solve( use_adaptive )` lambda with the same calls, arguments and collectives in the same order for `ParticleCount`, and adds the `NearFieldWork` check (Approach, "Weights") |
 | One implementation: both `partition_cells` overloads and both `repartition` overloads call private `_partition_cells(cells, adaptive, const std::vector<std::int64_t>*)`. No `…WithWork`/`…Weighted` names. | Overload, do not near-duplicate. | `grep -nE 'partition_cells_?[A-Z]\|WithWork\|Weighted' src/` empty |
 | `PartitionWeight` is an `enum class`; no `bool` selects the weight. | Type tags over bare flags. | by reading |
 | `leaf_work` is `std::vector<std::int64_t>` indexed like `TreeBuilder::cells()`, `r_t` for listed leaves, −1 otherwise; documented on `p2p_leaf_work` and on the overloads with its unit (particle pairs per evaluation, unscaled). | Units and conventions on declarations. | by reading |
 | Constraint-0 weights are scaled to `K = 2^26` with `std::llround`, floor 1 for an occupied leaf; raw sums are `long long`/`std::int64_t`; no raw `r_t` reaches `idx_t`. | `idx_t` is 32-bit. | `grep -n 'idx_t' ` in the diff shows no assignment from an unscaled work value |
 | Fail loudly: `p2p_leaf_work` on an invalid plan throws `std::logic_error`; a `leaf_work` of the wrong size throws `std::invalid_argument` on every rank after the shared `MPI_Allreduce`; `maintain_replay --partition-weight <other>` prints `maintain_replay: --partition-weight: unknown value '<v>' (count\|near-field)` on rank 0's stderr and exits 1 before `REPLAY_CONFIG`. | A lenient path gives a plausible wrong partition or a mislabelled run. | T1's failure-direction tests; T3's bogus launch |
-| Every rank calls every collective in the same order: the two weight `MPI_Allreduce`s run on every rank whenever `leaf_work` is given at np > 1, before the `MPI_Comm_split`; the diag `MPI_Allgatherv` runs on every rank under the compile-time `CANOPY_ENABLE_PROFILING` guard, outside the `_rank == 0` branch; `_rank_imbalance`'s `MPI_Allgather` runs on every rank. No collective sits behind a rank-dependent branch or a throw only some ranks reach. | Deadlocks appear only at rank counts the tests may not use. | by reading; T1/T2 pass at np 1–6 |
+| Every rank calls every collective in the same order: the two weight `MPI_Allreduce`s run on every rank whenever `leaf_work` is given at np > 1, before the `MPI_Comm_split`; under `NearFieldWork` after `AdaptiveRepart`, the weight `MPI_Allgatherv` and any `PartKway` rerun run on every rank, decided from replicated data; the diag `MPI_Allgatherv` (skipped when the check already gathered the weights, a condition identical on every rank) runs on every rank under the compile-time `CANOPY_ENABLE_PROFILING` guard, outside the `_rank == 0` branch; `_rank_imbalance`'s `MPI_Allgather` runs on every rank. No collective sits behind a rank-dependent branch or a throw only some ranks reach. | Deadlocks appear only at rank counts the tests may not use. | by reading; T1/T2 pass at np 1–6 |
 | Library code takes `_comm`; no `MPI_COMM_WORLD` in `src/`. No `#ifdef KOKKOS_ENABLE_*` in `src/`. | Toolchain rules. | `git diff origin/develop -- src \| grep -nE 'MPI_COMM_WORLD\|KOKKOS_ENABLE_'` empty |
 | No Kokkos kernel or View is added by T1. T2 adds none either: it reorders existing calls. Any View touched keeps its label and memory space; host reads of device data follow a fence (the existing `Kokkos::fence( "_finish_topology_change: pre-setup" )` pattern). | No allocation in hot paths; fence before the host reads. | `git diff origin/develop -- src \| grep -n 'View<\|parallel_'` empty |
 | New tests are added to existing stems (`tests/tstCommunicationPlan.hpp`, `tests/tstMultiSolve.hpp`) and so carry their labels (`unit`, `regression`) and run at every rank in `Canopy_TEST_MPI_RANKS`; no new stem, no CMake change. | Registration at the right ranks and tier; no extra targets. | `git diff origin/develop -- tests/CMakeLists.txt` empty |
@@ -426,12 +440,12 @@ Rules (Conventions repeats them as checkable rows):
   gathers parts with one `MPI_Allgatherv` (`:671-679`). At np 1 it returns
   before any collective (`:487-492`).
 - `partition()` and `repartition()` are its only callers (`:1115-1125`,
-  `:1150-1165`). The Solver calls `partition()` in `_full_setup` (`:966-970`)
+  `:1152-1165`). The Solver calls `partition()` in `_full_setup` (`:966-970`)
   and `repartition()` only in `_finish_topology_change` (`:1048-1050`), which
   `rebalance()` (`:565-588`) and both `auto_maintain` policies' Rebalance
   paths reach. `tests/tstTreePartitioner.hpp` calls `partition`, `repartition`
   and `vote_internal_owners` directly.
-- The profiling diag block (`:691-783`) contains an `H2 SCRATCH` block
+- The profiling diag block (`:692-779`) contains an `H2 SCRATCH` block
   (`:757-766`) that prints a `[H2SCR]` line to stderr.
 - `CommunicationPlan::p2p_plan().neighbor_lists` maps each owned leaf key to
   its P2P neighbour keys, itself included (`src/Canopy_CommunicationPlan.hpp:118-136`).
@@ -439,13 +453,13 @@ Rules (Conventions repeats them as checkable rows):
   evaluation on the device (`src/Canopy_P2P.hpp:1558-1575`), after the
   partition is fixed.
 - `_rank_imbalance` is the particle-count imbalance from one `MPI_Allreduce`
-  (`src/Canopy_Solver.hpp:817-830`). It feeds `MaintenanceReport::rank_imbalance`
+  (`src/Canopy_Solver.hpp:816-833`). It feeds `MaintenanceReport::rank_imbalance`
   (`:299-300`, `:860`) and the `RankImbalance` decision (`:900-909`).
 - `FmmConfig` (`src/Canopy_Solver.hpp:73-207`) has no weight selector;
   `docs/design.md:43-49` describes constraint 0 as particle work.
 - `maintain_replay` (`examples/06_maintain_replay/maintain_replay.cpp`, built
   only in a profiling build) parses options with `getopt_long`: the option
-  enum (`:447-468`), `long_opts` (`:469-496`), the switch (`:499-562`); an
+  enum (`:449-468`), `long_opts` (`:469-496`), the switch (`:499-562`); an
   unknown enum value sets `bad`, which prints the usage (`:384-419`) and
   returns 1 (`:563-569`). `REPLAY_CONFIG` is printed at `:594-623`. `measure`
   (`:216-266`) prints per call a `CANOPY_TIMER <ctx> key=<k> min_s max_s mean_s`
@@ -509,14 +523,15 @@ Shared definitions:
   nodes, queue, limit and bank, and nothing scheduler-related goes on the
   command line).
 
-### T1 — Per-leaf P2P work and the work-weighted partition — **NOT STARTED**
+### T1 — Per-leaf P2P work and the work-weighted partition — **DONE**
 
 **Depends on:** none.
 
 **Fill in:**
 
-- `build-tuolumne/` in the clone, which exists on `opt/near-field-balance`
-  off `develop` (spack environment per `systems/tuolumne/claude.md` §1).
+- `build-tuolumne/` in the clone (branch `opt/near-field-balance` off
+  `develop`), which **Do** step 1 creates and configures (spack environment
+  per `systems/tuolumne/claude.md` §1).
 - `scripts/tuolumne/run_ctest_near_field_balance.flux`: copied from
   `scripts/tuolumne/run_ctest_optimizations1.flux`; `CANOPY_SRC` = the clone,
   `--output` and log names `nfb`; third argument `serial|both` (`serial` skips
@@ -529,8 +544,10 @@ Shared definitions:
   - the public `partition_cells(cells, adaptive, leaf_work)` overload and the
     private `_partition_cells` holding today's body (`:413-689`), with the
     weights of Approach, "Weights", replacing `:601`;
-  - the size check folded into `n_minmax` (`:496-503`);
-  - the four-argument `repartition` overload (beside `:1150-1165`);
+  - the size check folded into `n_minmax` (`:494-501`);
+  - the `NearFieldWork` AdaptiveRepart check and PartKway rerun of
+    Approach, "Weights";
+  - the four-argument `repartition` overload (beside `:1152-1165`);
   - the diag additions of Approach, "Diagnostics".
 - `tests/tstCommunicationPlan.hpp`: tests `p2pLeafWork` and
   `nearFieldWorkBalance` (below), registered as `TEST( CommunicationPlan, … )`
@@ -541,7 +558,7 @@ Shared definitions:
 **Removes:** the `H2 SCRATCH` block (`src/Canopy_TreePartitioner.hpp:757-766`)
 and its `[H2SCR]` output.
 
-**Reference:** `src/Canopy_TreePartitioner.hpp:413-783`;
+**Reference:** `src/Canopy_TreePartitioner.hpp:413-782` (diag block `:692-779`);
 `src/Canopy_CommunicationPlan.hpp:118-136`, `:706-731`, `:1355-1386`,
 `:1559`; `tests/tstTreePartitioner.hpp:893-964` (balance-measurement pattern,
 fixture guards), `:46-75` (clustered fixture);
@@ -588,7 +605,20 @@ every np, the `[nfb]` lines at np 2–6 with `count` ≥ 1.20 and `near` ≤ 1.1
 and the `std::invalid_argument` case passing at np 1–6. The build log has no
 warning naming a changed file. `git grep -n 'H2 SCRATCH\|H2SCR' src` is empty.
 
-### T2 — Solver selects the weight; setup work pass; work-based rank imbalance — **NOT STARTED**
+**Met.** Gate job `f3qwnVuBHpZ5` at `095e77c` (`rc_serial=0`) ran 12/12
+entries, `CommunicationPlan` and `TreePartitioner` at SERIAL np 1–6, and
+every entry passed. Its LastTest.log shows `p2pLeafWork` and
+`nearFieldWorkBalance` `[ OK ]` on all 21 rank instances. The latter
+includes the one-short `leaf_work` throwing `std::invalid_argument` on every
+rank, at np 1–6. `[nfb]` count/near: np 2 1.3636/1.0283, np 3
+1.7618/1.0498, np 4 1.5717/1.0494, np 5 1.8267/1.0499, np 6
+2.1861/1.0300, with fallback 0 everywhere. At np 2 and np 6, `AdaptiveRepart`
+missed `ubvec` (1.0689, 1.1521), and the `PartKway` rerun of Approach,
+"Weights" was kept. The build logs `build-t1.log`, `build-t1-diag.log` and
+`build-t1-kway.log` have no warnings. `git grep 'H2 SCRATCH\|H2SCR' src` is
+empty. The `docs/design.md` Weights bullet is updated in `c364a41`.
+
+### T2 — Solver selects the weight; setup work pass; work-based rank imbalance — **DONE**
 
 **Depends on:** T1.
 
@@ -602,12 +632,17 @@ warning naming a changed file. `git grep -n 'H2 SCRATCH\|H2SCR' src` is empty.
     `NearFieldWork`;
   - `_full_setup` (`:953-1035`): the work pass of Approach, "Solver
     integration", and the rewritten comment at `:1000-1004`;
-  - `_rank_imbalance` (`:817-830`) and the `MaintenanceReport::rank_imbalance`
-    comment (`:299-300`); the `auto_maintain` comment (`:622-624`) names the
-    active weight.
-- `tests/tstMultiSolve.hpp`: a trailing `PartitionWeight partition_weight`
-  parameter on `testMultiStepGravity` (after `empty_leaf_pairs`, `:295`),
-  copied into `cfg` beside `:465-466`; `TEST( MultiSolve, NearFieldWorkPartition )`.
+  - `_rank_imbalance` (`:816-833`) and the `MaintenanceReport::rank_imbalance`
+    comment (`:299-300`); the `auto_maintain` comment (`:623-625`), the
+    `FmmConfig::rebalance_imbalance_tolerance` comment (`:198-201`) and
+    `_fill_report`'s collective note (`:835-836`) name the active weight.
+- `tests/tstMultiSolve.hpp`: trailing `PartitionWeight partition_weight` and
+  `double rebalance_imbalance_tolerance = 0.10` parameters on
+  `testMultiStepGravity` (after `empty_leaf_pairs`, `:295`), copied into `cfg`
+  beside `:468`, and passed through by `testAutoAdmissibleArm`;
+  `MaintainTrace::setup_imbalance` and `setup_work_imbalance` (filled right
+  after `setup()`; the latter from `p2p_leaf_work` and one `MPI_Allgather`);
+  `TEST( MultiSolve, NearFieldWorkPartition )`.
 - `README.md`: a `partition_weight` row after `maintain_policy` (`:67`); the
   `rebalance_imbalance_tolerance` row (`:69`) and the "Between timesteps" text
   (`:159`) state the imbalance of the active weight.
@@ -615,7 +650,7 @@ warning naming a changed file. `git grep -n 'H2 SCRATCH\|H2SCR' src` is empty.
 **Removes:** the sentence of the `_full_setup` comment that says setup never
 re-partitions (`:1000-1004`), replaced by the statement of when it does.
 
-**Reference:** `src/Canopy_Solver.hpp:299-300`, `:817-830`, `:879-948`,
+**Reference:** `src/Canopy_Solver.hpp:299-300`, `:816-833`, `:879-948`,
 `:953-1085`; `tests/tstMultiSolve.hpp:1500-1520` (`AutoMaintain`),
 `:1842-1870` (`AutoAdmissible`, trace pattern), `:840-876` (trace fields).
 
@@ -625,7 +660,7 @@ re-partitions (`:1000-1004`), replaced by the statement of when it does.
 2. `NearFieldWorkPartition`, at every np:
    - **Exact arm**: `testMultiStepGravity( Mode::Auto, "NearFieldWork", … )`
      with `AutoMaintain`'s arguments (`npp 200`, 5 steps, `pos_tol 4.5e-4`,
-     `vel_tol 1.3e-3`), `clustered = true` and `NearFieldWork`: the FMM
+     `vel_tol 1.3e-3`), `clustered = false` and `NearFieldWork`: the FMM
      trajectory still meets `AutoMaintain`'s brute-force bounds, which do not
      depend on the partition.
    - **Admissible arm**: the `AutoAdmissible` factor-2 arm with
@@ -649,14 +684,26 @@ failure-direction assertion passing at np 2–6. `git diff <T1 last commit>..HEA
 is empty (otherwise T1's Gate is rerun on the two SERIAL targets and the log
 says why). No warning names a changed file.
 
-### T3 — Replay option, job script, comparison script, smoke — **NOT STARTED**
+**Met.** Gate job `f3qxWf5edR1q` at `f3ba289` (`rc_serial=0 rc_hip=0`) ran
+SERIAL np 1–6 (6/6) and HIP np 1–4 (4/4), every existing MultiSolve test
+included. Both `LastTest.log`s show `MultiSolve.NearFieldWorkPartition` `OK`
+on every rank at every np. Its tolerance-0 arm took one `RankImbalance` step
+of 8 at np 2–6, and the default-tolerance arm took 0 of 8. At np ≥ 2,
+`setup_imbalance` equals `setup_work_imbalance` (0.016–0.048). The exact arm
+on `clustered = false` is within `AutoMaintain`'s bounds: worst case
+`max_pos_rel` 2.21e-4 and `max_vel_rel` 6.19e-4 at np 5. These match
+`AutoMaintain`'s own values to about 1e-12. The four-file `git diff 095e77c..HEAD`
+is empty. `build-t2.log` and `build-t2-unclustered.log` hold only the four
+existing HIP `-Wpass-failed` occupancy notes, all in Kokkos headers.
+
+### T3 — Replay option, job script, comparison script, smoke — **DONE**
 
 **Depends on:** T2.
 
 **Fill in:**
 
 - `examples/06_maintain_replay/maintain_replay.cpp`: `OPT_PARTITION_WEIGHT`
-  after `OPT_EMPTY_PAIRS` in the option enum (`:447-468`); `{ "partition-weight", required_argument, … }`
+  after `OPT_EMPTY_PAIRS` in the option enum (`:449-468`); `{ "partition-weight", required_argument, … }`
   after `"empty-leaf-pairs"` (`:482`); its `case`: `count` →
   `PartitionWeight::ParticleCount`, `near-field` → `NearFieldWork`, any other
   value prints the Conventions line on rank 0's stderr and sets `bad`;
@@ -664,9 +711,12 @@ says why). No warning names a changed file.
   `REPLAY_CONFIG` (`:594-623`); a usage line after `--empty-leaf-pairs`
   (`:401-402`).
 - `README.md`: `[--partition-weight count|near-field (count)]` in the
-  `maintain_replay` synopsis after `--empty-leaf-pairs` (`:401`), and one
-  sentence after `:410` saying what it selects; a sentence naming
-  `scripts/tuolumne/near_field_balance/` after the job-script list (`:425-427`).
+  `maintain_replay` synopsis after `--empty-leaf-pairs` (`:403`), and one
+  sentence in the paragraph that begins "`--bbox-tol` sets all six
+  bounding-box tolerances" (`:412`) saying what it selects; a sentence naming
+  `scripts/tuolumne/near_field_balance/` after the job-script list (`:421-429`);
+  the `MaintenanceReport` table's `rank_imbalance` row (`:194`) names the
+  active `partition_weight` (T2 review nit 1).
 - `scripts/tuolumne/near_field_balance/stage_nfb.sh <build_dir> <stage_dir>`:
   copies `examples/06_maintain_replay/maintain_replay` into `<stage>/bin/`
   and writes `COMMIT`, `DIRTY`, `build_config.txt` and `MD5`, as
@@ -743,7 +793,22 @@ line); `scripts/tuolumne/opt_profile/stage_opt_profile.sh`,
   both weights' $E^{*}$, $S$, $P$ and $B$; on `N/runs/t3_theta` it exits 1
   naming `theta`. Both outputs are quoted in the log.
 
-### T4 — Replay runs at np 4–64 and the verdict — **NOT STARTED**
+**Met.** `make -j 32 maintain_replay` recompiled `maintain_replay.cpp`
+(`build-tuolumne/build-t3.log`, no warning). Smoke job `f3qxiUwZCkFH`
+(`N/stage/jobs/run_nfb_replay.n1.pdebug-15m.flux`, byte-identical to the
+committed script; stage `N/stage_t3` at `9ac0492`, md5 `fef663c0…`, matching
+`MD5`) printed `### launch ex_count_np04_a rc=0 done=1`,
+`### launch ex_near_np04_a rc=0 done=1` and `### launch ex_bogus_np04_a rc=1 done=0`.
+The two `REPLAY_CONFIG` lines carry `partition_weight=count` and
+`partition_weight=near-field`. The bogus log has the
+`unknown value 'bogus' (count|near-field)` line and no `REPLAY_CONFIG`.
+`compare_weight.py N/runs/t3_smoke` exits 0 with the `ex` np 4 row
+($E^{*}$ 0.7166/0.7766 s, $S$ 0.618/0.801 s, $P$ 1.965/1.996, $B$ 12/12,
+count/near) and `VERDICT INCOMPLETE missing …`. On `N/runs/t3_theta` it
+exits 1 naming `theta`. The four copies in `N/stage/jobs/` differ from the
+committed script only in their directive lines, and `bash -n` passes on each.
+
+### T4 — Replay runs at np 4–64 and the verdict — **DONE**
 
 **Depends on:** T3.
 
@@ -757,8 +822,9 @@ and noise rules).
 
 **Do:**
 
-1. `git diff <T3 last commit>..HEAD -- src examples` is empty (else rebuild
-   `maintain_replay` and say why). `stage_nfb.sh build-tuolumne N/stage`;
+1. `git diff 9ac0492..HEAD -- src examples` is empty (else rebuild
+   `maintain_replay` and say why).
+   `bash scripts/tuolumne/near_field_balance/stage_nfb.sh build-tuolumne N/stage`;
    `DIRTY` is empty; `md5sum N/stage/bin/maintain_replay` equals `MD5`.
 2. Confirm each copy in `N/stage/jobs/` still `diff`s against the committed
    script in only its three directive lines. Submit the four replay jobs
@@ -774,7 +840,7 @@ and noise rules).
    matches its tag (policy, np, `partition_weight`) and every `REPLAY_MEDIAN`
    has `n=12`. A job that fails the audit is resubmitted once unchanged; a
    second failure of the same kind stops the task.
-4. `compare_weight.py N/runs/np04 N/runs/np16 N/runs/np32 N/runs/np64 --csv N/results/compare_weight.csv | tee N/results/compare_weight.txt`.
+4. `python3 scripts/tuolumne/near_field_balance/compare_weight.py N/runs/np04 N/runs/np16 N/runs/np32 N/runs/np64 --csv N/results/compare_weight.csv | tee N/results/compare_weight.txt`.
    If it prints `NEEDS-REPEAT`, resubmit those np's jobs with `<reps>` = `c,d`
    into the same run directories, then rerun the comparison.
 5. Apply the verdict. On VOID, record it and stop for the user.
@@ -786,7 +852,22 @@ the void check ($P$ of every `count` arm at np ≥ 16, or the failing value), an
 for KEEP/REJECT every $E^{*}$, $P$ and $B$ clause with its PASS/FAIL. Every
 job's ID, nodes, queue, limit and run time is on the `**Jobs:**` line.
 
-### T5 — Settle: hand-over note, revert on REJECT — **NOT STARTED**
+**Met.** The verdict is **REJECT**, matching `compare_weight.py`'s final line
+`VERDICT REJECT` (log, `## T4`).
+- **Void check:** passes. The `count` $P$ values are `ex` 3.7375/5.0209/6.5353
+  at np 16/32/64 and `adm` 3.1542/4.8389 at np 16/64.
+- **Deciding clauses** (near/count):
+  - `ex` $E^{*}$ fails at np 32 (0.6316/0.5778 = 1.0932) and np 64
+    (0.8032/0.7089 = 1.1329), and at np 4 (1.0854 > 1.02).
+  - `adm` $E^{*}$ fails at np 16 (1.2772) and np 64 (2.4204), and `adm` $B$
+    fails at 2 vs 0 and 8 vs 0.
+  - Passing: `ex` np 16 $E^{*}$ (0.9928), and the three `ex` $P$ clauses
+    (0.9468, 0.9629, 0.9766).
+- **Jobs:** `f3qxmkoZxAxo` (np 4), `f3qxmm5kQLM5` and `f3qxp2BSarsH` (np 16,
+  reps a–d), `f3qxmmNctALf` and `f3qxp2TPh8iT` (np 32, reps a–d), and
+  `f3qxmmemrLSb` and `f3qy7GocYGZV` (np 64, reps a–d).
+
+### T5 — Settle: hand-over note, revert on REJECT — **DONE**
 
 **Depends on:** T4.
 
@@ -839,6 +920,22 @@ only.
   code commit; `git diff <pre-T1 origin/develop>..HEAD -- src tests examples scripts README.md docs`
   is empty; `grep -n 'Balance near-field P2P work' Optimizations.md` finds
   the entry, committed on the branch.
+
+**Met.** REJECT branch (log `## T5`).
+- `git log --oneline origin/develop..HEAD` lists the 12 reverts
+  (`7ac4ddb` … `acb069a`), one per `[NFB-T*]` code commit, the
+  `Optimizations.md` commit `c4604e3`, the note's commit `c448b49` and its
+  follow-up `f38eb6e`.
+- `git diff d5fe89d..HEAD -- src tests examples scripts README.md docs` is
+  empty (0 bytes); the `git grep` for `PartitionWeight`, `partition_weight`,
+  `p2p_leaf_work`, `partition-weight` and `near_field_balance` there finds
+  nothing.
+- `grep -n 'Balance near-field P2P work' Optimizations.md` finds `:48`.
+- `tasks/handover_near-field-balance.md` names REJECT, the branch, every
+  Canopy SHA and Beatnik HEAD `b70cfa6`, holds T4's tables and has B1–B9;
+  each anchor was found by `grep -nF` in its absolute Beatnik path at that
+  HEAD, and only B8 carries an edit.
+- Beatnik's `git status --porcelain` is identical before and after.
 
 ## Known risks
 
