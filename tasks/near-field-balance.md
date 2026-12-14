@@ -161,7 +161,7 @@ rank throws while another waits in a collective. At np 1 the check is local
   `sort_particles_by_leaf`, `refresh_ownership_for_current_tree`,
   `_comm_plan.build`, `_downward.invalidate_interaction_list()`. Timers:
   `TIMER_PARTITION` and `TIMER_COMM_PLAN_BUILD`, which accumulate.
-- `_rank_imbalance` (`:817-830`): under `NearFieldWork`, each rank sums the
+- `_rank_imbalance` (`:816-833`): under `NearFieldWork`, each rank sums the
   non-negative entries of `_comm_plan.p2p_leaf_work( _builder.cells() )`
   (its owned leaves' work, on the plan in force, which describes the kept
   tree) and one `MPI_Allgather` of that `long long` gives max and sum;
@@ -453,7 +453,7 @@ Rules (Conventions repeats them as checkable rows):
   evaluation on the device (`src/Canopy_P2P.hpp:1558-1575`), after the
   partition is fixed.
 - `_rank_imbalance` is the particle-count imbalance from one `MPI_Allreduce`
-  (`src/Canopy_Solver.hpp:817-830`). It feeds `MaintenanceReport::rank_imbalance`
+  (`src/Canopy_Solver.hpp:816-833`). It feeds `MaintenanceReport::rank_imbalance`
   (`:299-300`, `:860`) and the `RankImbalance` decision (`:900-909`).
 - `FmmConfig` (`src/Canopy_Solver.hpp:73-207`) has no weight selector;
   `docs/design.md:43-49` describes constraint 0 as particle work.
@@ -618,7 +618,7 @@ missed `ubvec` (1.0689, 1.1521), and the `PartKway` rerun of Approach,
 `build-t1-kway.log` have no warnings. `git grep 'H2 SCRATCH\|H2SCR' src` is
 empty. The `docs/design.md` Weights bullet is updated in `c364a41`.
 
-### T2 — Solver selects the weight; setup work pass; work-based rank imbalance — **NOT STARTED**
+### T2 — Solver selects the weight; setup work pass; work-based rank imbalance — **DONE**
 
 **Depends on:** T1.
 
@@ -632,12 +632,17 @@ empty. The `docs/design.md` Weights bullet is updated in `c364a41`.
     `NearFieldWork`;
   - `_full_setup` (`:953-1035`): the work pass of Approach, "Solver
     integration", and the rewritten comment at `:1000-1004`;
-  - `_rank_imbalance` (`:817-830`) and the `MaintenanceReport::rank_imbalance`
-    comment (`:299-300`); the `auto_maintain` comment (`:622-624`) names the
-    active weight.
-- `tests/tstMultiSolve.hpp`: a trailing `PartitionWeight partition_weight`
-  parameter on `testMultiStepGravity` (after `empty_leaf_pairs`, `:295`),
-  copied into `cfg` beside `:465-466`; `TEST( MultiSolve, NearFieldWorkPartition )`.
+  - `_rank_imbalance` (`:816-833`) and the `MaintenanceReport::rank_imbalance`
+    comment (`:299-300`); the `auto_maintain` comment (`:623-625`), the
+    `FmmConfig::rebalance_imbalance_tolerance` comment (`:198-201`) and
+    `_fill_report`'s collective note (`:835-836`) name the active weight.
+- `tests/tstMultiSolve.hpp`: trailing `PartitionWeight partition_weight` and
+  `double rebalance_imbalance_tolerance = 0.10` parameters on
+  `testMultiStepGravity` (after `empty_leaf_pairs`, `:295`), copied into `cfg`
+  beside `:468`, and passed through by `testAutoAdmissibleArm`;
+  `MaintainTrace::setup_imbalance` and `setup_work_imbalance` (filled right
+  after `setup()`; the latter from `p2p_leaf_work` and one `MPI_Allgather`);
+  `TEST( MultiSolve, NearFieldWorkPartition )`.
 - `README.md`: a `partition_weight` row after `maintain_policy` (`:67`); the
   `rebalance_imbalance_tolerance` row (`:69`) and the "Between timesteps" text
   (`:159`) state the imbalance of the active weight.
@@ -645,7 +650,7 @@ empty. The `docs/design.md` Weights bullet is updated in `c364a41`.
 **Removes:** the sentence of the `_full_setup` comment that says setup never
 re-partitions (`:1000-1004`), replaced by the statement of when it does.
 
-**Reference:** `src/Canopy_Solver.hpp:299-300`, `:817-830`, `:879-948`,
+**Reference:** `src/Canopy_Solver.hpp:299-300`, `:816-833`, `:879-948`,
 `:953-1085`; `tests/tstMultiSolve.hpp:1500-1520` (`AutoMaintain`),
 `:1842-1870` (`AutoAdmissible`, trace pattern), `:840-876` (trace fields).
 
@@ -655,7 +660,7 @@ re-partitions (`:1000-1004`), replaced by the statement of when it does.
 2. `NearFieldWorkPartition`, at every np:
    - **Exact arm**: `testMultiStepGravity( Mode::Auto, "NearFieldWork", … )`
      with `AutoMaintain`'s arguments (`npp 200`, 5 steps, `pos_tol 4.5e-4`,
-     `vel_tol 1.3e-3`), `clustered = true` and `NearFieldWork`: the FMM
+     `vel_tol 1.3e-3`), `clustered = false` and `NearFieldWork`: the FMM
      trajectory still meets `AutoMaintain`'s brute-force bounds, which do not
      depend on the partition.
    - **Admissible arm**: the `AutoAdmissible` factor-2 arm with
@@ -678,6 +683,18 @@ show `MultiSolve.NearFieldWorkPartition` passing at every np with its
 failure-direction assertion passing at np 2–6. `git diff <T1 last commit>..HEAD -- src/Canopy_TreePartitioner.hpp src/Canopy_CommunicationPlan.hpp tests/tstCommunicationPlan.hpp tests/tstTreePartitioner.hpp`
 is empty (otherwise T1's Gate is rerun on the two SERIAL targets and the log
 says why). No warning names a changed file.
+
+**Met.** Gate job `f3qxWf5edR1q` at `f3ba289` (`rc_serial=0 rc_hip=0`) ran
+SERIAL np 1–6 (6/6) and HIP np 1–4 (4/4), every existing MultiSolve test
+included. Both `LastTest.log`s show `MultiSolve.NearFieldWorkPartition` `OK`
+on every rank at every np. Its tolerance-0 arm took one `RankImbalance` step
+of 8 at np 2–6, and the default-tolerance arm took 0 of 8. At np ≥ 2,
+`setup_imbalance` equals `setup_work_imbalance` (0.016–0.048). The exact arm
+on `clustered = false` is within `AutoMaintain`'s bounds: worst case
+`max_pos_rel` 2.21e-4 and `max_vel_rel` 6.19e-4 at np 5. These match
+`AutoMaintain`'s own values to about 1e-12. The four-file `git diff 095e77c..HEAD`
+is empty. `build-t2.log` and `build-t2-unclustered.log` hold only the four
+existing HIP `-Wpass-failed` occupancy notes, all in Kokkos headers.
 
 ### T3 — Replay option, job script, comparison script, smoke — **NOT STARTED**
 

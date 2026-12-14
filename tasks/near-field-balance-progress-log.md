@@ -230,3 +230,109 @@ Checks made by reading:
   `[nfb-diag]` lines.
 
 **Affects:** none
+
+## T2
+
+**Commits:** `8497283` (Solver: `FmmConfig::partition_weight`, setup work
+pass, work-based `_rank_imbalance`, README, `tstMultiSolve.hpp` plumbing and
+`NearFieldWorkPartition`), `f3ba289` (exact arm on `clustered = false`). The
+gate ran at `f3ba289`, the last commit touching `src tests`.
+
+**Jobs:**
+
+- `f3qxWf5edR1q`: this is the exit-criterion run. Script
+  `scripts/tuolumne/run_ctest_near_field_balance.flux t2 'MultiSolve' both`
+  at HEAD `f3ba289`, with `git status -- src tests` clean. Job log
+  `build-tuolumne/canopy-ctest-nfb.f3qxWf5edR1q.log`, LastTest logs
+  `build-tuolumne/ctest-nfb-t2-serial.f3qxWf5edR1q.LastTest.log` and
+  `build-tuolumne/ctest-nfb-t2-hip.f3qxWf5edR1q.LastTest.log`. Binaries:
+  `build-tuolumne/tests/Canopy_Test_MultiSolve_MPI_SERIAL` md5
+  `603ef460d2acac57a15e82f130d8f018`, and
+  `build-tuolumne/tests/Canopy_Test_MultiSolve_MPI_HIP` md5
+  `38fc43ef1b99442f9a1fbbb0fcf842f5`. Both md5s still match the files on
+  disk. Direction: pass, with `rc_serial=0 rc_hip=0`: SERIAL np 1–6 is 6/6
+  and HIP np 1–4 is 4/4. `NearFieldWorkPartition` shows `[ OK ]` on every
+  rank at every np.
+- `f3qxEjT2nkMM` (HEAD `8497283`, exact arm on `clustered = true`): failed.
+  `NearFieldWorkPartition` failed at SERIAL np 2–6 and HIP np 2–4, and only
+  in the exact arm. Its `max_pos_rel` / `max_vel_rel` values (SERIAL; HIP
+  agrees to about 1e-12):
+  np 1 3.87e-5 / 1.97e-4, np 2 5.08e-4 / 2.50e-3, np 3 5.67e-4 / 8.97e-4,
+  np 4 6.65e-3 / 6.99e-3, np 5 5.07e-3 / 9.11e-3, np 6 1.66e-3 / 2.76e-3.
+  The bounds are 4.5e-4 / 1.3e-3. It ran at
+  `8497283`, with md5s `a8bd7709a588c959e2f8f6e9c119fcb5` (SERIAL) and
+  `c965704bd383b83a07c4b7b59327bb8a` (HIP). Its logs are kept beside the
+  passing run's.
+
+**Decisions:**
+
+- **Test plumbing** (set by the prompt). `testMultiStepGravity` gains two
+  trailing defaulted parameters after `empty_leaf_pairs`:
+  `Canopy::PartitionWeight partition_weight = ParticleCount` and
+  `double rebalance_imbalance_tolerance = 0.10`. Both are copied into `cfg`.
+  `testAutoAdmissibleArm` passes the same two through as trailing defaults.
+  `MaintainTrace` gains `setup_imbalance`, which is
+  `last_maintenance().rank_imbalance` right after `setup()`, and
+  `setup_work_imbalance`. Each rank sums the non-negative
+  `p2p_leaf_work` entries, and one `MPI_Allgather` on every rank gives
+  max × nprocs / sum − 1. These are the changed helper signatures. The
+  defaults keep every existing call site's behaviour.
+- **The work pass runs inside `_full_setup`, after step 6** (set by the
+  prompt). It is step 6b and mirrors `_finish_topology_change`: a
+  `repartition` with the work overload, `_num_local` refresh, rekey, sort by
+  leaf, ownership refresh, plan build, and interaction-list invalidation. It
+  runs only when the weight is `NearFieldWork` and the communicator has more
+  than one rank. The comment that said setup never re-partitions now says
+  that the step-5 refresh does not re-partition and that setup
+  re-partitions only in step 6b.
+- **Exact arm fixture: `clustered = false`.** This was the user's answer
+  (option a) after `f3qxEjT2nkMM`. `AutoMaintain`'s bounds were measured on
+  that fixture. The design's T2 **Do** step now says `clustered = false`.
+- `_fill_report`'s collective note now names `_rank_imbalance`'s one
+  collective, which is an `MPI_Allreduce` under `ParticleCount` and an
+  `MPI_Allgather` under `NearFieldWork`. The
+  `rebalance_imbalance_tolerance` comment names the active weight. Both
+  were added to the T2 **Fill in**, along with the line-number corrections
+  the prompt listed. These are cosmetic doc corrections.
+
+**Measured** (`f3qxWf5edR1q`; SERIAL and HIP identical where both ran):
+
+- Exact arm (`NearFieldWork`, unclustered), `max_pos_rel` / `max_vel_rel`:
+  np 1 6.29e-7 / 1.22e-6, np 2 2.11e-6 / 2.87e-6, np 3 1.90e-5 / 4.04e-5,
+  np 4 1.80e-4 / 2.48e-4, np 5 2.21e-4 / 6.19e-4, np 6 9.88e-5 / 3.71e-4.
+  These match `AutoMaintain` (`ParticleCount`) in the same run to about
+  1e-12 relative. So the trajectory does not depend on the partition
+  weight, as the design assumed.
+- `setup_imbalance` = `setup_work_imbalance`, the work imbalance after
+  setup's work pass: np 1 0, np 2 0.0478, np 3 0.0484, np 4 0.0160,
+  np 5 0.0432, np 6 0.0415.
+- `RankImbalance` steps out of 8 in the factor-2 arm at the default
+  tolerance: 0 at every np. The arm migrates 4 times at np 1 and once at
+  np ≥ 2. The other steps are `Escaped` rebuilds and `LeafOccupancy`
+  rebalances as the tree deforms (`max_imbalance` 0.52 at np 2 up to
+  4.26 at np 6, after topology steps). At tolerance 0 it is 1 of 8 at
+  np 2–6: step 0 turns from Migrate into Rebalance.
+- PartKway rerun: under `weight=near_field` the `[Canopy diag]` lines show
+  `AdaptiveRepart->PartKway` twice at np 4 and once at np 6 across the whole
+  SERIAL MultiSolve run. Every other `near_field` repartition kept
+  `AdaptiveRepart`. The diag line does not say whether it came from setup or
+  from a later topology change, so whether the setup pass took the rerun
+  can't be told from these logs.
+- The METIS stderr lines `Cannot bisect a graph with 0 vertices` /
+  `too many parts` show up in existing tests too (`AutoMaintain`,
+  `AutoRebalance`, `IntermediateMotion_Rebalance`, …). They are not new to
+  T2 and do not fail anything.
+
+**Bugs found only by running:** none in `src`. The only failure was the
+clustered exact arm (above), a fixture/bounds mismatch.
+
+**Warnings:** `build-t2.log` and `build-t2-unclustered.log` each hold only
+the four existing HIP `-Wpass-failed` occupancy notes in
+`Kokkos_HIP_KernelLaunch.hpp`. No warning names a changed file.
+`git diff 095e77c..HEAD` over the four T1 files is empty.
+
+**Affects:** T3 and T4. Under `NearFieldWork` every `setup()`/`rebuild()`
+adds a second partition, migration and plan build, which counts toward R7's
+$S$. After setup the work imbalance is 0.016–0.048 at np 2–6, which is
+below the 0.10 default, so R3's `RankImbalance` does not fire on the first
+step.
