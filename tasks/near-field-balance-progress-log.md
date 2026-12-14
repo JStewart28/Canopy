@@ -1005,3 +1005,56 @@ reverts listed exactly the 12 `[NFB-T*]` code commits the prompt named.
   root were left alone.
 
 **Affects:** none
+
+## T5 review
+
+**Verdict:** Passed
+**Reviewed:** `7ac4ddb^..725a22a` (the 12 reverts, `c4604e3`, `c448b49`,
+`f38eb6e`, `725a22a`). `git diff d5fe89d..HEAD -- src tests examples scripts README.md docs`
+is 0 bytes, and outside `tasks/` the branch differs from `d5fe89d` only in
+`Optimizations.md`, so nothing was built or recompiled.
+**Evidence:** no job; T5's criterion is checked on the login node, and was
+re-run here:
+- `git merge-base origin/develop HEAD` = `origin/develop` = `d5fe89d`.
+  `git log origin/develop..HEAD` lists 12 `[NFB-T*]` code commits (T1 ×7,
+  T2 ×2, T3 ×3) and 12 reverts; each revert's body names its original
+  (`7ac4ddb`→`3b9a373`, `1152e19`→`9ac0492`, `207bc07`→`abb7c6b`,
+  `0e30bc7`→`f3ba289`, `8267a28`→`8497283`, `27f4b70`→`c364a41`,
+  `bb4aa60`→`095e77c`, `c16b91a`→`1d21387`, `a5cf32a`→`e4933ce`,
+  `b348e00`→`bb89405`, `bdb9586`→`96cfa46`, `acb069a`→`77e0061`), newest first.
+- `git grep` for `NearFieldWork`, `PartitionWeight`, `partition_weight`,
+  `p2p_leaf_work`, `partition-weight`, `near_field_balance`,
+  `run_ctest_near_field` and `_partition_cells` over the whole tree outside
+  `tasks/` finds nothing, so every **Removes** item is gone.
+- `grep -n 'Balance near-field P2P work' Optimizations.md` → `:48`; the entry
+  gives the `ex` np 32/64 $E^{*}$ and $P$ figures, the failing clause, the four
+  job IDs and T4, names neither R2 nor R4 (as T4's **Affects:** says), and
+  matches T4's table.
+- The note names REJECT, the branch, every code SHA with its revert, the
+  `Optimizations.md` and note SHAs, Beatnik HEAD `b70cfa6`, T4's comparison
+  output and clause table, and B1–B9 with absolute paths; only B8 carries an
+  edit. `git show b70cfa6:<file> | grep -nF '<anchor>'` finds all nine anchors
+  at the lines the note gives (233, 516, 1195, 558, 53, 77, 470, 50, 16);
+  `:62` of Beatnik's `Optimizations.md` at `b70cfa6` is the line the B8 edit
+  follows. The API citations `Canopy_TreePartitioner.hpp:76` and
+  `Canopy_Solver.hpp:221` at `f3ba289` are `enum class PartitionWeight` and
+  `FmmConfig::partition_weight`.
+
+Checks made by reading: scope is the REJECT **Fill in** (note, reverts,
+`Optimizations.md`); removing the "Avoid the second ParMETIS solve" bullet is
+a logged decision. `review_checks.py` over the range flagged
+`Canopy_TreePartitioner.hpp:677` (M3) and `Canopy_Solver.hpp:625` (S2); both
+are `d5fe89d` lines restored by the reverts, not T5 code. No prompt file
+`tasks/near-field-balance_T5.md` remains.
+
+1. [follow-up] Beatnik's HEAD is now `3303afa` (a `docs(tasks)`
+   ff-evaluate-overheads commit at 15:33:32, during T5's closing commits), so
+   its `git status --porcelain` no longer shows ` M tasks/ff-evaluate-overheads.md`
+   and `?? tasks/ff-evaluate-overheads_T3a.md`. That commit touches only
+   Beatnik's own ff-evaluate-overheads files and is other work, not T5's.
+   The nine anchors read the same lines in the current Beatnik tree, so the
+   note's line numbers still hold.
+2. [follow-up] The 1536 untracked `tuolumne*-maintain_replay-*.core` files in
+   the clone's root (T4 review, item 1) remain for the user to delete.
+
+**Affects:** none
