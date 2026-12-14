@@ -630,8 +630,11 @@ of the `index_map_bijection` command at 8 threads, rc 0 each. The
 `CartesianTaylor` stem passed under ctest (`rc_serial=0`, 1 of 1), with
 `rc_extra=0` and `### gate status=0`.
 
-### T4 — S4 over host threads — **NOT STARTED** (held on T4a; code committed `6bb48e7`)
+### T4 — S4 over host threads — **NOT STARTED**
 **Depends on:** T1, T4a
+Do steps 1–3 are committed in `6bb48e7` (log `## T4`).
+What remains is the Gate run (step 4) at a HEAD that carries T4a's fix, and
+the task's log section and docs.
 **Fill in:**
 - `src/Canopy_CartesianTaylorBasis.hpp`: `build_m2l_operators`
   (`:1190-1261`) and its comment block above it (`:1120-1189`).
