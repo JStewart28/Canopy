@@ -615,3 +615,51 @@ no new timer key, no history wording. No prompt file
 `tasks/multinode-comm-scaling_T3.md` remains. No finding.
 
 **Affects:** none
+
+## T4
+
+**Status: blocked on the exit criterion's 8-thread run; not DONE.** This
+section is completed when T4 is.
+
+**Commits:** `6bb48e7` ([T4]: parallel build and the bitwise test); the
+[docs] commit of this note, `Known_issues.md` and `scripts/tuolumne/t4_diag.sh`.
+**Build:** `build-tuolumne/`, one `make -j 32 Canopy_Test_CartesianTaylor_SERIAL`
+after `6bb48e7`, output `build-tuolumne/build_T4.log`, rc 0, `grep -ci
+warning` = 0. Binary md5 `1e827640c12d61c364c939cad5c95abc`.
+**Jobs** (all `scripts/tuolumne/run_ctest_mncs.flux`, SERIAL regex
+`'^Canopy_Test_CartesianTaylor_SERIAL$'`, HIP `-`, pdebug, HEAD `6bb48e7`,
+`git status` of `src tests` clean, md5 as above; logs
+`/p/lustre5/stewartj/Canopy/opt_multinode_comm_scaling/logs/canopy-ctest-mncs.<jobid>.log`):
+- `f3qxfLTk3tNK` (`t4`, the exit-criterion command): `rc_serial=0` (ctest
+  Passed; `LastTest.log` copy
+  `build-tuolumne/ctest-mncs-t4-serial.f3qxfLTk3tNK.LastTest.log` has
+  `m2l_operators_parallel_bitwise` OK at concurrency 1, 0 differing entries,
+  13 tests PASSED), `rc_extra=139` (segfault), `### gate status=1`.
+- `f3qxgnfeyxjq` (`t4diag`): the new test passes at 1 and 2 threads
+  (concurrency printed 1 and 2, 0 differing). At 8 threads it segfaults, and
+  so do `m2l_fused_vs_fallback` and `index_map_bijection`, with no output.
+  Under `gdb -batch -ex run` at 8 threads it passed: "host concurrency 8, 0
+  differing entries", PASSED.
+- `f3qxhTGTBR7u`, `f3qxiGfRVj6P`, `f3qxjrxZWVbu` (`t4diag2..4`): the crash is
+  start-up, intermittent at 8 threads (60–100 % of runs), absent at 1–2
+  threads, and not avoided by any OpenMP/HSA setting tried. Details in
+  `Known_issues.md`.
+
+**Decisions (settled before this session):** the softening guard stays before
+the loop; the two per-key guards (`max_d` range, `unit_w[max_d] > 0`) move to
+one serial pre-pass with unchanged `Kokkos::abort` texts; the parallel body
+computes `R` from `keys[j]` and `unit_w[keys[j].max_d]`, declares its own
+`op[m2l_op_entries]` and writes column `j` only; the test's reference calls
+`Basis::m2l_operator_block` per key and never `build_m2l_operators`.
+
+**Decisions (this session):**
+- A `Kokkos::DefaultHostExecutionSpace().fence( "ct_build_m2l_operators" )`
+  follows the `parallel_for`, so `ops` is complete on return whatever the
+  host space's dispatch semantics.
+- Test key set: `P = 4`, `n_levels = 6`, `unit_w[d] = 0.7 / 2^d` (not dyadic,
+  so `R` is a general double), `eps = 0.025`, every offset in `[-3, 3]^3`
+  except `(0,0,0)` at depths 2..5, `dd = 0`: 1368 distinct keys, 35 × 35
+  entries each. The first 5 mismatches are reported with key and entry; the
+  case asserts the mismatch count is 0 and prints it with the concurrency.
+- clang-tidy skipped: no `compile_commands.json` in `build-tuolumne/` and no
+  `.clang-tidy` (as T3).

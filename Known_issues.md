@@ -150,3 +150,26 @@ always completed, so the failure is intermittent and seen only with the
 variable set. Both jobs ran the same binaries, and no earlier run set the
 variable, so whether it predates this work is unknown. Untriaged: no core file was examined. A failing
 `_hl` launch is judged by its done marker, as any launch is.
+
+## `Canopy_Test_CartesianTaylor_SERIAL` run directly at 8 OpenMP threads segfaults before any test
+
+Observed in task T4 of `tasks/multinode-comm-scaling.md` (log, `## T4`). On a
+tuolumne pdebug node, inside the Gate job `scripts/tuolumne/run_ctest_mncs.flux`
+(the binary run directly from the batch script, not through `flux run`, with
+the script's `OMP_PLACES=cores OMP_PROC_BIND=close OMP_WAIT_POLICY=PASSIVE`),
+`OMP_NUM_THREADS=8 ./tests/Canopy_Test_CartesianTaylor_SERIAL
+--gtest_filter=<any> --kokkos-num-threads=8` exits rc 139 in most runs: 12 of
+15 with `index_map_bijection` and 15 of 15 with `m2l_operators_parallel_bitwise`
+(job `f3qxiGfRVj6P`), and 0 of 30 at 1 and 2 threads. With `stdbuf -oL` it
+prints nothing first, so it crashes before `RUN_ALL_TESTS` prints, i.e. in
+start-up (`Kokkos::initialize` or earlier), not in test code. Neither
+`OMP_PROC_BIND` (`close`, `spread`, `false`), `OMP_PLACES=threads`,
+`OMP_WAIT_POLICY=ACTIVE`, `OMP_STACKSIZE=1G`, `OMP_TOOL=disabled`,
+`HSA_XNACK=1`, `setarch -R` nor a single visible GPU avoids it (jobs
+`f3qxhTGTBR7u`, `f3qxjrxZWVbu`). Under `gdb -batch -ex run` it passed both
+times it was tried (`f3qxgnfeyxjq`, `f3qxhTGTBR7u`). No backtrace was taken.
+Under ctest the binary runs at `OMP_NUM_THREADS=1` and passes. The binary was
+built at the T4 commit `6bb48e7`; no pre-T4 non-MPI binary exists in
+`build-tuolumne/` to show whether the crash predates T4, but the crash
+precedes every test body, including tests that do not call T4's code.
+`scripts/tuolumne/t4_diag.sh` reproduces it as a Gate extra command.
