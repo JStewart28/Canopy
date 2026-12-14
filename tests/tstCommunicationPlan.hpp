@@ -1361,46 +1361,10 @@ void testNearFieldWorkBalance()
     MPI_Allreduce( MPI_IN_PLACE, &fallback, 1, MPI_LONG_LONG, MPI_SUM,
                    MPI_COMM_WORLD );
     const int count_min_leaves = count_leaves();
-
-    // Every leaf's r_t (neighbour lists are geometric, so r_t does not depend
-    // on the owner): the granularity bounds of a work partition, and the
-    // imbalance of an owner map, from replicated data.
-    std::vector<std::int64_t> all_work( leaf_work );
-    MPI_Allreduce( MPI_IN_PLACE, all_work.data(),
-                   static_cast<int>( all_work.size() ), MPI_INT64_T, MPI_MAX,
-                   MPI_COMM_WORLD );
-    auto map_imbalance = [&]( const std::unordered_map<MortonKey, int>& owners )
-    {
-        std::vector<double> load( nprocs, 0.0 );
-        double sum = 0.0;
-        for ( std::size_t i = 0; i < cells.size(); i++ )
-            if ( cells[i].is_leaf && all_work[i] > 0 )
-            {
-                load[owners.at( cells[i].key )] += double( all_work[i] );
-                sum += double( all_work[i] );
-            }
-        return *std::max_element( load.begin(), load.end() ) * nprocs / sum;
-    };
-    double total = 0.0, heaviest = 0.0;
-    std::vector<double> lw;
-    for ( std::size_t i = 0; i < cells.size(); i++ )
-        if ( cells[i].is_leaf && all_work[i] > 0 )
-        {
-            lw.push_back( double( all_work[i] ) );
-            total += lw.back();
-            heaviest = std::max( heaviest, lw.back() );
-        }
-    std::sort( lw.rbegin(), lw.rend() );
-    std::vector<double> bins( nprocs, 0.0 );
-    for ( double w : lw )
-        *std::min_element( bins.begin(), bins.end() ) += w;
-    const double lpt = *std::max_element( bins.begin(), bins.end() ) * nprocs / total;
     if ( rank == 0 )
         std::printf( "[nfb-fixture] np %d ParticleCount work max/mean %.4f, min "
-                     "leaves per rank %d, heaviest leaf / mean rank work %.4f, "
-                     "LPT max/mean %.4f, leaves %zu\n",
-                     nprocs, count_imb, count_min_leaves,
-                     heaviest * nprocs / total, lpt, lw.size() );
+                     "leaves per rank %d\n",
+                     nprocs, count_imb, count_min_leaves );
     ASSERT_GE( count_imb, 1.20 )
         << "fixture: ParticleCount leaves too little work imbalance";
     ASSERT_GE( count_min_leaves, 50 ) << "fixture: a rank has under 50 leaves";
@@ -1409,16 +1373,6 @@ void testNearFieldWorkBalance()
                              partitioner.num_local_particles(), leaf_work );
     const Plan near_plan = make_plan();
     const double near_imb = work_imbalance( near_plan, cells );
-    {
-        // Diagnostic only: PartKway on the same, fully known work.
-        const auto kway = partitioner.partition_cells( cells, false, all_work );
-        const double near_map = map_imbalance( partitioner.cell_owner_map() );
-        const double kway_imb = map_imbalance( kway );
-        if ( rank == 0 )
-            std::printf( "[nfb-diag] np %d near (from map) %.4f PartKway near "
-                         "%.4f\n",
-                         nprocs, near_map, kway_imb );
-    }
     if ( rank == 0 )
         std::printf( "[nfb] np %d work max/mean count %.4f near %.4f "
                      "fallback %lld\n",
