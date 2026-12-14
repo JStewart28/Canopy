@@ -572,3 +572,46 @@ add `2 × 23,632` B unchanged.
   more than 20 min must raise the script's `--time-limit`.
 - V0: T3's metric (`commplan_dtt_traversal`) compares a build with these
   marks against `$D/runs_T2`.
+
+## T3 review
+
+**Verdict:** Passed
+**Reviewed:** `f6265ac^..b4b245e` (`f6265ac` is the code; `4467377` and
+`b4b245e` add the Gate script; `80950a3` touches only `tasks/`).
+`git diff b4b245e..HEAD -- src tests examples cmake CMakeLists.txt` is empty,
+so nothing was recompiled; the review reused `build-tuolumne/` and the Gate
+output.
+**Evidence:** implementing session's job `f3qxV9RYQKXd`, output read —
+`scripts/tuolumne/run_ctest_mncs.flux t3
+'^Canopy_Test_CommunicationPlan_MPI_SERIAL_np_[1-6]$' -`, job log
+`$D/logs/canopy-ctest-mncs.f3qxV9RYQKXd.log`, `LastTest.log` copy
+`build-tuolumne/ctest-mncs-t3-serial.f3qxV9RYQKXd.LastTest.log`. Flux:
+COMPLETED, rc 0, queue wait 2 s, run 1.11 min. Provenance: HEAD `b4b245e`
+(after `f6265ac` only the Gate script and `tasks/` change), `git status` of
+`src tests` empty, binary md5 `ecaeb3d2…`, which is the binary in
+`build-tuolumne/tests/` now, built after `f6265ac` was committed. np 1–6 all
+Passed, `rc_serial=0`, `### gate status=0`. `testIndexedMatchesLegacyDeep`,
+`testIndexedMatchesLegacyBasic` and `liveSetIndexedMatchesLegacy` each have
+21 `[ OK ]` lines and no `FAILED`. Failure direction: the `nprocs > 1`
+block of `testIndexedMatchesLegacy` (`tests/tstCommunicationPlan.hpp:699`)
+asserts non-empty cross-rank traffic, and it ran at np 2–6, so the
+comparison of send lists was not vacuous. `build-tuolumne/build_T3.log`
+builds only `Canopy_Test_CommunicationPlan_MPI_SERIAL` and has no warning.
+`review_checks.py` over the range reported no candidates (no
+`compile_commands.json`, so clang-tidy was skipped).
+
+Reading: `_owned_slot` is filled with `_cell_owner` in `build_index_tables`,
+which `build()` calls before `build_all_interaction_lists_indexed` whenever
+the indexed build is on, so the slot table always matches the cells the
+emitters see. The M2L send mark is reached only under `os == _rank` and the
+P2P send mark only for `t_owned` (`oa`/`ob == _rank`), so the −1-slot
+`std::logic_error` guards are unreachable unless an ownership test changes,
+as the task intends. Both marks are assigned `_n_owned * _nprocs` as
+`std::size_t`; no index over the full cell count remains (`git grep` of the
+old `s )`/`t ) * _nprocs` indexing and of "cells x nprocs" in `src`,
+`README.md`, `docs` is empty). The emission order is unchanged, so every
+plan list is too. The diff touches only `Fill in` files; no `MPI_COMM_WORLD`,
+no new timer key, no history wording. No prompt file
+`tasks/multinode-comm-scaling_T3.md` remains. No finding.
+
+**Affects:** none
