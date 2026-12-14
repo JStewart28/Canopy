@@ -934,7 +934,7 @@ an unsupported order.
 
 ---
 
-### C8 — Gradient-only solve — **NOT STARTED**
+### C8 — Gradient-only solve — **DONE**
 
 **Depends on:** none.
 
@@ -964,6 +964,13 @@ valid on both and is what this task asks for.
 enum, a `Gradient`-only solve leaves `potential()` zero-extent, and the full
 `unit` + `regression` suites build and pass at ranks 1–6 with no remaining
 `bool` overload in the tree.
+
+**Met.** By T1 of `tasks/solve-work-trim.md` (log `## T1` in
+`tasks/solve-work-trim-progress-log.md`), which implemented this task as
+`Canopy::SolveOutputs` (`Potential`, `Gradient`, `PotentialAndGradient`) with
+no `bool` overload. Its exit criterion replaces this one: the full suites were
+not run. The mechanical call-site edits were compiled, and LaplaceSolve,
+CartesianTaylorSolve and P2P were run (that design's Deliberate deviations).
 
 ---
 

@@ -137,3 +137,93 @@ cosmetic correction inside the implementer's authority and is not a finding.
    with S1 **DONE**. Accepted; the next implementing task can set it.
 
 **Affects:** none.
+
+## T1
+
+**Commits:** `ad088a1` (API, every caller, `maintain_replay --solve-outputs`,
+README, P2P test repair, `solveOutputsSelectWork` in both files, the job
+script), `9c190f1` (the (c)/(d) bound below, and the job script naming its
+saved ctest logs by jobid). Range `59e0a67..9c190f1`.
+**Jobs:** `f3qxWb8vpDQK`, `scripts/tuolumne/run_ctest_swt_T1.flux`, output
+`build-tuolumne/canopy-ctest-swt-t1.f3qxWb8vpDQK.log` (ctest detail in
+`build-tuolumne/swt_T1_{serial,hip}.f3qxWb8vpDQK.LastTest.log`), binaries in
+`build-tuolumne/`. HEAD `9c190f1`, `git status --porcelain -- src tests`
+empty. `rc_serial=0 rc_hip=0`: 18/18 SERIAL, 8/8 HIP. Both directions shown:
+(c)/(d) within the bound, (e)'s `perturbed_dG` 120–3315 against floors of at
+most `1.2e-10`. The earlier job `f3qx59qb1nsy` (HEAD `ad088a1`) failed on
+the tolerance described below; its logs stay beside this one.
+
+Signatures. `Solver::solve( AoSoA&, SolveOutputs )`,
+`DownwardSweep::execute( …, SolveOutputs, … )`, `DownwardSweep::run_l2p( …,
+SolveOutputs )` and `P2P::execute( …, SolveOutputs )` replace their
+`bool compute_gradient`, with no overload. `SolveOutputs` and
+`wants_potential`/`wants_gradient` are in `src/Canopy_Helpers.hpp`. Kernels
+capture host `bool`s `want_potential`/`want_gradient` by value. `solve()`
+reallocates `_potential` to zero extent only when its extent is not already
+0, mirroring the gradient branch. P2P's ghost gather and the level-3
+`MPI_Reduce` sit outside every mode branch.
+
+Decisions (from the prompt, recorded as instructed):
+- The LaplaceSolve case uses `LS_NCOMPS = 1`; the CartesianTaylorSolve case
+  (`CTS_NCOMPS = 3`) covers `NComps = 3`. Each case sets up its own solver
+  with the file's generator and constants, since neither fixture hands its
+  callback the solver.
+- T1 repairs `Canopy_Test_P2P_*`: `tests/tstP2P.hpp`'s two-particle
+  `TreeBuilder` takes the six-element tolerance the file uses elsewhere. No
+  further compile error came from that drift. P2P passed at np 1–6, so no
+  new `Known_issues.md` entry; the old one is deleted.
+- `tests/tstSingleSolve.hpp` forwards `testFullSolve`'s runtime `bool` as
+  `compute_gradient ? PotentialAndGradient : Potential`; its signature is
+  unchanged.
+
+Only running revealed: the design's original (c)/(d) bound,
+`max|X−X₀| ≤ f_X`, failed in job `f3qx59qb1nsy`, for reasons that are not a
+T1 defect.
+- Serial: `f_P = 0` but `pot_only_dP` was `2.3e-13`–`4.5e-13` in every
+  LaplaceSolve run and `7.3e-12` in CartesianTaylorSolve np 5 (an ulp or two
+  of potentials of order `1e3`–`1e4`). With the gradient off, `l2p_evaluate`
+  and P2P take a different code path for the potential and the compiler
+  rounds it differently. The gradient stayed bitwise (`grad_only_dG = 0`
+  everywhere).
+- HIP: one `PotentialAndGradient` repeat is one sample of the run-to-run
+  noise, so (c) or (d) landed above it on some ranks counts (e.g. CTS np 1
+  `pot_only_dP = 2.9e-11` vs `f_P = 1.5e-11`; LaplaceSolve np 3
+  `pot_only_dP = 2.3e-13` vs `f_P = 0`).
+
+The user decided (question after `f3qx59qb1nsy`, answer A): (c) and (d)
+pass when `max|X−X₀| ≤ max( f_X, 16·DBL_EPSILON·max|X₀| )`, `max|X₀|`
+reduced over ranks, on every backend. On `Kokkos::Serial` the case also
+asserts `f_G == f_P == 0` and `grad_only_dG == 0`, so the `Gradient` path
+Beatnik uses stays bitwise. Commit `9c190f1` implements it; the design's
+T1 Do step 4, the Conventions row "Selected outputs …" and R1 state it.
+Measured in `f3qxWb8vpDQK`: `tol_P`/`tol_G` are `5.5e-12`/`3.0e-11`
+(LaplaceSolve) and `3.0e-10`/`1.2e-9` (CTS); the largest (c)/(d) diff was
+`1.2e-10` (CTS HIP np 4 `grad_only_dG`), and (e) exceeds the bound by more
+than 11 orders of magnitude.
+
+Departures from the Do steps, within the implementer's authority:
+- Build. The one `make -j 32` stopped at
+  `No rule to make target 'Canopy_Test_RebalanceDiag_MPI_SERIAL'`: the stem
+  is not registered in `tests/CMakeLists.txt`. `nan_replay` failed the same
+  way: it is a standalone project (`examples/04_nan_replay/CMakeLists.txt`).
+  The remaining targets were built in two further `make` calls
+  (`build-tuolumne/build{,2,3}.log`), and the four solve-test targets were
+  rebuilt after `9c190f1` (`build4.log`). `tests/tstRebalanceDiag.hpp` (via a
+  TU in `build-tuolumne/syntax_check/`) and `nan_replay.cpp` pass
+  `-fsyntax-only` with the MultiSolve SERIAL target's defines, includes and
+  HIP flags. The Build budget row now says so. The only warnings are the
+  pre-existing `-Wpass-failed` occupancy notes on `UpwardSweep` M2M and
+  `DownwardSweep` M2L fallback kernels, which T1 does not touch.
+- No `.clang-tidy` and no `compile_commands.json`, so no clang-tidy run.
+- Design corrections from the prompt: the Callers table counts
+  (`tstFarFieldContract.hpp` 2 sites, `tstSingleSolve.hpp` forwarding a
+  runtime value, `nan_replay.cpp:15` header comment; `tstMultiSolve.hpp` and
+  `tstDownwardSweep.hpp` recounted from the grep), **Status:** IN PROGRESS
+  (S1 review nit 3), and the Current state bullets T1 made false.
+  canopy0 C8 is **DONE** with a **Met.** paragraph naming this T1.
+
+**Affects:** V1 stages `build-tuolumne/maintain_replay` (built at `ad088a1`;
+`9c190f1` changes only tests and the job script) and reverts
+`59e0a67..9c190f1` on REJECT. H1 hands over the same range and should state
+the Serial ulp on the potential with the gradient off, and that the
+`Gradient` result is bitwise on Serial.

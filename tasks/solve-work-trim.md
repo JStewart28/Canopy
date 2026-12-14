@@ -1,6 +1,6 @@
 # Solve work trim: a gradient-only solve, and the demanded-key count
 
-**Status:** NOT STARTED
+**Status:** IN PROGRESS
 
 ## Problem
 
@@ -126,15 +126,15 @@ That grep is authoritative, and the table is its result:
 |---|---|---|
 | `tests/tstLaplaceSolve.hpp` | 2 (`:947`, `:2448`) | 0 |
 | `tests/tstCartesianTaylorSolve.hpp` | 2 (`:615`, `:785`) | 0 |
-| `tests/tstMultiSolve.hpp` | 16 (`:527` … `:3354`) | 4 |
-| `tests/tstDownwardSweep.hpp` | see grep | see grep |
+| `tests/tstMultiSolve.hpp` | 15 (`:527` … `:3354`) | 3 |
+| `tests/tstDownwardSweep.hpp` | 0 | 14, all `false` |
 | `tests/tstRebalanceDiag.hpp` | 1 (`:245`) | 0 |
 | `tests/tstP2P.hpp` | 0 | 8 |
-| `tests/tstSingleSolve.hpp` | 0 | 1 |
-| `tests/tstFarFieldContract.hpp` | 0 | 1 |
+| `tests/tstSingleSolve.hpp` | 0 | 2 (`:184-185`, `:189`), forwarding `testFullSolve`'s runtime `bool compute_gradient` (`:80`): they pass `compute_gradient ? PotentialAndGradient : Potential`, and `testFullSolve`'s signature is unchanged |
+| `tests/tstFarFieldContract.hpp` | 0 | 2 (`:357-359`, `:1037-1040`) |
 | `examples/02_full_fmm/example_full_fmm.cpp` | 1 (`:255`; local `bool compute_gradient` at `:201`) | 0 |
 | `examples/03_gravity_solve/gravity_solve.cpp` | 1 (`:270`; local at `:176`) | 0 |
-| `examples/04_nan_replay/nan_replay.cpp` | 1 (`:258`) | 0 |
+| `examples/04_nan_replay/nan_replay.cpp` | 1 (`:258`; header comment `:15`) | 0 |
 | `examples/05_scaling_breakdown/scaling_breakdown.cpp` | 1 (`:416`) | 0 |
 | `examples/06_maintain_replay/maintain_replay.cpp` | 1 (`:672`) | 0 |
 | `README.md` | `:116-121`, `:219` | 0 |
@@ -183,7 +183,7 @@ task builds and runs only what verifies it.
 | Task | Built | Run |
 |---|---|---|
 | S1 | nothing | nothing |
-| T1 | one `make -j 32` naming: `Canopy_Test_{LaplaceSolve,CartesianTaylorSolve}_MPI_{SERIAL,HIP}`, `Canopy_Test_P2P_MPI_SERIAL` (run), plus compile-only `Canopy_Test_{DownwardSweep,MultiSolve,RebalanceDiag,SingleSolve,FarFieldContract}_MPI_SERIAL` and `example_fmm gravity_solve nan_replay scaling_breakdown scaling_breakdown_ct maintain_replay` | `LaplaceSolve`, `CartesianTaylorSolve`: SERIAL np 1–6, HIP np 1–4. `P2P`: SERIAL np 1–6. Nothing else. |
+| T1 | one `make -j 32` naming: `Canopy_Test_{LaplaceSolve,CartesianTaylorSolve}_MPI_{SERIAL,HIP}`, `Canopy_Test_P2P_MPI_SERIAL` (run), plus compile-only `Canopy_Test_{DownwardSweep,MultiSolve,RebalanceDiag,SingleSolve,FarFieldContract}_MPI_SERIAL` and `example_fmm gravity_solve nan_replay scaling_breakdown scaling_breakdown_ct maintain_replay`. `RebalanceDiag` is not registered in `tests/CMakeLists.txt` and `nan_replay` is a standalone project (`examples/04_nan_replay/CMakeLists.txt`), so neither is a target of the top-level configure: those two files are checked with `-fsyntax-only` and the project's flags | `LaplaceSolve`, `CartesianTaylorSolve`: SERIAL np 1–6, HIP np 1–4. `P2P`: SERIAL np 1–6. Nothing else. |
 | V1 | nothing: the job runs T1's `maintain_replay`, staged | 4 replay launches |
 | H1 | nothing | nothing |
 
@@ -271,7 +271,7 @@ these fields:
 | The output choice is `Canopy::SolveOutputs`, never a `bool`, on `Solver::solve`, `DownwardSweep::execute`, `DownwardSweep::run_l2p` and `P2P::execute`. | A call reads without the header. A `bool` cannot say "gradient only". | `grep -n "bool compute_gradient" src/Canopy_{Solver,DownwardSweep,P2P}.hpp` returns nothing. The basis `l2p_evaluate` keeps its `bool` (Deliberate deviations). |
 | The `bool` signatures are replaced, not overloaded or wrapped. | Two spellings of one call drift. | `grep -rn "solve<[^>]*>( *[a-z_]*, *\(true\|false\)\|compute_gradient=\*/" tests examples src README.md` returns nothing. |
 | An output not asked for is zero-extent after `solve()`, never stale and never sized but unwritten. | A caller that reads it by mistake indexes out of range in a debug build. It never silently reads last call's values. | Unit cases assert `potential().extent(0) == 0` after `Gradient` and `gradient().extent(0) == 0` after `Potential`. |
-| Selected outputs are bitwise unchanged. | The change only skips stores to the other output. The arithmetic of the selected one is untouched. | Unit cases: the `Gradient` result differs from `PotentialAndGradient` by no more than two `PotentialAndGradient` solves differ from each other (0 on Serial). |
+| Selected outputs are unchanged to rounding, and the `Gradient` result is bitwise unchanged on Serial. | The change only skips stores to the other output. The arithmetic of the selected one is untouched in source; the gradient-off kernels may round the potential by about an ulp (log `## T1`). | Unit cases: a selected output differs from `PotentialAndGradient` by at most `max( f_X, 16·DBL_EPSILON·max|X₀| )`, `f_X` the difference between two `PotentialAndGradient` solves. On Serial `f_G = f_P = 0` and the `Gradient` result equals `PotentialAndGradient`'s bitwise. |
 | Kernels capture two host-computed `bool`s (`want_potential`, `want_gradient`) by value. They never capture the enum through `this`. | Kernels use `KOKKOS_LAMBDA` by-value capture. A member read in a device lambda faults on HIP. | By reading the diff of `P2P::execute` and `run_l2p`. |
 | No new allocation in `solve()`. The zero-extent reallocation happens only on a change of mode. | The per-step path stays allocation-free for a fixed mode. | By reading: allocation guarded by an extent test, as `:447-460` now is. |
 | No `#ifdef KOKKOS_ENABLE_*` and no `MPI_COMM_WORLD` in `src/`. No collective inside a mode-dependent branch. | One source per backend. A mode branch around a collective deadlocks when ranks disagree. | `git diff develop -- src \| grep -n "KOKKOS_ENABLE_\|MPI_COMM_WORLD"` returns nothing. By reading: `P2P`'s ghost gather and the profiling `MPI_Reduce` run in every mode. |
@@ -315,23 +315,26 @@ these fields:
 
 ## Current state
 
-- `Solver::solve( particles, bool compute_gradient )` always resizes and zeroes
-  `_potential` (`src/Canopy_Solver.hpp:447-449`). It allocates and zeroes the
-  gradient under `compute_gradient` and reallocates it to zero extent
-  otherwise (`:451-460`). It passes the `bool` to `DownwardSweep::execute`
-  (`:477-478`) and `P2P::execute` (`:482-483`).
-- `run_l2p` always adds `phi` into `potential_out`
-  (`src/Canopy_DownwardSweep.hpp:4369-4370`). P2P always accumulates and
-  stores the potential (`src/Canopy_P2P.hpp:1220-1236`, `:1375`, `:1546`).
-- No `SolveOutputs` type exists. `maintain_replay` has no `--solve-outputs`
-  option (usage at `examples/06_maintain_replay/maintain_replay.cpp:384-419`)
-  and calls `solve( particles, true )` (`:671-673`).
-- `Canopy_Test_P2P_*` does not compile: `tests/tstP2P.hpp:449-450` passes a
-  three-element bounding-box tolerance to a `TreeBuilder` constructor that
-  takes six (`Known_issues.md`, "The `P2P` `unit` test target does not
-  compile"). T1 repairs it.
-- `README.md:843-850` has the Future Optimizations entry "A gradient-only
-  solve", which points at canopy0 C8 (NOT STARTED).
+- `Canopy::SolveOutputs` (`Potential`, `Gradient`, `PotentialAndGradient`)
+  and `wants_potential`/`wants_gradient` are in `src/Canopy_Helpers.hpp`
+  (T1). `Solver::solve( particles, SolveOutputs outputs )`
+  (`src/Canopy_Solver.hpp:442-495`) resizes and zeroes each requested output
+  and reallocates an unrequested one to zero extent only when its extent is
+  not already 0. It passes `outputs` to `DownwardSweep::execute` and
+  `P2P::execute`.
+- `run_l2p` (`src/Canopy_DownwardSweep.hpp:4328-4381`) passes
+  `want_gradient` to `l2p_evaluate` and adds `phi` into `potential_out` only
+  under `want_potential`. `P2P::execute` (`src/Canopy_P2P.hpp:1116-1610`)
+  guards every `phi[c] +=` and every potential store with `want_potential`,
+  and the gradient ones with `want_gradient`; the ghost gather and the
+  level-3 `MPI_Reduce` run in every mode.
+- `maintain_replay` takes `--solve-outputs both|gradient` (default `both`),
+  prints it as `solve_outputs=` in `REPLAY_CONFIG`, and passes it to every
+  solve.
+- `Canopy_Test_P2P_*` compiles: `tests/tstP2P.hpp:454-456` uses the
+  six-element `TreeBuilder` tolerance (T1).
+- `README.md` "A gradient-only solve" (Future Optimizations) says the mode
+  exists and is not measured yet, pending V1. canopy0 C8 is **DONE**.
 - Beatnik, read at commit `035c18a`: `Impl::solve( aosoa_type& )` (decl
   `/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/src/Beatnik_FarFieldInterface.hpp:844-845`, doc line "`Solver::solve`
   with `compute_gradient = true`") always passes `true` in `ImplFor::solve`
@@ -430,7 +433,7 @@ file".
   `/g/g20/stewartj/spack_envs/` is written (failure direction: a Beatnik diff
   or commit from this task fails it).
 
-### T1 — `SolveOutputs` through `solve`, `DownwardSweep` and `P2P` — **NOT STARTED**
+### T1 — `SolveOutputs` through `solve`, `DownwardSweep` and `P2P` — **DONE**
 
 **Depends on:** none.
 
@@ -490,13 +493,18 @@ gradient stores are at `src/Canopy_P2P.hpp:1220-1236`.
    - (b) `PotentialAndGradient` again → G₁, P₁. The floors are
      `f_G = max|G₁−G₀|` and `f_P = max|P₁−P₀|`.
    - (c) `Gradient` → assert `potential().extent(0) == 0` and
-     `max|G−G₀| ≤ f_G`.
+     `max|G−G₀| ≤ tol_G`.
    - (d) `Potential` → assert `gradient().extent(0) == 0` and
-     `max|P−P₀| ≤ f_P`.
+     `max|P−P₀| ≤ tol_P`.
+   - `tol_X = max( f_X, 16·DBL_EPSILON·max|X₀| )`, `max|X₀|` reduced over
+     ranks. One repeat is one sample of HIP's run-to-run noise, and on
+     Serial the gradient-off kernels round the potential by about an ulp
+     (log `## T1`).
    - (e) Failure direction: scale one owned particle's charges by 2 on every
      rank that owns any, solve `Gradient`, and assert `max|G−G₀|` over ranks
      `> f_G`. This proves the comparison is not vacuous.
-   - On `Kokkos::Serial` additionally assert `f_G == 0` and `f_P == 0`.
+   - On `Kokkos::Serial` additionally assert `f_G == 0`, `f_P == 0`, and
+     that (c)'s gradient equals `G₀` bitwise.
    - Reduce maxima with `MPI_Allreduce` on the fixture's communicator, on
      every rank.
 5. `README.md`: the usage block at `:116-121` and the call at `:219` use the
@@ -523,6 +531,20 @@ gradient stores are at `src/Canopy_P2P.hpp:1220-1236`.
   inequality. That is the failure direction.
 - The Conventions table's two greps for `bool compute_gradient` and
   `compute_gradient=*/` return nothing.
+
+**Met.** Commits `ad088a1` (API, callers, README, tests) and `9c190f1`
+(the (c)/(d) bound the user set). Job `f3qxWb8vpDQK` on HEAD `9c190f1`, clean
+`src tests`: `rc_serial=0 rc_hip=0`, 18/18 SERIAL and 8/8 HIP.
+`solveOutputsSelectWork` passed on every rank of all four binaries; (e)'s
+`perturbed_dG` was 120–3315 against floors of at most `1.2e-10`. On Serial
+`f_G = f_P = grad_only_dG = 0` at np 1–6; `pot_only_dP` reached `7.3e-12`
+(CTS np 5), under `tol_P = 3.0e-10`. `LaplaceSolve.bitForBitArtifacts`
+passed. The targets built with only the pre-existing `-Wpass-failed`
+occupancy warnings in `UpwardSweep`/`DownwardSweep` M2M/M2L kernels; the
+build took three `make` calls because `Canopy_Test_RebalanceDiag_MPI_SERIAL`
+and `nan_replay` are not targets, and those two files pass `-fsyntax-only`
+with the project's flags. Both Conventions greps return nothing, and
+`git show ad088a1 --stat` lists `README.md`.
 
 ### V1 — Measure `gradient` against `both` on the 483k replay; keep or revert — **NOT STARTED**
 
@@ -717,9 +739,11 @@ takes 10–11 min wall, 90–100 CPU min (`/g/g20/stewartj/spack_envs/tuolumne_b
 Canopy is bitwise-reproducible only on Serial at np 1–2
 (`tests/tstLaplaceSolve.hpp:1211-1223`). A HIP diff between `Gradient` and
 `PotentialAndGradient` could be either cause. T1's floor (two
-`PotentialAndGradient` solves) measures the nondeterminism directly. A diff
-above the floor is the change's. A diff within it is not, and no tolerance is
-widened to cover either.
+`PotentialAndGradient` solves) samples the nondeterminism once, which job
+`f3qx59qb1nsy` showed is too few to bound it. The bound is
+`max( floor, 16·DBL_EPSILON·max|X₀| )`, set by the user after that job (log
+`## T1`); step (e) shows a real change exceeds it by at least 11 orders of
+magnitude.
 
 **R2 — Beatnik stops compiling after it pulls Canopy `develop` with T1.** It
 presents, in a Beatnik session, as "no matching function … `solve`" at
