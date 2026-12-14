@@ -193,8 +193,8 @@ total over a run falls.
   `cells × nprocs`. The emission order, and with it every plan list, is
   unchanged.
 - **T4: S4 over host threads.** `CartesianTaylorBasis::build_m2l_operators`
-  (`src/Canopy_CartesianTaylorBasis.hpp:1185-1245`) is a serial loop of
-  independent columns. Each column is `m2l_operator_block` (`:988-990`,
+  (`src/Canopy_CartesianTaylorBasis.hpp:1190-1261`) builds independent
+  columns. Each column is `m2l_operator_block` (`:988-990`,
   `KOKKOS_INLINE_FUNCTION`) of one key, written to its own column.
   - The loop becomes a `Kokkos::parallel_for` over
     `Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>`, in the precedent
@@ -335,8 +335,17 @@ Rules (the Conventions table repeats them as checkable rows):
   split on. `opt_profile.py summary` names `first_solve` and `<state>_w0`.
   `run_scale_profile.flux` exists and has run twice (T2). `stage_opt_profile.sh`
   takes an optional driver list.
-- `CartesianTaylorBasis::build_m2l_operators` is a serial loop
-  (`src/Canopy_CartesianTaylorBasis.hpp:1209-1245`). The caller times it as
+- `CartesianTaylorBasis::build_m2l_operators`
+  (`src/Canopy_CartesianTaylorBasis.hpp:1190-1261`) checks the per-key guards
+  in a serial pre-pass, then builds one column per key in a `parallel_for`
+  over `DefaultHostExecutionSpace` (commit `6bb48e7`, T4). Its bitwise test
+  `cartesian_taylor.m2l_operators_parallel_bitwise` passes at host concurrency
+  1 and 2.
+- `Canopy_Test_CartesianTaylor_SERIAL`, run directly at
+  `OMP_NUM_THREADS=8 --kokkos-num-threads=8` inside the Gate job, segfaults
+  in start-up, before any test prints, in most runs and for every test
+  filter. At 1 and 2 threads it does not. `Known_issues.md` and the log's
+  `## T4` hold the measurements; T4a owns the fix. The caller times it as
   `ilist_s4_op_table_build` (`src/Canopy_DownwardSweep.hpp:3196-3197`) and
   builds only the keys missing from the cache (`:3168-3243`).
 - `build_all_interaction_lists_indexed` assigns `_m2l_send_mark` and
@@ -573,11 +582,44 @@ np 2–6. `build-tuolumne/build_T3.log` (one `make -j 32
 Canopy_Test_CommunicationPlan_MPI_SERIAL`, rc 0) has no warning. No send-mark
 index or assign remains over the full cell count.
 
-### T4 — S4 over host threads — **NOT STARTED**
+### T4a — 8-thread start-up segfault of the CartesianTaylor SERIAL binary — **NOT STARTED**
 **Depends on:** T1
+**Fill in:** determined by step 1. Expected in the test harness
+(`cmake/test_harness/unit_test_main.cpp`, `cmake/test_harness/test_harness.cmake`),
+the Gate script's environment (`scripts/tuolumne/run_ctest_mncs.flux`), or
+Kokkos/OpenMP/HIP initialization. A fix outside `src`, `tests`, `examples`
+and `scripts/tuolumne` needs the user's approval before it is made, and so
+does a module or Spack change.
+**Removes:** the `Known_issues.md` entry
+"`Canopy_Test_CartesianTaylor_SERIAL` run directly at 8 OpenMP threads
+segfaults before any test", and `scripts/tuolumne/t4_diag.sh` once it is no
+longer needed.
+**Reference:** log, `## T4` (jobs `f3qxfLTk3tNK`, `f3qxgnfeyxjq`,
+`f3qxhTGTBR7u`, `f3qxiGfRVj6P`, `f3qxjrxZWVbu`); `Known_issues.md`.
+**Do:**
+1. Capture a backtrace of the crash (a core file: lower only the soft core
+   limit, `ulimit -S -c`, then raise it, since the hard limit cannot be
+   raised; or `catchsegv`/`gdb` with a non-default environment). Record it in
+   the log.
+2. Fix the cause. A workaround that only lowers the thread count, runs under
+   `gdb`, or retries until a run survives is not a fix.
+3. Record in the log whether the crash predates T4: the backtrace's frames,
+   not a pre-T4 build, decide it.
+**Additional information needed:** the crash site (step 1). If the cause is
+outside the repository (Kokkos, the OpenMP runtime, ROCm), report it and the
+available fixes for the user to choose between.
+**Exit criterion:**
+- Through the Gate, the extra command
+  `OMP_NUM_THREADS=8 ./tests/Canopy_Test_CartesianTaylor_SERIAL --gtest_filter=cartesian_taylor.index_map_bijection --kokkos-num-threads=8`,
+  repeated 15 times in the job, exits 0 every time. Before the fix it fails
+  12 of 15 (`f3qxiGfRVj6P`), so the run can fail.
+- The `CartesianTaylor` stem still passes under ctest in the same job.
+
+### T4 — S4 over host threads — **NOT STARTED** (held on T4a; code committed `6bb48e7`)
+**Depends on:** T1, T4a
 **Fill in:**
 - `src/Canopy_CartesianTaylorBasis.hpp`: `build_m2l_operators`
-  (`:1185-1245`) and its comment block above it (`:1146-1184`).
+  (`:1190-1261`) and its comment block above it (`:1120-1189`).
 - `tests/tstCartesianTaylor.hpp`: a new `TEST( cartesian_taylor, m2l_operators_parallel_bitwise )`
   beside `m2l_fused_vs_fallback` (`:2217`).
 **Removes:** the serial per-key loop body of `build_m2l_operators`. The

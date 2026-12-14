@@ -663,3 +663,27 @@ computes `R` from `keys[j]` and `unit_w[keys[j].max_d]`, declares its own
   case asserts the mismatch count is 0 and prints it with the concurrency.
 - clang-tidy skipped: no `compile_commands.json` in `build-tuolumne/` and no
   `.clang-tidy` (as T3).
+- Decided (user, via the loop): T4 is held, and a fix task for the 8-thread
+  start-up segfault comes first. It is T4a in the design doc, and T4 now
+  depends on it. T4a's exit criterion repeats the crashing command 15 times
+  at 8 threads and requires every run to exit 0. Before the fix it fails
+  12 of 15, so the criterion can fail. Retrying until one run survives, running
+  under gdb, and accepting the gdb-hosted pass were rejected as ways to meet
+  T4's criterion.
+- Cosmetic doc fixes: `build_m2l_operators` is cited at `:1190-1261`, its
+  header comment at `:1120-1189`; the Current state bullet describes the
+  parallel build.
+- Correction to the diagnostics above: no core file was produced because
+  `t4_diag.sh` ran `ulimit -c 0` before the core step, which lowered the hard
+  limit as well, so the later `ulimit -c unlimited` failed. The script now
+  sets only the soft limit (`-S`) and has not been rerun.
+
+**Optimizations:** none noticed.
+
+**Affects:**
+- T4a: new; starts from the jobs above and `scripts/tuolumne/t4_diag.sh`.
+- T4: held until T4a is DONE and reviewed; its code (`6bb48e7`) and binary
+  stay as they are, and it then needs only the Gate run and its docs. T4's
+  1- and 2-thread results show no race, so V0's two
+  `ilist_s4_op_table_build` metrics are unaffected unless T4a changes the
+  host-thread set-up that production runs use (R4).
