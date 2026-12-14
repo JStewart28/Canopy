@@ -28,14 +28,7 @@ spack env activate ${HOME}/spack_envs/tuolumne_trilinos
 
 CANOPY_SRC=/g/g20/stewartj/research-bridges/canopy-dev/Canopy-near-field-balance
 CANOPY_BUILD=${CANOPY_SRC}/build-tuolumne
-# A batch script's environment may lack FLUX_JOB_ID; the instance's jobid
-# attribute names the same job.
-JOBID=${FLUX_JOB_ID:-$(flux getattr jobid 2>/dev/null)}
-if [ -n "${JOBID}" ]; then
-    JOBID=$(FLUX_F58_FORCE_ASCII=1 flux job id --to=f58 "${JOBID}" 2>/dev/null || echo "${JOBID}")
-else
-    JOBID=nojob
-fi
+JOBID=${FLUX_JOB_ID:-nojob}
 
 export OMP_PROC_BIND=close
 export OMP_PLACES=cores
