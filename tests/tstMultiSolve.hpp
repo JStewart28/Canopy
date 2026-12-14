@@ -1913,9 +1913,9 @@ TEST( MultiSolve, AutoAdmissible )
 
 //---------------------------------------------------------------------------//
 // NearFieldWorkPartition: FmmConfig::partition_weight = NearFieldWork.
-// Exact arm: AutoMaintain's configuration, unclustered fixture and trajectory
-// bounds; the bounds compare against brute force and do not depend on the
-// partition. Admissible arm: AutoAdmissible's factor-2 arm; every
+// Exact arm: AutoMaintain's configuration and trajectory bounds on the
+// clustered fixture; the bounds compare against brute force and do not depend
+// on the partition. Admissible arm: AutoAdmissible's factor-2 arm; every
 // rank_imbalance is finite, RankImbalance does not reject every step, and at
 // np >= 2 setup()'s rank_imbalance is the work imbalance the test computes
 // from p2p_leaf_work. Failure direction (np >= 2): the same arm with
@@ -1963,7 +1963,7 @@ TEST( MultiSolve, NearFieldWorkPartition )
                               /*tree_tol=*/0.1, /*repl_depth=*/2,
                               // AutoMaintain's bounds.
                               /*pos_tol=*/4.5e-4, /*vel_tol=*/1.3e-3, counts,
-                              /*clustered=*/false, /*mac_theta_override=*/0.0,
+                              /*clustered=*/true, /*mac_theta_override=*/0.0,
                               /*out_max_fallback_total=*/nullptr,
                               /*probe_field_tol=*/0.0,
                               /*complete_octants=*/false,
