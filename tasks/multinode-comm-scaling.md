@@ -715,7 +715,7 @@ H3 and H4 have no fix in scope. With `HIP_ENABLE_DEFERRED_LOADING=0`
 (`MPICH_OFI_STARTUP_CONNECT=1`) has neither a signal nor a documented
 variable (log, T1), so hand-over row B6 does not apply.
 
-### T6 — Serial METIS partition for small per-rank graphs — **NOT STARTED**
+### T6 — Serial METIS partition for small per-rank graphs — **DONE**
 **Depends on:** T2; T3 (it creates the Gate script `scripts/tuolumne/run_ctest_mncs.flux`)
 **Fill in:**
 - `src/Canopy_TreePartitioner.hpp`:
@@ -791,6 +791,17 @@ linked beside ParMETIS 4.0.3 (`libmetis.so` on every target's link line), and
   `--metric 'rep_exact_np64:maintain:repartition'` against `$D/runs_T2`
   (117.67 ms there). `repartition` includes migration, so the larger moves a
   non-adaptive partition may cause count against the metric.
+
+**Met.** Gate `t6` job `f3qyJbXg4DWP` at `3355508`: SERIAL 12/12 Passed
+(`rc_serial=0`), HIP 8/8 Passed (`rc_hip=0`), `### gate status=0`, flux exit
+0; `testSerialPartitionPath` has 21 `[ OK ]` lines at SERIAL np 1–6. Failure
+direction: `t6pre` job `f3qyHTsgQvyM` at `df9ad20`, np 1 Passed, np 2 failed
+only `bitForBitArtifacts` (`nops` 462/393 against 438/406 now); its extra
+command regenerated the parts (`rc_extra=0`). `git diff df9ad20^ --
+tests/data/laplace_solve_P6.txt` changes 8 lines, all in the `(2,0)` and
+`(2,1)` records; the regenerated np 1 part is byte-identical to the
+committed one. `build-tuolumne/build_T6.log`: rc 0, only the HIP
+`-Wpass-failed` occupancy note present before T6. V0 measures the metric.
 
 ### V0 — Re-measure on the branch, judge each fix, integration check — **NOT STARTED**
 **Depends on:** T3, T4, T5, T6 (each DONE or NOT TAKEN)

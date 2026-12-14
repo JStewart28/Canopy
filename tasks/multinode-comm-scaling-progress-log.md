@@ -989,10 +989,11 @@ header comment describes the parallel build as it is. No prompt file
 
 **Commits:** `df9ad20` ([T6]: the serial METIS path and
 `testSerialPartitionPath`), `3355508` ([T6]: the regenerated np 2
-`LaplaceSolve` records), and the [docs] commits of this section, the design
-doc and `Known_issues.md`. `docs/design.md` (Fill in: one paragraph on the
-serial path) is outside the loop's writable paths; the paragraph waits on the
-user's path approval and is not yet written.
+`LaplaceSolve` records), `170c16a` ([docs]: this section, Current state,
+`Known_issues.md`), and the [docs] commit that adds the `docs/design.md`
+paragraph and marks T6 DONE. `docs/design.md` is outside the loop's default
+writable paths; the user granted write access to it (user decision), and the
+serial-path bullet went under "Distribution and solve".
 **Jobs:** both through `scripts/tuolumne/run_ctest_mncs.flux` on pdebug,
 1 node; logs under `/p/lustre5/stewartj/Canopy/opt_multinode_comm_scaling/logs/`.
 - `f3qyHTsgQvyM`, tag `t6pre`, at `df9ad20`:

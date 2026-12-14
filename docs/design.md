@@ -80,6 +80,16 @@ the identical vertex list without gathering any tree data.
 - Each rank's part list is all-gathered (`MPI_Allgatherv`), so every rank holds
   the full key $\to$ rank map that `CommunicationPlan` and the sweeps read. No
   rank solves ahead of the others.
+- **Serial path for small graphs.** When the graph has fewer than
+  $v \cdot$ `comm_size` vertices, with $v$ set by
+  `set_serial_partition_vertices_per_rank` (default 512 vertices per rank; 0
+  disables the path), rank 0 supplies every vertex and partitions the whole
+  graph with serial `METIS_PartGraphKway` (same weights, constraints,
+  tolerances and seed), for `partition()` and `repartition()` alike. METIS has
+  no adaptive mode, so a serial repartition starts from scratch and may migrate
+  more. On a few hundred vertices per rank ParMETIS's cost is its
+  collectives; the serial solve skips them, and the parts reach every rank
+  through the same `MPI_Allgatherv`.
 
 These conditions throw `std::runtime_error` on every rank, naming the
 condition: ranks disagreeing on the vertex count (one `MPI_Allreduce` of min
