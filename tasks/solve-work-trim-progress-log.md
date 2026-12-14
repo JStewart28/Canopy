@@ -87,3 +87,53 @@ No jobs: S1 builds and runs nothing.
 commits:**, **Canopy branch:**, **Sections:**) and adds B2; B1's anchors are
 recorded at Beatnik `035c18a`, and H1 re-reads Beatnik HEAD and updates
 **Beatnik read at:** if it has moved.
+
+## S1 review
+
+**Verdict:** Passed
+**Reviewed:** `c23aedf^..dbd23cc` (`tasks/solve-work-trim.md`, `tasks/handover_solve-work-trim.md`, this log; no file outside `tasks/`)
+**Evidence:** no job; the criterion is greps and file reads, re-run on the
+login node at `dbd23cc`. Nothing rebuilt:
+`git diff dbd23cc..HEAD -- src tests examples CMakeLists.txt cmake` is empty,
+and S1 has no binaries. What each check showed:
+- `grep -n "std::unordered_set<M2LKey" src/Canopy_DownwardSweep.hpp` prints
+  only `:2612`. Brace matching from `if ( !_dense_key_classify )` at `:2351`
+  closes at `:2759`, followed by the dense `else`; the dense count is
+  `_m2l_demanded_op_count = static_cast<int>( std::min( n_distinct_sz, demand_cap ) )`
+  at `:2979-2980` under `TIMER_ILIST_S3_INSTRUMENTATION`.
+  `src/Canopy_Solver.hpp:170` and Beatnik `src/Beatnik_Params.hpp:532` both
+  read `bool dense_key_classify = true;`.
+- The hand-over file has the four header lines; the Conventions hand-over grep
+  counts 5 fields against 1 `## B` section. B1's quoted bullet matches Beatnik
+  `Optimizations.md:145-149` verbatim, and `:150` is the "Canopy always computes
+  the potential" entry B1 says survives. Beatnik's checked-out branch
+  `large-rollup` is at `035c18a6`, the **Beatnik read at:** value.
+- `fee4db3` resolves, is "Opt/ilist build (#26)", and is on `develop` and
+  `origin/develop`, so **Applies when:** now holds. The 6.093e-03 s → 4.41e-06 s
+  (+99.9 %) figures are at `tasks/opt-ilist-build-progress-log.md:950`.
+- Failure direction: `git show --stat dbd23cc` lists only the hand-over file
+  and this log, and `c23aedf` only this design; neither names a Beatnik
+  commit. The Beatnik dev env's Canopy clone is on `develop` (its `.git/HEAD`),
+  and `grep -n "\.\./beatnik\|\.\./canopy\|spack install"` on this log finds
+  nothing.
+- `review_checks.py --range c23aedf^..dbd23cc`: no candidates (no file
+  outside `tasks/`). No prompt file `tasks/solve-work-trim_S1.md` remains.
+
+The `0e34dc4` → `fee4db3` re-citation in the design (log `## S1`) is a
+cosmetic correction inside the implementer's authority and is not a finding.
+
+1. [nit] `tasks/handover_solve-work-trim.md` B1 **Evidence:** and
+   `tasks/solve-work-trim.md:43-46` call the measurement "the V1 compare"
+   of opt-ilist-build. That design has no V1; line 950 sits in its `## T6`
+   log section (the T6 acceptance compare). The line number is right, so a
+   reader finds it; the label is inherited from the design, which S1 was told
+   to copy. Accepted.
+2. [nit] `tasks/handover_solve-work-trim.md` has no `SPDX-License-Identifier`
+   line, which the Conventions row "New files carry the BSD-3-Clause header"
+   reads as covering. No markdown file in the repository carries one, and the
+   row cites code and job scripts as its precedent. Accepted; the sweep can
+   settle whether the row covers `tasks/` markdown.
+3. [nit] `tasks/solve-work-trim.md:3` still reads **Status:** NOT STARTED
+   with S1 **DONE**. Accepted; the next implementing task can set it.
+
+**Affects:** none.
