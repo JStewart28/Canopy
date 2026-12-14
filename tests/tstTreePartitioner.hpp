@@ -1087,6 +1087,85 @@ void testRefreshKeepsPartition( int num_particles_per_rank, int ncrit,
 }
 
 //---------------------------------------------------------------------------//
+/**
+ * partition_cells through ParMETIS (threshold 0) and through serial METIS on
+ * rank 0 (threshold 1 << 30), non-adaptive and adaptive: every non-shared cell
+ * gets a part in [0, nprocs), the map agrees across ranks, and at np >= 2
+ * more than one rank receives cells. A negative threshold throws.
+ */
+void testSerialPartitionPath( int num_particles_per_rank, int ncrit,
+                              int max_depth, double tolerance,
+                              int replication_depth )
+{
+    using namespace TreePartitionerTest;
+
+    int rank, nprocs;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+
+    AoSoA_t particles( "particles", num_particles_per_rank );
+    generate_test_particles( particles, num_particles_per_rank, rank );
+    auto positions = Cabana::slice<Position>( particles );
+
+    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
+        MPI_COMM_WORLD, ncrit, max_depth,
+        std::array<double, 6>{ tolerance, tolerance, tolerance, tolerance,
+                               tolerance, tolerance },
+        tolerance );
+    builder.build( positions, num_particles_per_rank );
+
+    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
+        MPI_COMM_WORLD, replication_depth );
+    EXPECT_THROW( partitioner.set_serial_partition_vertices_per_rank( -1 ),
+                  std::invalid_argument );
+
+    // Populates cell_owner_map(), the starting owners of an adaptive call.
+    partitioner.partition( builder, particles, num_particles_per_rank );
+
+    const auto& cells = builder.cells();
+    int non_shared = 0;
+    for ( const auto& c : cells )
+        non_shared += ( c.is_leaf || c.depth > replication_depth );
+    ASSERT_GE( non_shared, 300 ) << "the test tree is too small";
+
+    for ( int threshold : { 0, 1 << 30 } )
+        for ( bool adaptive : { false, true } )
+        {
+            partitioner.set_serial_partition_vertices_per_rank( threshold );
+            const auto parts = partitioner.partition_cells( cells, adaptive );
+            const char* path = threshold ? "serial" : "parmetis";
+
+            EXPECT_EQ( static_cast<int>( parts.size() ), non_shared )
+                << path << " adaptive " << adaptive;
+            std::vector<int> per_rank( nprocs, 0 );
+            for ( const auto& c : cells )
+            {
+                if ( !c.is_leaf && c.depth <= replication_depth )
+                    continue;
+                auto it = parts.find( c.key );
+                ASSERT_TRUE( it != parts.end() )
+                    << path << " adaptive " << adaptive << ": cell missing";
+                ASSERT_GE( it->second, 0 ) << path << " adaptive " << adaptive;
+                ASSERT_LT( it->second, nprocs ) << path << " adaptive " << adaptive;
+                per_rank[it->second]++;
+            }
+            EXPECT_TRUE( owner_map_agrees_across_ranks( parts ) )
+                << path << " adaptive " << adaptive;
+            int ranks_with_cells = 0;
+            for ( int r = 0; r < nprocs; ++r )
+                ranks_with_cells += ( per_rank[r] > 0 );
+            if ( nprocs >= 2 )
+                EXPECT_GT( ranks_with_cells, 1 )
+                    << path << " adaptive " << adaptive;
+            if ( rank == 0 )
+                std::printf( "[tree-partitioner] np %d %s adaptive %d "
+                             "vertices %d ranks with cells %d\n",
+                             nprocs, path, int( adaptive ), non_shared,
+                             ranks_with_cells );
+        }
+}
+
+//---------------------------------------------------------------------------//
 // RUN TESTS
 //---------------------------------------------------------------------------//
 
@@ -1158,6 +1237,11 @@ TEST( TreePartitioner, testParentChildCut )
 TEST( TreePartitioner, testRefreshKeepsPartition )
 {
     testRefreshKeepsPartition( 10000, 128, 15, 0.1, 3 );
+}
+
+TEST( TreePartitioner, testSerialPartitionPath )
+{
+    testSerialPartitionPath( 10000, 32, 15, 0.1, 3 );
 }
 
 //---------------------------------------------------------------------------//

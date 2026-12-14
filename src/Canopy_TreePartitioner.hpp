@@ -108,8 +108,8 @@ struct RedistributeResult
 //
 // Given a globally-agreed adaptive octree (from TreeBuilder), partitions
 // every non-shared cell (each leaf, and each internal cell deeper than
-// replication_depth) across MPI ranks with a distributed ParMETIS graph
-// partition, keeps cells at depth <= replication_depth replicated, migrates
+// replication_depth) across MPI ranks with a graph partition (distributed
+// ParMETIS, or serial METIS on rank 0 for small graphs), keeps cells at depth <= replication_depth replicated, migrates
 // particles to their owning ranks, and sorts particles by leaf cell index.
 // docs/design.md, "Load Balancing", describes the graph.
 //
@@ -185,6 +185,20 @@ class TreePartitioner
 
     int num_local_particles() const { return _num_local_after; }
 
+    // Serial-partition threshold in vertices per rank: partition_cells runs
+    // serial METIS on rank 0 when the graph has fewer than v * comm_size
+    // vertices. 0 disables the serial path. Must be set identically on every
+    // rank. Throws std::invalid_argument for v < 0.
+    void set_serial_partition_vertices_per_rank( int v )
+    {
+        if ( v < 0 )
+            throw std::invalid_argument(
+                "TreePartitioner::set_serial_partition_vertices_per_rank: "
+                "threshold must be >= 0, got " +
+                std::to_string( v ) );
+        _serial_partition_vertices_per_rank = v;
+    }
+
     // -----------------------------------------------------------------------
     // leaf_particle_offsets()
     //
@@ -226,6 +240,10 @@ class TreePartitioner
     // Parameters
     int _replication_depth;
     double _imbalance_tolerance;
+
+    // Vertices per rank below which partition_cells partitions serially on
+    // rank 0 (METIS_PartGraphKway); 0 disables the serial path.
+    int _serial_partition_vertices_per_rank = 512;
 
     // Output: ownership for each cell
     std::vector<CellOwnership> _ownership;
@@ -276,12 +294,16 @@ class TreePartitioner
     // -----------------------------------------------------------------------
     // partition_cells
     //
-    // ParMETIS graph partition of every non-shared cell. adaptive selects
-    // ParMETIS_V3_AdaptiveRepart starting from the current _cell_owner_map;
-    // otherwise ParMETIS_V3_PartKway from a block distribution. Collective.
-    // Returns non-shared cell MortonKey -> owning rank, identical on every
-    // rank. Throws std::runtime_error if ranks disagree on the vertex count,
-    // ParMETIS fails on any rank, or a part falls outside [0, comm_size).
+    // Graph partition of every non-shared cell. With fewer than
+    // _serial_partition_vertices_per_rank * comm_size vertices (and the
+    // threshold > 0), rank 0 holds the whole graph and partitions it with
+    // serial METIS_PartGraphKway, for adaptive true or false (METIS has no
+    // adaptive mode). Otherwise adaptive selects ParMETIS_V3_AdaptiveRepart
+    // starting from the current _cell_owner_map, and non-adaptive selects
+    // ParMETIS_V3_PartKway from a block distribution. Collective. Returns
+    // non-shared cell MortonKey -> owning rank, identical on every rank.
+    // Throws std::runtime_error if ranks disagree on the vertex count, the
+    // partitioner fails on any rank, or a part falls outside [0, comm_size).
     // -----------------------------------------------------------------------
     std::unordered_map<MortonKey, int>
     partition_cells( const std::vector<CellInfo>& cells, bool adaptive );
@@ -420,6 +442,7 @@ TreePartitioner<MemorySpace, ExecutionSpace>::partition_cells(
     std::vector<int> band_cells;
     int num_bands = 0;
     int ncon = 0;
+    bool serial = false;
     std::unordered_map<MortonKey, int> result;
     std::vector<idx_t> vtxdist;
     std::vector<int> gid_of_m, m_of_gid;
@@ -500,15 +523,26 @@ TreePartitioner<MemorySpace, ExecutionSpace>::partition_cells(
                 std::to_string( n_minmax[0] ) + ", min " +
                 std::to_string( -n_minmax[1] ) + ")" );
 
-        // Supplier rank of each vertex. partition: rank r supplies the r-th
-        // contiguous block of the Morton list. repartition: a cell's previous
-        // owner supplies it; cells new to the tree follow the block rule.
+        // n agrees on every rank, so every rank takes the same branch.
+        serial = _serial_partition_vertices_per_rank > 0 &&
+                 n < static_cast<long long>( _serial_partition_vertices_per_rank ) *
+                         _comm_size;
+
+        // Supplier rank of each vertex. serial: rank 0 supplies all. partition:
+        // rank r supplies the r-th contiguous block of the Morton list.
+        // repartition: a cell's previous owner supplies it; cells new to the
+        // tree follow the block rule.
         std::vector<long long> block_start( _comm_size + 1 );
         for ( int r = 0; r <= _comm_size; ++r )
             block_start[r] = static_cast<long long>( r ) * n / _comm_size;
         std::vector<int> supplier( n );
         for ( int m = 0; m < n; ++m )
         {
+            if ( serial )
+            {
+                supplier[m] = 0;
+                continue;
+            }
             supplier[m] = static_cast<int>(
                 std::upper_bound( block_start.begin(), block_start.end() - 1, m ) -
                 block_start.begin() - 1 );
@@ -610,59 +644,90 @@ TreePartitioner<MemorySpace, ExecutionSpace>::partition_cells(
     {
         CANOPY_SCOPED_TIMER_DETAILED(
             Canopy::Profiling::TIMER_PARTITION_PARMETIS );
-        // ParMETIS rejects a rank with no vertices: solve on the ranks that have
-        // some, ordered as in vtxdist.
-        MPI_Comm pm_comm;
-        MPI_Comm_split( _comm, n_local > 0 ? 0 : MPI_UNDEFINED, _rank, &pm_comm );
-        std::vector<idx_t> pm_vtxdist( 1, 0 );
-        for ( int r = 0; r < _comm_size; ++r )
-            if ( vtxdist[r + 1] > vtxdist[r] )
-                pm_vtxdist.push_back( vtxdist[r + 1] );
-        n_keep = static_cast<int>( pm_vtxdist.size() ) - 1;
-
         std::vector<idx_t> part( n_local, _rank );
         int pm_status = METIS_OK;
-        if ( pm_comm != MPI_COMM_NULL )
+        if ( serial )
         {
-            idx_t wgtflag = 3; // vertex and edge weights
-            idx_t numflag = 0;
-            idx_t pm_ncon = ncon;
-            idx_t nparts = _comm_size;
-            idx_t edgecut = 0;
-            std::vector<real_t> tpwgts( static_cast<size_t>( ncon ) * _comm_size,
-                                        real_t( 1 ) / real_t( _comm_size ) );
-            std::vector<real_t> ubvec( ncon,
-                                       static_cast<real_t>( _imbalance_tolerance ) );
-            // use options, no debug output, fixed seed, and part[] on input is the
-            // current partition (sub-domains need not match processes).
-            idx_t options[4] = { 1, 0, 15, PARMETIS_PSR_UNCOUPLED };
-            idx_t dummy_adj = 0, dummy_wgt = 1;
-            idx_t* adj = adjncy.empty() ? &dummy_adj : adjncy.data();
-            idx_t* adj_w = adjwgt.empty() ? &dummy_wgt : adjwgt.data();
-            if ( adaptive && n_keep >= 2 )
+            // Rank 0 holds the whole graph (global IDs 0..n-1).
+            if ( n_local > 0 )
             {
-                std::vector<idx_t> vsize( n_local, 1 );
-                real_t itr = 100.0; // inter-processor comm vs. redistribution cost
-                pm_status = ParMETIS_V3_AdaptiveRepart(
-                    pm_vtxdist.data(), xadj.data(), adj, vwgt.data(), vsize.data(),
-                    adj_w, &wgtflag, &numflag, &pm_ncon, &nparts, tpwgts.data(),
-                    ubvec.data(), &itr, options, &edgecut, part.data(), &pm_comm );
+                idx_t nvtxs = n_local;
+                idx_t m_ncon = ncon;
+                idx_t nparts = _comm_size;
+                idx_t objval = 0;
+                std::vector<real_t> tpwgts( static_cast<size_t>( ncon ) * _comm_size,
+                                            real_t( 1 ) / real_t( _comm_size ) );
+                std::vector<real_t> ubvec( ncon,
+                                           static_cast<real_t>( _imbalance_tolerance ) );
+                idx_t options[METIS_NOPTIONS];
+                METIS_SetDefaultOptions( options );
+                options[METIS_OPTION_SEED] = 15;
+                options[METIS_OPTION_NUMBERING] = 0;
+                idx_t dummy_adj = 0, dummy_wgt = 1;
+                idx_t* adj = adjncy.empty() ? &dummy_adj : adjncy.data();
+                idx_t* adj_w = adjwgt.empty() ? &dummy_wgt : adjwgt.data();
+                pm_status = METIS_PartGraphKway(
+                    &nvtxs, &m_ncon, xadj.data(), adj, vwgt.data(), nullptr, adj_w,
+                    &nparts, tpwgts.data(), ubvec.data(), options, &objval,
+                    part.data() );
             }
-            else
+        }
+        else
+        {
+            // ParMETIS rejects a rank with no vertices: solve on the ranks that have
+            // some, ordered as in vtxdist.
+            MPI_Comm pm_comm;
+            MPI_Comm_split( _comm, n_local > 0 ? 0 : MPI_UNDEFINED, _rank, &pm_comm );
+            std::vector<idx_t> pm_vtxdist( 1, 0 );
+            for ( int r = 0; r < _comm_size; ++r )
+                if ( vtxdist[r + 1] > vtxdist[r] )
+                    pm_vtxdist.push_back( vtxdist[r + 1] );
+            n_keep = static_cast<int>( pm_vtxdist.size() ) - 1;
+
+            if ( pm_comm != MPI_COMM_NULL )
             {
-                pm_status = ParMETIS_V3_PartKway(
-                    pm_vtxdist.data(), xadj.data(), adj, vwgt.data(), adj_w,
-                    &wgtflag, &numflag, &pm_ncon, &nparts, tpwgts.data(),
-                    ubvec.data(), options, &edgecut, part.data(), &pm_comm );
+                idx_t wgtflag = 3; // vertex and edge weights
+                idx_t numflag = 0;
+                idx_t pm_ncon = ncon;
+                idx_t nparts = _comm_size;
+                idx_t edgecut = 0;
+                std::vector<real_t> tpwgts( static_cast<size_t>( ncon ) * _comm_size,
+                                            real_t( 1 ) / real_t( _comm_size ) );
+                std::vector<real_t> ubvec( ncon,
+                                           static_cast<real_t>( _imbalance_tolerance ) );
+                // use options, no debug output, fixed seed, and part[] on input is the
+                // current partition (sub-domains need not match processes).
+                idx_t options[4] = { 1, 0, 15, PARMETIS_PSR_UNCOUPLED };
+                idx_t dummy_adj = 0, dummy_wgt = 1;
+                idx_t* adj = adjncy.empty() ? &dummy_adj : adjncy.data();
+                idx_t* adj_w = adjwgt.empty() ? &dummy_wgt : adjwgt.data();
+                if ( adaptive && n_keep >= 2 )
+                {
+                    std::vector<idx_t> vsize( n_local, 1 );
+                    real_t itr = 100.0; // inter-processor comm vs. redistribution cost
+                    pm_status = ParMETIS_V3_AdaptiveRepart(
+                        pm_vtxdist.data(), xadj.data(), adj, vwgt.data(), vsize.data(),
+                        adj_w, &wgtflag, &numflag, &pm_ncon, &nparts, tpwgts.data(),
+                        ubvec.data(), &itr, options, &edgecut, part.data(), &pm_comm );
+                }
+                else
+                {
+                    pm_status = ParMETIS_V3_PartKway(
+                        pm_vtxdist.data(), xadj.data(), adj, vwgt.data(), adj_w,
+                        &wgtflag, &numflag, &pm_ncon, &nparts, tpwgts.data(),
+                        ubvec.data(), options, &edgecut, part.data(), &pm_comm );
+                }
+                MPI_Comm_free( &pm_comm );
             }
-            MPI_Comm_free( &pm_comm );
         }
         int pm_failed = ( pm_status != METIS_OK ) ? 1 : 0;
         MPI_Allreduce( MPI_IN_PLACE, &pm_failed, 1, MPI_INT, MPI_MAX, _comm );
         if ( pm_failed )
             throw std::runtime_error(
-                std::string( "TreePartitioner::partition_cells: ParMETIS_V3_" ) +
-                ( adaptive && n_keep >= 2 ? "AdaptiveRepart" : "PartKway" ) +
+                std::string( "TreePartitioner::partition_cells: " ) +
+                ( serial                    ? "METIS_PartGraphKway"
+                  : adaptive && n_keep >= 2 ? "ParMETIS_V3_AdaptiveRepart"
+                                            : "ParMETIS_V3_PartKway" ) +
                 " did not return METIS_OK on at least one rank" );
 
         // Every rank gets the full key -> rank map its consumers read.
@@ -682,7 +747,7 @@ TreePartitioner<MemorySpace, ExecutionSpace>::partition_cells(
     for ( int g = 0; g < n; ++g )
         if ( all_parts[g] < 0 || all_parts[g] >= _comm_size )
             throw std::runtime_error(
-                "TreePartitioner::partition_cells: ParMETIS returned part " +
+                "TreePartitioner::partition_cells: the partitioner returned part " +
                 std::to_string( all_parts[g] ) + " outside [0, " +
                 std::to_string( _comm_size ) + ")" );
 
@@ -769,7 +834,9 @@ TreePartitioner<MemorySpace, ExecutionSpace>::partition_cells(
             "[Canopy diag] partition method=%s np=%d nverts=%d B=%d bands=%s "
             "band_cells=%s imbalance=%s pc_pairs=%lld pc_cut=%.4f pc_cut_vote=%.4f "
             "ranks_without_leaf=%d hash=0x%016llx\n",
-            adaptive && n_keep >= 2 ? "AdaptiveRepart" : "PartKway",
+            serial                    ? "PartGraphKway"
+            : adaptive && n_keep >= 2 ? "AdaptiveRepart"
+                                      : "PartKway",
             _comm_size, n, num_bands, band_str.empty() ? "none" : band_str.c_str(),
             band_count_str.empty() ? "none" : band_count_str.c_str(),
             imb.c_str(), pairs, pairs ? double( cut ) / pairs : 0.0,
