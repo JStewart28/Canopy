@@ -1,6 +1,6 @@
 # Maintenance round 2: emission-only M2L plan, indexed P2P neighbour lists, cheaper sweep setups
 
-**Status:** NOT STARTED
+**Status:** IN PROGRESS
 
 ## Problem
 
@@ -423,7 +423,18 @@ Shared definitions:
 - **`D`** = `/p/lustre5/stewartj/Canopy/opt_maintain-opt2`;
   **`S`** = the clone's `scripts/tuolumne/opt_profile`.
 
-### T1 — Gate script, split timers, baseline — **NOT STARTED**
+### T1 — Gate script, split timers, baseline — **DONE**
+**Met.** Suite job `f3qwQR98PP7m`
+(`/p/lustre5/stewartj/Canopy/opt_logs/canopy-opt-profile.f3qwQR98PP7m.log`)
+ends `### suite status=0` with every launch `done`, and its `commit:` line
+`0abe343c48e8233cd73b0d110f3d4baed690d3b1` equals `$D/baseline/stage/COMMIT`,
+the `[T1-timers]` commit (`stage/DIRTY` empty). The exit criterion's grep of
+`$D/baseline/summary.csv` gives 18 lines, all `median_max_s` > 0. Coverage
+(sub-key sum ÷ parent), from `median_max_s` at np01 and from `median_mean_s` at
+np04: sweep setups 99.8 % / 99.7 %, M2L finalize 100.0 % / 100.0 %, P2P
+finalize 100.0 % / 100.0 %. At np04 the `median_max_s` sums exceed their
+parents (sweep 102.2 %) because each key's slowest rank differs; every
+per-call `mean_s` sum is 99.9 % (log, `## T1`).
 **Depends on:** none
 **Fill in:** `build-tuolumne/`; `scripts/tuolumne/run_ctest_maintain_opt2.flux`
 (new, from `scripts/tuolumne/run_ctest_optimizations1.flux`: clone path, tag
@@ -548,7 +559,12 @@ set before coding; record both in the log.
 and the step 6 run fails in `indexedPlanMatchesHashPlan` on its field
 comparison.
 
-### T4 — O3: cut the host work of the upward and downward setups — **NOT STARTED**
+### T4 — O3: cut the host work of the upward and downward setups — **NOT TAKEN**
+**Not taken.** T1's baseline (job `f3qwQR98PP7m`, `$D/baseline/summary.csv`,
+median of the slowest rank) puts `maint_up_setup + maint_dn_setup` at
+10.95 ms, 1.5 % of `drv_call_wall`, in `rep_exact_np01` and at 10.77 ms, 3.8 %,
+in `rep_exact_np04`: below the 5 % entry condition in both configs. Nothing
+below is implemented.
 **Depends on:** T1 (and its entry-condition verdict: taken)
 **Fill in:** `src/Canopy_UpwardSweep.hpp` `setup` (`:322-446`),
 `src/Canopy_DownwardSweep.hpp` `setup` (`:1866-2016`), as chosen in step 1.
