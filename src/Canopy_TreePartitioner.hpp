@@ -315,10 +315,7 @@ class TreePartitioner
     // r_t over that of their n_t (n_t itself when no leaf is known); scaled so
     // the global sum is 2^26, floor 1 per occupied leaf. Only the supplier of
     // a vertex reads its leaf_work entry, so in adaptive mode each rank needs
-    // the entries of the leaves it currently owns. In adaptive mode, when
-    // AdaptiveRepart leaves constraint 0's max/mean above 1 +
-    // imbalance_tolerance, a PartKway rerun is made and the result with the
-    // lower constraint-0 imbalance is returned. A leaf_work whose size is
+    // the entries of the leaves it currently owns. A leaf_work whose size is
     // not cells.size() throws std::invalid_argument on every rank.
     // -----------------------------------------------------------------------
     std::unordered_map<MortonKey, int>
@@ -739,35 +736,8 @@ TreePartitioner<MemorySpace, ExecutionSpace>::_partition_cells(
         }
     }
 
-    // Layout of a per-vertex array gathered by global ID: rank r's rows sit
-    // at [vtxdist[r], vtxdist[r + 1]).
-    std::vector<int> gid_counts( _comm_size ), gid_displs( _comm_size );
-    for ( int r = 0; r < _comm_size; ++r )
-    {
-        gid_displs[r] = static_cast<int>( vtxdist[r] );
-        gid_counts[r] = static_cast<int>( vtxdist[r + 1] - vtxdist[r] );
-    }
-    // Constraint-0 weights ParMETIS saw, by global ID, once gathered (every
-    // rank or none).
-    std::vector<long long> all_w0;
-    auto gather_w0 = [&]()
-    {
-        std::vector<long long> local_w0( n_local );
-        for ( idx_t l = 0; l < n_local; ++l )
-            local_w0[l] = vwgt[l * ncon];
-        all_w0.assign( n, 0 );
-        MPI_Allgatherv( local_w0.data(), static_cast<int>( n_local ),
-                        MPI_LONG_LONG, all_w0.data(), gid_counts.data(),
-                        gid_displs.data(), MPI_LONG_LONG, _comm );
-    };
-
     int n_keep = 0;
     std::vector<int> all_parts;
-    // NearFieldWork after AdaptiveRepart: constraint 0's max/mean of the
-    // AdaptiveRepart result and, when that exceeds ubvec, of the PartKway
-    // rerun (-1 when not run).
-    [[maybe_unused]] double c0_adaptive = -1.0, c0_kway = -1.0;
-    [[maybe_unused]] bool kway_kept = false;
     {
         CANOPY_SCOPED_TIMER_DETAILED(
             Canopy::Profiling::TIMER_PARTITION_PARMETIS );
@@ -781,110 +751,63 @@ TreePartitioner<MemorySpace, ExecutionSpace>::_partition_cells(
                 pm_vtxdist.push_back( vtxdist[r + 1] );
         n_keep = static_cast<int>( pm_vtxdist.size() ) - 1;
 
-        idx_t wgtflag = 3; // vertex and edge weights
-        idx_t numflag = 0;
-        idx_t pm_ncon = ncon;
-        idx_t nparts = _comm_size;
-        idx_t edgecut = 0;
-        std::vector<real_t> tpwgts( static_cast<size_t>( ncon ) * _comm_size,
-                                    real_t( 1 ) / real_t( _comm_size ) );
-        std::vector<real_t> ubvec( ncon,
-                                   static_cast<real_t>( _imbalance_tolerance ) );
-        // use options, no debug output, fixed seed, and part[] on input is the
-        // current partition (sub-domains need not match processes).
-        idx_t options[4] = { 1, 0, 15, PARMETIS_PSR_UNCOUPLED };
-        idx_t dummy_adj = 0, dummy_wgt = 1;
-        idx_t* adj = adjncy.empty() ? &dummy_adj : adjncy.data();
-        idx_t* adj_w = adjwgt.empty() ? &dummy_wgt : adjwgt.data();
-
-        // One ParMETIS solve on pm_comm; returns every vertex's part by
-        // global ID on every rank. Collective over _comm.
-        auto solve = [&]( bool use_adaptive )
-        {
-            std::vector<idx_t> part( n_local, _rank );
-            int pm_status = METIS_OK;
-            if ( pm_comm != MPI_COMM_NULL )
-            {
-                if ( use_adaptive )
-                {
-                    std::vector<idx_t> vsize( n_local, 1 );
-                    real_t itr = 100.0; // inter-processor comm vs. redistribution cost
-                    pm_status = ParMETIS_V3_AdaptiveRepart(
-                        pm_vtxdist.data(), xadj.data(), adj, vwgt.data(),
-                        vsize.data(), adj_w, &wgtflag, &numflag, &pm_ncon,
-                        &nparts, tpwgts.data(), ubvec.data(), &itr, options,
-                        &edgecut, part.data(), &pm_comm );
-                }
-                else
-                {
-                    pm_status = ParMETIS_V3_PartKway(
-                        pm_vtxdist.data(), xadj.data(), adj, vwgt.data(), adj_w,
-                        &wgtflag, &numflag, &pm_ncon, &nparts, tpwgts.data(),
-                        ubvec.data(), options, &edgecut, part.data(), &pm_comm );
-                }
-            }
-            int pm_failed = ( pm_status != METIS_OK ) ? 1 : 0;
-            MPI_Allreduce( MPI_IN_PLACE, &pm_failed, 1, MPI_INT, MPI_MAX, _comm );
-            if ( pm_failed )
-            {
-                if ( pm_comm != MPI_COMM_NULL )
-                    MPI_Comm_free( &pm_comm );
-                throw std::runtime_error(
-                    std::string( "TreePartitioner::partition_cells: ParMETIS_V3_" ) +
-                    ( use_adaptive ? "AdaptiveRepart" : "PartKway" ) +
-                    " did not return METIS_OK on at least one rank" );
-            }
-
-            // Every rank gets the full key -> rank map its consumers read.
-            std::vector<int> local_parts( part.begin(), part.end() );
-            std::vector<int> parts( n, 0 );
-            MPI_Allgatherv( local_parts.data(), static_cast<int>( n_local ),
-                            MPI_INT, parts.data(), gid_counts.data(),
-                            gid_displs.data(), MPI_INT, _comm );
-            return parts;
-        };
-
-        const bool use_adaptive = adaptive && n_keep >= 2;
-        all_parts = solve( use_adaptive );
-
-        // NearFieldWork: AdaptiveRepart started far from work balance (from a
-        // particle-count partition) can miss ubvec on constraint 0 where
-        // PartKway meets it. On a miss, rerun with PartKway and keep the
-        // result with the lower constraint-0 max/mean. Replicated data, so
-        // every rank takes the same branch.
-        if ( leaf_work != nullptr && use_adaptive )
-        {
-            gather_w0();
-            auto c0_imbalance = [&]( const std::vector<int>& parts )
-            {
-                std::vector<long long> load( _comm_size, 0 );
-                long long sum = 0;
-                for ( int g = 0; g < n; ++g )
-                {
-                    if ( parts[g] < 0 || parts[g] >= _comm_size )
-                        return std::numeric_limits<double>::infinity();
-                    load[parts[g]] += all_w0[g];
-                    sum += all_w0[g];
-                }
-                return sum > 0 ? double( *std::max_element( load.begin(),
-                                                            load.end() ) ) *
-                                     _comm_size / double( sum )
-                               : 0.0;
-            };
-            c0_adaptive = c0_imbalance( all_parts );
-            if ( c0_adaptive > _imbalance_tolerance )
-            {
-                auto kway_parts = solve( false );
-                c0_kway = c0_imbalance( kway_parts );
-                if ( c0_kway < c0_adaptive )
-                {
-                    all_parts = std::move( kway_parts );
-                    kway_kept = true;
-                }
-            }
-        }
+        std::vector<idx_t> part( n_local, _rank );
+        int pm_status = METIS_OK;
         if ( pm_comm != MPI_COMM_NULL )
+        {
+            idx_t wgtflag = 3; // vertex and edge weights
+            idx_t numflag = 0;
+            idx_t pm_ncon = ncon;
+            idx_t nparts = _comm_size;
+            idx_t edgecut = 0;
+            std::vector<real_t> tpwgts( static_cast<size_t>( ncon ) * _comm_size,
+                                        real_t( 1 ) / real_t( _comm_size ) );
+            std::vector<real_t> ubvec( ncon,
+                                       static_cast<real_t>( _imbalance_tolerance ) );
+            // use options, no debug output, fixed seed, and part[] on input is the
+            // current partition (sub-domains need not match processes).
+            idx_t options[4] = { 1, 0, 15, PARMETIS_PSR_UNCOUPLED };
+            idx_t dummy_adj = 0, dummy_wgt = 1;
+            idx_t* adj = adjncy.empty() ? &dummy_adj : adjncy.data();
+            idx_t* adj_w = adjwgt.empty() ? &dummy_wgt : adjwgt.data();
+            if ( adaptive && n_keep >= 2 )
+            {
+                std::vector<idx_t> vsize( n_local, 1 );
+                real_t itr = 100.0; // inter-processor comm vs. redistribution cost
+                pm_status = ParMETIS_V3_AdaptiveRepart(
+                    pm_vtxdist.data(), xadj.data(), adj, vwgt.data(), vsize.data(),
+                    adj_w, &wgtflag, &numflag, &pm_ncon, &nparts, tpwgts.data(),
+                    ubvec.data(), &itr, options, &edgecut, part.data(), &pm_comm );
+            }
+            else
+            {
+                pm_status = ParMETIS_V3_PartKway(
+                    pm_vtxdist.data(), xadj.data(), adj, vwgt.data(), adj_w,
+                    &wgtflag, &numflag, &pm_ncon, &nparts, tpwgts.data(),
+                    ubvec.data(), options, &edgecut, part.data(), &pm_comm );
+            }
             MPI_Comm_free( &pm_comm );
+        }
+        int pm_failed = ( pm_status != METIS_OK ) ? 1 : 0;
+        MPI_Allreduce( MPI_IN_PLACE, &pm_failed, 1, MPI_INT, MPI_MAX, _comm );
+        if ( pm_failed )
+            throw std::runtime_error(
+                std::string( "TreePartitioner::partition_cells: ParMETIS_V3_" ) +
+                ( adaptive && n_keep >= 2 ? "AdaptiveRepart" : "PartKway" ) +
+                " did not return METIS_OK on at least one rank" );
+
+        // Every rank gets the full key -> rank map its consumers read.
+        std::vector<int> counts( _comm_size ), displs( _comm_size );
+        for ( int r = 0; r < _comm_size; ++r )
+        {
+            displs[r] = static_cast<int>( vtxdist[r] );
+            counts[r] = static_cast<int>( vtxdist[r + 1] - vtxdist[r] );
+        }
+        std::vector<int> local_parts( part.begin(), part.end() );
+        all_parts.assign( n, 0 );
+        MPI_Allgatherv( local_parts.data(), static_cast<int>( n_local ), MPI_INT,
+                        all_parts.data(), counts.data(), displs.data(), MPI_INT,
+                        _comm );
     }
 
     for ( int g = 0; g < n; ++g )
@@ -898,9 +821,22 @@ TreePartitioner<MemorySpace, ExecutionSpace>::_partition_cells(
         result[cells[vtx[m_of_gid[g]]].key] = all_parts[g];
 
 #if defined( CANOPY_ENABLE_PROFILING )
-    // Every rank takes part.
-    if ( all_w0.empty() )
-        gather_w0();
+    // Constraint-0 weights ParMETIS saw, by global ID. Every rank takes part.
+    std::vector<long long> all_w0( n, 0 );
+    {
+        std::vector<int> counts( _comm_size ), displs( _comm_size );
+        for ( int r = 0; r < _comm_size; ++r )
+        {
+            displs[r] = static_cast<int>( vtxdist[r] );
+            counts[r] = static_cast<int>( vtxdist[r + 1] - vtxdist[r] );
+        }
+        std::vector<long long> local_w0( n_local );
+        for ( idx_t l = 0; l < n_local; ++l )
+            local_w0[l] = vwgt[l * ncon];
+        MPI_Allgatherv( local_w0.data(), static_cast<int>( n_local ),
+                        MPI_LONG_LONG, all_w0.data(), counts.data(),
+                        displs.data(), MPI_LONG_LONG, _comm );
+    }
     if ( _rank == 0 && Profiling::reporting_enabled() )
     {
         // Per-constraint max/mean, the non-shared parent-child cut fraction
@@ -968,16 +904,14 @@ TreePartitioner<MemorySpace, ExecutionSpace>::_partition_cells(
             "[Canopy diag] partition method=%s np=%d nverts=%d B=%d bands=%s "
             "band_cells=%s imbalance=%s pc_pairs=%lld pc_cut=%.4f pc_cut_vote=%.4f "
             "ranks_without_leaf=%d weight=%s fallback_leaves=%lld "
-            "c0_adaptive=%.4f c0_kway=%.4f hash=0x%016llx\n",
-            kway_kept                    ? "AdaptiveRepart->PartKway"
-            : adaptive && n_keep >= 2    ? "AdaptiveRepart"
-                                         : "PartKway",
+            "hash=0x%016llx\n",
+            adaptive && n_keep >= 2 ? "AdaptiveRepart" : "PartKway",
             _comm_size, n, num_bands, band_str.empty() ? "none" : band_str.c_str(),
             band_count_str.empty() ? "none" : band_count_str.c_str(),
             imb.c_str(), pairs, pairs ? double( cut ) / pairs : 0.0,
             pairs ? double( cut_vote ) / pairs : 0.0, no_leaf,
-            leaf_work ? "near_field" : "count", fallback_leaves, c0_adaptive,
-            c0_kway, static_cast<unsigned long long>( owner_map_hash( result ) ) );
+            leaf_work ? "near_field" : "count", fallback_leaves,
+            static_cast<unsigned long long>( owner_map_hash( result ) ) );
     }
 #endif
 
