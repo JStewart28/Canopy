@@ -644,9 +644,9 @@ started)") and `/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/tasks/canopy
    python3 $S/opt_profile.py compare $D/baseline/runs $D/runs_$SHA \
        --csv $D/compare_$SHA.csv \
        --metric 'rep_exact_*:maintain:commplan_finalize_m2l' \
-       --metric 'rep_exact_*:maintain:maint_p2p_setup' \
-       --metric 'rep_exact_*:maintain:maint_up_setup+maint_dn_setup'
+       --metric 'rep_exact_*:maintain:maint_p2p_setup'
    ```
+   O3 (T4) is NOT TAKEN, so `maint_up_setup+maint_dn_setup` is not a metric.
 3. A metric whose improvement is within ±10 %: submit a second run from the
    same stage into `$D/runs_${SHA}_r2`, wait, and judge on the mean of the two.
 4. List every `drv_call_wall` row at or below −5 %; for each, state whether
