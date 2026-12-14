@@ -105,6 +105,18 @@ struct M2LPlan
 // Cabana::Halo) and the neighbor list for each local leaf.
 // ============================================================================
 
+// P2P neighbour lists of an indexed build as a CSR over the `cells` passed to
+// build() (host memory, owned by the CommunicationPlan). Target t's sources
+// are sources[offsets[t], offsets[t + 1]), cell indices into `cells`, sorted
+// by key, so they are P2PPlan::neighbor_lists of cells[t].key in order (self
+// included). offsets has cells.size() + 1 entries; a target that is not an
+// owned leaf has an empty group.
+struct P2PNeighborCSR
+{
+    std::vector<int> offsets;
+    std::vector<int> sources;
+};
+
 struct P2PPlan
 {
     // For each locally-owned leaf, the set of leaf cell keys that are
@@ -294,6 +306,21 @@ class CommunicationPlan
         return _m2l_emits;
     }
 
+    // The P2P neighbour lists of the last build() as a CSR of cell indices
+    // (P2PNeighborCSR). Throws std::logic_error unless the last build() was
+    // indexed (set_indexed_build).
+    const P2PNeighborCSR& p2p_neighbor_csr() const
+    {
+        if ( !_m2l_emits_valid )
+            throw std::logic_error(
+                "Canopy::CommunicationPlan::p2p_neighbor_csr: the last build() "
+                "was not indexed" );
+        return _p2p_csr;
+    }
+
+    // Whether p2p_neighbor_csr() is valid: the last build() was indexed.
+    bool has_p2p_neighbor_csr() const { return _m2l_emits_valid; }
+
     // Live set of the last build(), indexed like its `cells`: 1 for a cell
     // the traversal visits (EmptyLeafPairs). Every entry is 1 under All.
     const std::vector<char>& live_cells() const { return _live; }
@@ -392,12 +419,13 @@ class CommunicationPlan
     // Emission buffers for the indexed DTT, consumed by the indexed
     // finalizers. Kept as members so their capacity survives across builds.
     std::vector<std::pair<int, int>> _m2l_emits;           // (target, source)
-    // Whether the last build() was indexed and so filled _m2l_emits; the
-    // hash-driven build leaves _m2l_emits as it was.
+    // Whether the last build() was indexed and so filled _m2l_emits and
+    // _p2p_csr; the hash-driven build leaves both as they were.
     bool _m2l_emits_valid = false;
     std::vector<std::pair<MortonKey, int>> _m2l_recv_buf;  // (source, rank)
     std::vector<std::pair<MortonKey, int>> _m2l_send_buf;  // (source, rank)
     std::vector<std::pair<int, int>> _p2p_emits;           // (target, source)
+    P2PNeighborCSR _p2p_csr; // p2p_neighbor_csr(), from _p2p_emits
     std::vector<MortonKey> _p2p_ghost_buf;
     std::vector<std::pair<MortonKey, int>> _p2p_send_buf;  // (target, rank)
 
@@ -1608,16 +1636,19 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::finalize_p2p_plan_indexed(
     {
         CANOPY_SCOPED_TIMER_DETAILED(
             Canopy::Profiling::TIMER_COMMPLAN_P2P_LISTS );
-        std::vector<int> offsets, payload;
+        // The traversal names each key by one cell index, so each group
+        // sorted by source key gives its target's list in order.
         impl::for_each_target_group(
-            _p2p_emits, static_cast<int>( cells.size() ), offsets, payload,
-            [&]( int t, const int* first, const int* last )
+            _p2p_emits, static_cast<int>( cells.size() ), _p2p_csr.offsets,
+            _p2p_csr.sources,
+            [&]( int t, int* first, int* last )
             {
+                std::sort( first, last, [&]( int a, int b )
+                           { return cells[a].key < cells[b].key; } );
                 auto& list = _p2p_plan.neighbor_lists[cells[t].key];
                 list.reserve( list.size() + ( last - first ) );
                 for ( const int* s = first; s != last; ++s )
                     list.push_back( cells[*s].key );
-                std::sort( list.begin(), list.end() );
             } );
     }
     {

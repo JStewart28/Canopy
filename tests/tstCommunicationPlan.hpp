@@ -717,6 +717,81 @@ void testIndexedMatchesLegacy( int num_particles_per_rank, int ncrit,
 
 //---------------------------------------------------------------------------//
 /**
+ * The indexed plan's P2P CSR holds exactly P2PPlan::neighbor_lists: its
+ * targets with a non-empty group are the map's keys, and each group, mapped
+ * to keys, is its target's list in order. The CSR has cells.size() + 1
+ * offsets, and p2p_neighbor_csr() throws std::logic_error on a hash-driven
+ * plan.
+ */
+void testP2PCsrMatchesNeighborLists( int num_particles_per_rank, int ncrit,
+                                     int max_depth, double tolerance,
+                                     int replication_depth )
+{
+    using namespace CommunicationPlanTest;
+
+    int rank;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+
+    AoSoA_t particles( "particles", num_particles_per_rank );
+    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
+        MPI_COMM_WORLD, ncrit, max_depth, std::array<double, 6>{tolerance, tolerance, tolerance, tolerance, tolerance, tolerance}, tolerance );
+    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
+        MPI_COMM_WORLD, replication_depth );
+
+    generate_test_particles( particles, num_particles_per_rank, rank );
+    auto positions = Cabana::slice<Position>( particles );
+    builder.build( positions, num_particles_per_rank );
+    partitioner.partition( builder, particles, num_particles_per_rank );
+
+    const auto& cells = builder.cells();
+    CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> plan( MPI_COMM_WORLD );
+    plan.build( cells, partitioner.ownership(), partitioner.cell_owner_map(),
+                partitioner.replication_depth() );
+    ASSERT_TRUE( plan.has_p2p_neighbor_csr() );
+
+    const auto& lists = plan.p2p_plan().neighbor_lists;
+    const auto& csr = plan.p2p_neighbor_csr();
+    ASSERT_EQ( csr.offsets.size(), cells.size() + 1 );
+    EXPECT_EQ( csr.offsets.front(), 0 );
+    EXPECT_EQ( static_cast<std::size_t>( csr.offsets.back() ),
+               csr.sources.size() );
+    EXPECT_GT( lists.size(), 0u );
+
+    std::size_t n_targets = 0;
+    for ( std::size_t t = 0; t < cells.size(); ++t )
+    {
+        const int first = csr.offsets[t];
+        const int last = csr.offsets[t + 1];
+        ASSERT_LE( first, last );
+        if ( first == last )
+            continue;
+        ++n_targets;
+        auto it = lists.find( cells[t].key );
+        ASSERT_NE( it, lists.end() )
+            << "CSR target " << t << " is not a neighbor_lists key";
+        std::vector<MortonKey> keys;
+        for ( int n = first; n < last; ++n )
+        {
+            const int s = csr.sources[n];
+            ASSERT_GE( s, 0 );
+            ASSERT_LT( static_cast<std::size_t>( s ), cells.size() );
+            keys.push_back( cells[s].key );
+        }
+        EXPECT_EQ( keys, it->second ) << "CSR target " << t;
+    }
+    EXPECT_EQ( n_targets, lists.size() );
+
+    CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> hashed( MPI_COMM_WORLD );
+    hashed.set_indexed_build( false );
+    hashed.build( cells, partitioner.ownership(),
+                  partitioner.cell_owner_map(),
+                  partitioner.replication_depth() );
+    EXPECT_FALSE( hashed.has_p2p_neighbor_csr() );
+    EXPECT_THROW( hashed.p2p_neighbor_csr(), std::logic_error );
+}
+
+//---------------------------------------------------------------------------//
+/**
  * M2LListStorage::EmissionsOnly changes what the plan keeps, not what it
  * sends. On one tree, a Materialized and an EmissionsOnly indexed plan have
  * equal m2l_emissions(), M2L receives and sends, element for element; the
@@ -1327,6 +1402,11 @@ TEST( CommunicationPlan, testIndexedMatchesLegacyDeep )
 TEST( CommunicationPlan, testIndexedMatchesLegacyBasic )
 {
     testIndexedMatchesLegacy( 10000, 128, 15, 0.1, 3, 0.5, 0.0 );
+}
+
+TEST( CommunicationPlan, p2pCsrMatchesNeighborLists )
+{
+    testP2PCsrMatchesNeighborLists( 10000, 128, 15, 0.1, 3 );
 }
 
 TEST( CommunicationPlan, emissionsOnlyKeepsTransfers )
