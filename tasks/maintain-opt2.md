@@ -103,12 +103,12 @@ own optimization:
 | `commplan_m2l_group` | `TIMER_COMMPLAN_M2L_GROUP` | In `finalize_m2l_plan_indexed` (`src/Canopy_CommunicationPlan.hpp:1517-1544`): the `impl::for_each_target_group` call and its map fill |
 | `commplan_m2l_sort` | `TIMER_COMMPLAN_M2L_SORT` | The `sort_interaction_lists()` call in that function |
 | `commplan_m2l_xfer` | `TIMER_COMMPLAN_M2L_XFER` | The two `sort_unique` calls and the `receives`/`sends` copies |
-| `commplan_p2p_lists` | `TIMER_COMMPLAN_P2P_LISTS` | In `finalize_p2p_plan_indexed` (`:1546-1578`): the grouping, map fill and per-list sort |
+| `commplan_p2p_lists` | `TIMER_COMMPLAN_P2P_LISTS` | In `finalize_p2p_plan_indexed`: the grouping, map fill and per-list sort |
 | `commplan_p2p_xfer` | `TIMER_COMMPLAN_P2P_XFER` | The ghost and send `sort_unique` calls and copies |
 | `maint_up_setup` | `TIMER_MAINT_UP_SETUP` | In `_finish_topology_change` (`Solver.hpp:1072-1081`), inside the `maint_sweep_setup` scope: `_upward.setup` and `_push_root_half_width()` |
 | `maint_dn_setup` | `TIMER_MAINT_DN_SETUP` | Same scope: `_downward.setup` |
 | `maint_p2p_setup` | `TIMER_MAINT_P2P_SETUP` | Same scope: `_p2p.setup` |
-| `p2p_setup_nbr_lists` | `TIMER_P2P_SETUP_NBR_LISTS` | In `P2P::setup` (`src/Canopy_P2P.hpp:441-546`): the `build_neighbor_lists_device` call |
+| `p2p_setup_nbr_lists` | `TIMER_P2P_SETUP_NBR_LISTS` | In `P2P::setup` (`src/Canopy_P2P.hpp`): the `build_neighbor_lists_device` call |
 
 The `maint_*_setup` scopes sit in `_finish_topology_change` only, so they count
 `Rebalance` setups and not `_full_setup`'s. `p2p_setup_nbr_lists` sits in
@@ -194,14 +194,14 @@ Callers of `M2LPlan::interaction_lists`, all moved to
 ### O2 — P2P neighbour lists from cell indices
 
 `P2P::setup` builds an `std::unordered_map<MortonKey, int>` over every cell
-(`P2P.hpp:450-454`), then `build_neighbor_lists_device` (`:699-778`) walks
+(`P2P.hpp`), then `build_neighbor_lists_device` walks
 `P2PPlan::neighbor_lists` and, for every neighbour of every owned leaf, looks
 the key up in `_ghost_leaf_key_to_idx` and then in that map: about 4.4M P2P
 pairs at np 1 on the replay, two hash lookups each.
 
 The indexed finalizer already holds the same lists as cell indices: its
-`for_each_target_group` (`:1486-1508`) produces a CSR by target index whose
-groups it then converts to keys and sorts (`:1555-1564`). O2 keeps that CSR,
+`for_each_target_group` produces a CSR by target index whose groups the
+`finalize_p2p_plan_indexed` callback converts to keys and sorts. O2 keeps that CSR,
 with each group sorted by the source's key, as a plan member read through
 `p2p_neighbor_csr()` (offsets of length `cells.size() + 1` and source cell
 indices; throws `std::logic_error` unless the last build was indexed), and
@@ -218,7 +218,7 @@ Two facts T3 must establish by reading before it writes code:
   write shared between targets) decides whether the result stays bitwise; the
   equality test of T3 settles it either way.
 - **Which targets.** The map walk skips a target key that is not in the cell
-  map (`:722-724`). T3 states which plan targets that skips, if any, and the
+  map. T3 states which plan targets that skips, if any, and the
   CSR walk skips the same ones.
 
 No parallel fill of `std::vector`s: the opt-exact-maintain O2 regression came
@@ -368,10 +368,9 @@ commits, newest first. `[T1-timers]` is kept whatever the verdicts.
 - `DownwardSweep::build_interaction_list_device` reads `m2l_emissions()` on an
   indexed plan and the lists only for their size sum (`:2070`); on a
   hash-driven plan it flattens the lists (`:2085-2098`).
-- `P2P::setup` hashes every cell key (`:450-454`) and resolves every neighbour
-  through `_ghost_leaf_key_to_idx` (`:298`) and that map in
-  `build_neighbor_lists_device` (`:720-747`), uploading five fresh Views
-  (`:767-771`).
+- `P2P::setup` hashes every cell key and resolves every neighbour through
+  `_ghost_leaf_key_to_idx` and that map in `build_neighbor_lists_device`,
+  uploading five fresh Views.
 - `_finish_topology_change` times the three setups together under
   `maint_sweep_setup` (`Solver.hpp:1072-1081`); there is no finer split, and no
   timer inside either indexed finalizer.
@@ -531,7 +530,20 @@ tests and `LaplaceSolve.bitForBitArtifacts`;
 is empty; `maintain_replay` builds; and the step 5 run fails at the
 `EXPECT_THROW` of `emissionsOnlyKeepsTransfers`, not elsewhere.
 
-### T3 — O2: P2P device neighbour lists from the indexed plan's CSR — **NOT STARTED**
+### T3 — O2: P2P device neighbour lists from the indexed plan's CSR — **DONE**
+**Met.** Gate job `f3qxmeF6GVG3` (tag `o2`, `both`; HEAD `a918351`, clean
+`src tests examples`) exits rc 0 with `rc_serial=0 rc_hip=0`: SERIAL np 1–6 of
+`CommunicationPlan|P2P|LaplaceSolve` 18/18 passed, HIP np 1–4 of
+`P2P|LaplaceSolve` 8/8 passed, no `FAILED` line in either copied ctest log.
+`CommunicationPlan.p2pCsrMatchesNeighborLists` is `OK` on every rank at every
+SERIAL rank count (21 lines); `P2P.indexedPlanMatchesHashPlan` on every rank at
+every SERIAL (21) and HIP (10) rank count; `LaplaceSolve.bitForBitArtifacts`
+at SERIAL np 1–2. Step 6 job `f3qxpQYpeNHM` (last source of every CSR group
+dropped, uncommitted) fails only in `indexedPlanMatchesHashPlan`, at the
+per-particle field comparison `tstP2P.hpp:916` and the mismatch count `:925`
+(973 and 1022 particles on the two ranks at np 2); the source was restored and
+the rebuilt binary's md5 equals the gate's. The P2P stem compiles because T3
+also fixed the pre-existing `tstP2P.hpp:449` constructor drift (log, `## T3`).
 **Depends on:** T1 (and its entry-condition verdict: taken)
 **Fill in:** `src/Canopy_CommunicationPlan.hpp`: `finalize_p2p_plan_indexed`
 (keep the key-sorted CSR), the CSR members and `p2p_neighbor_csr()`;
@@ -540,10 +552,10 @@ branch and the per-cell ghost-index array); a new test in
 `tests/tstCommunicationPlan.hpp` and one in `tests/tstP2P.hpp`.
 **Removes:** on an indexed plan, the `key_to_idx` and `_ghost_leaf_key_to_idx`
 lookups of `build_neighbor_lists_device`. The map walk stays for the
-hash-driven plan; `key_to_idx` stays if `build_exchange_plan` (`:457`) still
+hash-driven plan; `key_to_idx` stays if `build_exchange_plan` still
 needs it, and is deleted otherwise.
-**Reference:** `build_neighbor_lists_device` (`P2P.hpp:699-778`);
-`for_each_target_group` (`CommunicationPlan.hpp:1486-1508`); the reverted
+**Reference:** `build_neighbor_lists_device` (`P2P.hpp`);
+`for_each_target_group` (`CommunicationPlan.hpp`); the reverted
 opt-exact-maintain O2 (`66edec0`, reverted by `ee647b8`) for a key-rank sort
 of grouped sources and for the parallel-fill structure to avoid.
 **Additional information needed:** the two facts of Approach O2 (target order,

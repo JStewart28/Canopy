@@ -1,0 +1,53 @@
+#!/bin/bash
+# flux: --job-name=canopy-mo2-t3-failure
+# flux: --nodes=1
+# flux: --exclusive
+# flux: --time-limit=5m
+# flux: -q pdebug
+# flux: --bank=unm
+# flux: --output=/g/g20/stewartj/research-bridges/canopy-dev/Canopy-maintain-opt2/build-tuolumne/{{name}}.{{jobid}}.log
+#
+# T3 step 6 of tasks/maintain-opt2.md, the failure direction: with a temporary,
+# uncommitted edit that drops the last source of every CSR group in the
+# indexed branch of P2P::build_neighbor_lists_device,
+# P2P.indexedPlanMatchesHashPlan must fail on its field comparison. Runs that
+# one test at SERIAL np 2 with the SERIAL binding of systems/tuolumne/claude.md
+# section 4.
+
+source /usr/workspace/stewartj/spack/share/spack/setup-env.sh
+spack env activate ${HOME}/spack_envs/tuolumne_trilinos
+
+CANOPY_SRC=/g/g20/stewartj/research-bridges/canopy-dev/Canopy-maintain-opt2
+CANOPY_BUILD=${CANOPY_SRC}/build-tuolumne
+JOBID=${FLUX_JOB_ID:-nojob}
+
+export OMP_PROC_BIND=close
+export OMP_PLACES=cores
+export OMP_WAIT_POLICY=PASSIVE
+export OMP_NUM_THREADS=8
+# Cray static-TLS workaround (systems/tuolumne/claude.md).
+export GLIBC_TUNABLES=glibc.rtld.optional_static_tls=2000000
+
+BIN=$(find ${CANOPY_BUILD}/tests -maxdepth 2 -name Canopy_Test_P2P_MPI_SERIAL -type f | head -n 1)
+
+echo "=== provenance ==="
+echo "jobid: ${JOBID}"
+echo "host: $(hostname)"
+spack env status
+CC --version | head -n 3
+echo "git HEAD: $(git -C ${CANOPY_SRC} rev-parse HEAD)"
+echo "git status --porcelain -- src tests examples:"
+git -C ${CANOPY_SRC} status --porcelain -- src tests examples
+git -C ${CANOPY_SRC} diff -- src
+if [ -z "${BIN}" ]; then
+    echo "binary: Canopy_Test_P2P_MPI_SERIAL MISSING"
+    exit 2
+fi
+echo "binary: ${BIN} $(stat -c '%y' ${BIN}) md5 $(md5sum ${BIN} | cut -d' ' -f1)"
+echo "=================="
+
+flux run --ntasks=2 --nodes=1 --exclusive --cores-per-task=1 ${BIN} \
+    --gtest_filter='P2P.indexedPlanMatchesHashPlan'
+rc=$?
+echo "rc=${rc}"
+exit ${rc}
