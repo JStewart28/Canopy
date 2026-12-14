@@ -436,19 +436,28 @@ class Solver
     // -----------------------------------------------------------------------
     // solve(): one FMM + P2P evaluation against the current particle state.
     // Outputs are accumulated into internally-owned views (zeroed first).
+    // An output `outputs` does not ask for is zero-extent afterwards.
     // -----------------------------------------------------------------------
     template <int PositionIdx, int ChargeIdx, class AoSoA>
-    void solve( AoSoA& particles, bool compute_gradient )
+    void solve( AoSoA& particles, SolveOutputs outputs )
     {
         auto positions = Cabana::slice<PositionIdx>( particles );
         auto charges = Cabana::slice<ChargeIdx>( particles );
 
         // Resize/zero output views to current local count
-        if ( static_cast<int>( _potential.extent( 0 ) ) != _num_local )
-            _potential = potential_view_type( "fmm_potential", _num_local );
-        Kokkos::deep_copy( _potential, Scalar( 0 ) );
+        if ( wants_potential( outputs ) )
+        {
+            if ( static_cast<int>( _potential.extent( 0 ) ) != _num_local )
+                _potential =
+                    potential_view_type( "fmm_potential", _num_local );
+            Kokkos::deep_copy( _potential, Scalar( 0 ) );
+        }
+        else if ( _potential.extent( 0 ) != 0 )
+        {
+            _potential = potential_view_type( "fmm_potential", 0 );
+        }
 
-        if ( compute_gradient )
+        if ( wants_gradient( outputs ) )
         {
             if ( static_cast<int>( _gradient.extent( 0 ) ) != _num_local )
                 _gradient = gradient_view_type( "fmm_gradient", _num_local );
@@ -475,12 +484,11 @@ class Solver
 
         _t0 = CANOPY_WTIME();
         _downward.execute( _upward.multipoles(), positions, _potential,
-                           _gradient, compute_gradient, _comm_plan );
+                           _gradient, outputs, _comm_plan );
         double _t_dn = CANOPY_WTIME() - _t0;
 
         _t0 = CANOPY_WTIME();
-        _p2p.execute( positions, charges, _potential, _gradient,
-                      compute_gradient );
+        _p2p.execute( positions, charges, _potential, _gradient, outputs );
         double _t_p2p = CANOPY_WTIME() - _t0;
 
         CANOPY_PRINT_SOLVE_BREAKDOWN( _comm, _t_up, _t_dn, _t_p2p );

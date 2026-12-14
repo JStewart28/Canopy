@@ -180,13 +180,17 @@ void testFullSolve( bool compute_gradient, int num_particles_per_rank,
     if ( compute_gradient )
         Kokkos::deep_copy( gradient, 0.0 );
 
+    const SolveOutputs outputs = compute_gradient
+                                     ? SolveOutputs::PotentialAndGradient
+                                     : SolveOutputs::Potential;
+
     // Downward sweep: M2L, L2L, L2P — far-field contribution
     downward.execute( upward.multipoles(), positions, potential, gradient,
-                      compute_gradient, comm_plan );
+                      outputs, comm_plan );
 
     // P2P: near-field (direct) contribution. All NComps are evaluated in
     // a single execute() call sharing one ghost-particle halo exchange.
-    p2p.execute( positions, charges, potential, gradient, compute_gradient );
+    p2p.execute( positions, charges, potential, gradient, outputs );
 
     // -----------------------------------------------------------------------
     // Gather all particle data and results to rank 0 for comparison.

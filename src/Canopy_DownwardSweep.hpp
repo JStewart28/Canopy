@@ -14,6 +14,7 @@
 
 #include "Canopy_CommunicationPlan.hpp"
 #include "Canopy_FarFieldContract.hpp"
+#include "Canopy_Helpers.hpp"
 #include "Canopy_MpiCoalescedExchange.hpp"
 #include "Canopy_Profiling.hpp"
 #include "Canopy_LaplaceKernel.hpp"
@@ -89,8 +90,8 @@ decode_morton( MortonKey k, int& d, int& ix, int& iy, int& iz )
 //        c. L2L: translate parent locals to their children.
 //        d. Point-to-point exchange of local coefficients for children
 //           whose parents are on remote ranks.
-//   3. L2P: evaluate local expansion at each particle, producing
-//           potential and (optionally) gradient.
+//   3. L2P: evaluate local expansion at each particle, producing the
+//           outputs a SolveOutputs value selects.
 //
 // Storage is (num_cells, coeffs_per_cell, NComps * sets_per_component).
 // The first two extents match UpwardSweep; the third does not, because a
@@ -99,11 +100,11 @@ decode_morton( MortonKey k, int& d, int& ix, int& iy, int& iz )
 // NComps and the two views have the same shape, as they always did.
 //
 // Output:
-//   potential(particle_idx, comp_idx)
-//   gradient(particle_idx, comp_idx, dim_idx)  — only if compute_gradient
+//   potential(particle_idx, comp_idx)          — if wants_potential(outputs)
+//   gradient(particle_idx, comp_idx, dim_idx)  — if wants_gradient(outputs)
 //
-// Both views are caller-owned. Pass an empty/zero-extent gradient view
-// and set compute_gradient=false to skip gradient evaluation.
+// Both views are caller-owned. A view whose output is not selected is not
+// read or written and may be zero-extent.
 //
 // Template Parameters:
 //   MemorySpace, ExecutionSpace - Kokkos device type
@@ -296,11 +297,13 @@ class DownwardSweep
     // Parameters:
     //   multipoles         - from UpwardSweep after its execute()
     //   particle_positions - Cabana slice of positions
-    //   potential_out      - (num_particles, NComps); caller-zeroed
-    //   gradient_out       - (num_particles, NComps, 3); ignored if
-    //                        compute_gradient is false. May be a
-    //                        zero-extent view in that case.
-    //   compute_gradient   - if true, populate gradient_out
+    //   potential_out      - (num_particles, NComps); caller-zeroed. Not
+    //                        touched, and may be zero-extent, unless
+    //                        wants_potential( outputs ).
+    //   gradient_out       - (num_particles, NComps, 3); caller-zeroed. Not
+    //                        touched, and may be zero-extent, unless
+    //                        wants_gradient( outputs ).
+    //   outputs            - which of the two L2P populates
     //   comm_plan          - precomputed plan
     //
     // Local coefficients are stored internally and can be inspected
@@ -312,7 +315,7 @@ class DownwardSweep
                                    KernelType>::coeff_view_type& multipoles,
         const PositionType& particle_positions,
         const potential_view_type& potential_out,
-        const gradient_view_type& gradient_out, bool compute_gradient,
+        const gradient_view_type& gradient_out, SolveOutputs outputs,
         const CommunicationPlan<MemorySpace, ExecutionSpace>& comm_plan );
 
     // Access the computed local coefficients after execute()
@@ -1707,7 +1710,7 @@ class DownwardSweep
     void run_l2p( const PositionType& particle_positions,
                   const potential_view_type& potential_out,
                   const gradient_view_type& gradient_out,
-                  bool compute_gradient );
+                  SolveOutputs outputs );
 
     // Multipole exchange for M2L: receive source multipoles from
     // remote ranks so we can run M2L locally.
@@ -4325,13 +4328,15 @@ template <class PositionType>
 void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::run_l2p(
     const PositionType& particle_positions,
     const potential_view_type& potential_out,
-    const gradient_view_type& gradient_out, bool compute_gradient )
+    const gradient_view_type& gradient_out, SolveOutputs outputs )
 {
     CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_L2P );
     auto locals = _locals;
     auto device_cells = _device_cells;
     auto particle_cell_idx = _particle_cell_idx;
     const int N = _num_local_particles;
+    const bool want_potential = wants_potential( outputs );
+    const bool want_gradient = wants_gradient( outputs );
 
     Kokkos::parallel_for(
         "L2P", Kokkos::RangePolicy<execution_space>( 0, N ),
@@ -4363,11 +4368,12 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::run_l2p(
             GradWriter writer{ gradient_out, p };
             KernelType::l2p_evaluate( locals, cidx, dx, dy, dz,
                                       dci.half_width, phi, writer,
-                                      compute_gradient );
+                                      want_gradient );
 
             // Accumulate potential (caller has zeroed or initialized)
-            for ( int c = 0; c < NComps; c++ )
-                potential_out( p, c ) += phi[c];
+            if ( want_potential )
+                for ( int c = 0; c < NComps; c++ )
+                    potential_out( p, c ) += phi[c];
         } );
 
     Kokkos::fence();
@@ -4395,7 +4401,7 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::execute(
                                KernelType>::coeff_view_type& multipoles,
     const PositionType& particle_positions,
     const potential_view_type& potential_out,
-    const gradient_view_type& gradient_out, bool compute_gradient,
+    const gradient_view_type& gradient_out, SolveOutputs outputs,
     const CommunicationPlan<MemorySpace, ExecutionSpace>& comm_plan )
 {
     CANOPY_RESET_TIMERS();
@@ -4472,8 +4478,7 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::execute(
         // L2P: evaluate local expansion at each particle. After step 5
         // every multipole/local in the pipeline is in scale-normalized
         // form, so l2p_evaluate consumes L̄ directly.
-        run_l2p( particle_positions, potential_out, gradient_out,
-                 compute_gradient );
+        run_l2p( particle_positions, potential_out, gradient_out, outputs );
     }
     CANOPY_PRINT_DOWNWARD_TIMERS( _comm );
     CANOPY_PRINT_ILIST_TIMERS( _comm );

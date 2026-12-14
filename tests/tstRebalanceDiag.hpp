@@ -242,8 +242,8 @@ inline void run_diag( Mode mode, int npp, int nsteps, double dt,
 
     for ( int step = 0; step < nsteps; step++ )
     {
-        solver.template solve<Position, Charge>( particles,
-                                                 /*compute_gradient=*/true );
+        solver.template solve<Position, Charge>(
+            particles, SolveOutputs::PotentialAndGradient );
 
         const int n_local = solver.num_local_particles();
 

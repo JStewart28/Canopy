@@ -356,7 +356,8 @@ struct ContractFixture
 
         downward.execute( upward.multipoles(),
                           Cabana::slice<Position>( particles ), potential,
-                          gradient, /*compute_gradient=*/true, comm_plan );
+                          gradient,
+                          SolveOutputs::PotentialAndGradient, comm_plan );
     }
 };
 
@@ -1037,7 +1038,7 @@ void testLevelReachesTheKey( int num_particles_per_rank, int ncrit,
     downward_blind.execute( upward_blind.multipoles(),
                             Cabana::slice<Position>( fix.particles ),
                             potential_blind, gradient_blind,
-                            /*compute_gradient=*/true, fix.comm_plan );
+                            SolveOutputs::PotentialAndGradient, fix.comm_plan );
 
     const int n_with_level = fix.downward.m2l_n_unique_ops();
     const int n_without_level = downward_blind.m2l_n_unique_ops();

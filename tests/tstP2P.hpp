@@ -133,7 +133,8 @@ void testP2PZeroChargesGiveZeroPotential( int num_particles_per_rank, int ncrit,
     Kokkos::deep_copy( potential, 0.0 );
     Kokkos::deep_copy( gradient, 0.0 );
 
-    p2p.execute( positions, charges, potential, gradient, true );
+    p2p.execute( positions, charges, potential, gradient,
+                 SolveOutputs::PotentialAndGradient );
 
     auto h_pot =
         Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), potential );
@@ -208,7 +209,8 @@ void testP2PPotentialNonzeroAfterExecution( int num_particles_per_rank,
     Kokkos::View<double* [1][3], TEST_MEMSPACE> gradient( "grad", num_local );
     Kokkos::deep_copy( gradient, 0.0 );
 
-    p2p.execute( positions, charges, potential, gradient, false );
+    p2p.execute( positions, charges, potential, gradient,
+                 SolveOutputs::Potential );
 
     auto h_pot =
         Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), potential );
@@ -280,7 +282,8 @@ void testP2PIdempotentExecution( int num_particles_per_rank, int ncrit,
 
     Kokkos::deep_copy( potential, 0.0 );
     Kokkos::deep_copy( gradient, 0.0 );
-    p2p.execute( positions, charges, potential, gradient, true );
+    p2p.execute( positions, charges, potential, gradient,
+                 SolveOutputs::PotentialAndGradient );
     auto h_pot_first =
         Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), potential );
     auto h_grad_first =
@@ -288,7 +291,8 @@ void testP2PIdempotentExecution( int num_particles_per_rank, int ncrit,
 
     Kokkos::deep_copy( potential, 0.0 );
     Kokkos::deep_copy( gradient, 0.0 );
-    p2p.execute( positions, charges, potential, gradient, true );
+    p2p.execute( positions, charges, potential, gradient,
+                 SolveOutputs::PotentialAndGradient );
     auto h_pot_second =
         Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), potential );
     auto h_grad_second =
@@ -363,7 +367,8 @@ void testP2PDirectSumSingleLeaf( int num_particles, int ncrit, int max_depth,
     Kokkos::deep_copy( potential, 0.0 );
     Kokkos::deep_copy( gradient, 0.0 );
 
-    p2p.execute( positions, charges, potential, gradient, false );
+    p2p.execute( positions, charges, potential, gradient,
+                 SolveOutputs::Potential );
 
     auto h_pot =
         Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), potential );
@@ -446,8 +451,9 @@ void testP2PTwoParticleExact()
     AoSoA_t particles( "particles", 2 );
     Cabana::deep_copy( particles, particles_h );
 
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder( MPI_COMM_WORLD, 100, 6,
-                                                        std::array<double, 3>{0.1, 0.1, 0.1}, 0.1 );
+    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
+        MPI_COMM_WORLD, 100, 6,
+        std::array<double, 6>{ 0.1, 0.1, 0.1, 0.1, 0.1, 0.1 }, 0.1 );
     TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner( MPI_COMM_WORLD,
                                                                 2 );
     CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
@@ -467,7 +473,8 @@ void testP2PTwoParticleExact()
     Kokkos::deep_copy( potential, 0.0 );
     Kokkos::deep_copy( gradient, 0.0 );
 
-    p2p.execute( positions, charges, potential, gradient, true );
+    p2p.execute( positions, charges, potential, gradient,
+                 SolveOutputs::PotentialAndGradient );
 
     auto h_pot =
         Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), potential );
@@ -582,7 +589,8 @@ void testP2PGradientSignConsistency( int num_particles, int ncrit,
     Kokkos::deep_copy( potential, 0.0 );
     Kokkos::deep_copy( gradient, 0.0 );
 
-    p2p.execute( positions, charges, potential, gradient, true );
+    p2p.execute( positions, charges, potential, gradient,
+                 SolveOutputs::PotentialAndGradient );
 
     auto h_pot =
         Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), potential );
@@ -733,7 +741,8 @@ void testP2PMultiComponentDirectSum( int num_particles )
     Kokkos::deep_copy( gradient, 0.0 );
 
     // Single execute() call covers all NComps.
-    p2p.execute( positions, charges, potential, gradient, true );
+    p2p.execute( positions, charges, potential, gradient,
+                 SolveOutputs::PotentialAndGradient );
 
     auto h_pot =
         Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), potential );

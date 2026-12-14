@@ -612,8 +612,8 @@ void with_cartesian_taylor_solve( double mac_theta, double pos_half_span,
     {
         if ( timing && step == 0 )
             cts_reset_timer_totals();
-        solver.template solve<Position, Charge>( particles,
-                                                 /*compute_gradient=*/true );
+        solver.template solve<Position, Charge>(
+            particles, Canopy::SolveOutputs::PotentialAndGradient );
         if ( timing && step == 0 )
             timing->cold_op_table_build_s = cts_op_table_build_s();
 
@@ -782,8 +782,8 @@ void with_cartesian_taylor_solve( double mac_theta, double pos_half_span,
         const int builds = dw.interaction_list_build_count();
         const long long built = dw.m2l_op_keys_built_count();
         cts_reset_timer_totals();
-        solver.template solve<Position, Charge>( particles,
-                                                 /*compute_gradient=*/true );
+        solver.template solve<Position, Charge>(
+            particles, Canopy::SolveOutputs::PotentialAndGradient );
         timing->warm_m2l_kernel_s = cts_m2l_kernel_s();
         timing->pairs = dw.total_m2l_pair_count();
         timing->fallback_pairs = dw.total_fallback_pair_count();
@@ -1252,6 +1252,181 @@ void runPathAgreement()
            "(GEMM) gradients disagree beyond the measured deviation";
 }
 
+// ---------------------------------------------------------------------------
+// SolveOutputs selects work without changing the selected output, at
+// NComps = 3. One tree, the with_cartesian_taylor_solve particle set and
+// configuration at theta = CTS_THETA_CANOPY and p = CTS_P, one solve per mode:
+//
+//   (a) PotentialAndGradient -> P0, G0
+//   (b) PotentialAndGradient -> P1, G1; floors f_P = max|P1-P0|,
+//       f_G = max|G1-G0| (run-to-run nondeterminism, 0 on Serial)
+//   (c) Gradient  -> potential() zero-extent, max|G-G0| <= f_G
+//   (d) Potential -> gradient() zero-extent,  max|P-P0| <= f_P
+//   (e) one owned particle's charges doubled on every rank that owns any,
+//       Gradient -> max|G-G0| > f_G, so (c)'s comparison is not vacuous
+//
+// Maxima are reduced over ranks.
+// ---------------------------------------------------------------------------
+template <class View>
+auto cts_host_copy( const View& v )
+{
+    auto h = Kokkos::create_mirror( Kokkos::HostSpace(), v );
+    Kokkos::deep_copy( h, v );
+    return h;
+}
+
+template <class HostA, class HostB>
+double cts_global_max_abs_diff( const HostA& a, const HostB& b )
+{
+    double m = 0.0;
+    const double* pa = a.data();
+    const double* pb = b.data();
+    for ( std::size_t i = 0; i < a.size(); i++ )
+        m = std::max( m, std::abs( pa[i] - pb[i] ) );
+    double g = 0.0;
+    MPI_Allreduce( &m, &g, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
+    return g;
+}
+
+template <class MemorySpace, class ExecutionSpace>
+void testSolveOutputsSelectWork()
+{
+    using Scalar = double;
+    using DataTypes = Cabana::MemberTypes<Scalar[3], Scalar[CTS_NCOMPS],
+                                          Scalar[3], int>;
+    using AoSoA_t = Cabana::AoSoA<DataTypes, MemorySpace>;
+    using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
+    using Solver_t = solver_type<MemorySpace, ExecutionSpace, CTS_P,
+                                 Canopy::CartesianTaylorBasis>;
+    using Canopy::SolveOutputs;
+
+    int rank = 0, nprocs = 1;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+
+    const int n_total = CTS_NUM_PARTICLES;
+    const int i_begin = rank * n_total / nprocs;
+    const int i_end = ( rank + 1 ) * n_total / nprocs;
+    const int n_initial = i_end - i_begin;
+
+    AoSoA_ht particles_h( "particles_h", n_initial );
+    {
+        std::mt19937 gen( 90210 + CTS_P );
+        std::uniform_real_distribution<double> pos_dist(
+            CTS_POS_CENTER - CTS_POS_HALF_SPAN,
+            CTS_POS_CENTER + CTS_POS_HALF_SPAN );
+        std::uniform_real_distribution<double> q_dist( 0.5, 1.5 );
+        auto hp = Cabana::slice<Position>( particles_h );
+        auto hq = Cabana::slice<Charge>( particles_h );
+        auto hv = Cabana::slice<Velocity>( particles_h );
+        auto hid = Cabana::slice<GlobalId>( particles_h );
+        for ( int g = 0; g < n_total; g++ )
+        {
+            double x[3], q[CTS_NCOMPS];
+            for ( int d = 0; d < 3; d++ )
+                x[d] = pos_dist( gen );
+            for ( int c = 0; c < CTS_NCOMPS; c++ )
+                q[c] = q_dist( gen );
+            if ( g < i_begin || g >= i_end )
+                continue;
+            const int i = g - i_begin;
+            for ( int d = 0; d < 3; d++ )
+            {
+                hp( i, d ) = x[d];
+                hv( i, d ) = 0.0;
+            }
+            for ( int c = 0; c < CTS_NCOMPS; c++ )
+                hq( i, c ) = q[c];
+            hid( i ) = g;
+        }
+    }
+    AoSoA_t particles( "particles", n_initial );
+    Cabana::deep_copy( particles, particles_h );
+
+    Canopy::FmmConfig cfg;
+    cfg.ncrit = CTS_NCRIT;
+    cfg.max_depth = CTS_MAX_DEPTH;
+    cfg.xmin_tol = cfg.xmax_tol = 0.1;
+    cfg.ymin_tol = cfg.ymax_tol = 0.1;
+    cfg.zmin_tol = cfg.zmax_tol = 0.1;
+    cfg.ncrit_tol = 0.1;
+    cfg.replication_depth = CTS_REPLICATION_DEPTH;
+    cfg.imbalance_tolerance = 0.05;
+    cfg.mac_theta = CTS_THETA_CANOPY;
+    cfg.softening = CTS_SOFTENING;
+    cfg.near_softening_factor = 0.0;
+
+    Solver_t solver( MPI_COMM_WORLD, cfg );
+    solver.template setup<Position, Charge>( particles, n_initial );
+    const int n = solver.num_local_particles();
+    auto solve = [&]( SolveOutputs o )
+    { solver.template solve<Position, Charge>( particles, o ); };
+
+    // (a), (b)
+    solve( SolveOutputs::PotentialAndGradient );
+    const auto p0 = cts_host_copy( solver.potential() );
+    const auto g0 = cts_host_copy( solver.gradient() );
+    solve( SolveOutputs::PotentialAndGradient );
+    const double f_p =
+        cts_global_max_abs_diff( cts_host_copy( solver.potential() ), p0 );
+    const double f_g =
+        cts_global_max_abs_diff( cts_host_copy( solver.gradient() ), g0 );
+
+    // (c)
+    solve( SolveOutputs::Gradient );
+    EXPECT_EQ( solver.potential().extent( 0 ), 0u )
+        << "rank=" << rank << " Gradient must leave potential() zero-extent";
+    ASSERT_EQ( static_cast<int>( solver.gradient().extent( 0 ) ), n );
+    const double d_g =
+        cts_global_max_abs_diff( cts_host_copy( solver.gradient() ), g0 );
+
+    // (d)
+    solve( SolveOutputs::Potential );
+    EXPECT_EQ( solver.gradient().extent( 0 ), 0u )
+        << "rank=" << rank << " Potential must leave gradient() zero-extent";
+    ASSERT_EQ( static_cast<int>( solver.potential().extent( 0 ) ), n );
+    const double d_p =
+        cts_global_max_abs_diff( cts_host_copy( solver.potential() ), p0 );
+
+    // (e)
+    if ( n > 0 )
+    {
+        auto charges = Cabana::slice<Charge>( particles );
+        Kokkos::parallel_for(
+            "CartesianTaylorSolve::double_one_charge",
+            Kokkos::RangePolicy<ExecutionSpace>( 0, 1 ),
+            KOKKOS_LAMBDA( int i ) {
+                for ( int c = 0; c < CTS_NCOMPS; c++ )
+                    charges( i, c ) *= 2.0;
+            } );
+        Kokkos::fence();
+    }
+    solve( SolveOutputs::Gradient );
+    const double d_g_e =
+        cts_global_max_abs_diff( cts_host_copy( solver.gradient() ), g0 );
+
+    if ( rank == 0 )
+        std::printf( "[ct-solve] nprocs=%d solve_outputs f_P=%.17g f_G=%.17g "
+                     "grad_only_dG=%.17g pot_only_dP=%.17g "
+                     "perturbed_dG=%.17g\n",
+                     nprocs, f_p, f_g, d_g, d_p, d_g_e );
+
+    EXPECT_LE( d_g, f_g ) << "np=" << nprocs
+                          << " Gradient changed the gradient beyond the "
+                             "PotentialAndGradient run-to-run floor";
+    EXPECT_LE( d_p, f_p ) << "np=" << nprocs
+                          << " Potential changed the potential beyond the "
+                             "PotentialAndGradient run-to-run floor";
+    EXPECT_GT( d_g_e, f_g ) << "np=" << nprocs
+                            << " doubling a charge did not move the gradient "
+                               "past the floor: the comparison is vacuous";
+    if constexpr ( std::is_same_v<ExecutionSpace, Kokkos::Serial> )
+    {
+        EXPECT_EQ( f_g, 0.0 ) << "np=" << nprocs;
+        EXPECT_EQ( f_p, 0.0 ) << "np=" << nprocs;
+    }
+}
+
 } // namespace CartesianTaylorSolveTest
 
 //---------------------------------------------------------------------------//
@@ -1378,6 +1553,16 @@ TEST( CartesianTaylorSolve, m2lPathsAgreeAndCost )
 {
     CartesianTaylorSolveTest::runPathAgreement<TEST_MEMSPACE,
                                                TEST_EXECSPACE>();
+}
+
+//---------------------------------------------------------------------------//
+// np 1-6, NComps = 3: each SolveOutputs value skips the output it does not
+// ask for and leaves the one it does at the run-to-run floor.
+//---------------------------------------------------------------------------//
+TEST( CartesianTaylorSolve, solveOutputsSelectWork )
+{
+    CartesianTaylorSolveTest::testSolveOutputsSelectWork<TEST_MEMSPACE,
+                                                         TEST_EXECSPACE>();
 }
 
 //---------------------------------------------------------------------------//

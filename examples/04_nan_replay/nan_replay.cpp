@@ -12,8 +12,8 @@
 //
 // This harness loads one such (step, sub) snapshot — the union of all rank
 // files — into a single Canopy::Solver with the SAME P_ORDER / NComps / config
-// as the run, performs ONE solve(..., compute_gradient=true), and compares the
-// FMM gradient against a brute-force all-pairs softened-kernel reference,
+// as the run, performs ONE solve(..., SolveOutputs::PotentialAndGradient), and
+// compares the FMM gradient against a brute-force all-pairs softened-kernel reference,
 // reporting the worst FMM-vs-exact divergence and any non-finite output. The
 // FMM per-particle gradient is partition-independent (a global N-body sum), so
 // distributing the union of particles round-robin across however many replay
@@ -255,7 +255,8 @@ int main( int argc, char* argv[] )
         Kokkos::fence();
 
         // One FMM solve; compared against the all-pairs reference below.
-        solver.solve<Position, Charge>( particles, /*compute_gradient=*/true );
+        solver.solve<Position, Charge>(
+            particles, SolveOutputs::PotentialAndGradient );
         Kokkos::fence();
 
         // Independent post-check on the returned gradient.

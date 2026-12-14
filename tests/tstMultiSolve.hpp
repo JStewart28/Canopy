@@ -524,8 +524,8 @@ inline void testMultiStepGravity(
     for ( int step = 0; step < num_steps; step++ )
     {
         // FMM solve for current state
-        solver.template solve<Position, Charge>( particles,
-                                                 /*compute_gradient=*/true );
+        solver.template solve<Position, Charge>(
+            particles, SolveOutputs::PotentialAndGradient );
         if ( trace )
             trace->ilist_builds.push_back(
                 solver.downward().interaction_list_build_count() );
@@ -877,8 +877,8 @@ inline void testMultiStepGravity(
     }
     if ( trace )
     {
-        solver.template solve<Position, Charge>( particles,
-                                                 /*compute_gradient=*/true );
+        solver.template solve<Position, Charge>(
+            particles, SolveOutputs::PotentialAndGradient );
         trace->ilist_builds.push_back(
             solver.downward().interaction_list_build_count() );
     }
@@ -1285,8 +1285,10 @@ inline void testKeptInteractionListTwin()
     bool kept_last_stable = false;
     for ( int step = 0; step <= num_steps; step++ )
     {
-        kept.template solve<Position, Charge>( pk, true );
-        twin.template solve<Position, Charge>( pt, true );
+        kept.template solve<Position, Charge>(
+            pk, SolveOutputs::PotentialAndGradient );
+        twin.template solve<Position, Charge>(
+            pt, SolveOutputs::PotentialAndGradient );
 
         const int kc = kept.downward().interaction_list_build_count();
         const int tc = twin.downward().interaction_list_build_count();
@@ -1442,7 +1444,8 @@ inline void testKeptInteractionListTwin()
     // The failure direction: a rebalance() rebuilds the list exactly once.
     const int before = kept.downward().interaction_list_build_count();
     kept.template rebalance<Position>( pk );
-    kept.template solve<Position, Charge>( pk, true );
+    kept.template solve<Position, Charge>( pk,
+                                           SolveOutputs::PotentialAndGradient );
     EXPECT_EQ( kept.downward().interaction_list_build_count(), before + 1 )
         << "rebalance() did not rebuild the interaction list exactly once";
 }
@@ -2061,7 +2064,8 @@ TEST( MultiSolve, OutsideLiveSet_Rebalances )
         arm.setup = solver.last_maintenance();
         arm.num_cells = static_cast<int>( solver.builder().cells().size() );
 
-        solver.template solve<0, 1>( particles, /*compute_gradient=*/true );
+        solver.template solve<0, 1>( particles,
+                                     SolveOutputs::PotentialAndGradient );
         {
             const int n_loc = solver.num_local_particles();
             auto g_h = Kokkos::create_mirror_view_and_copy(
@@ -2247,7 +2251,8 @@ TEST( MultiSolve, AdmissibleKeptRefresh )
     cfg.rebalance_imbalance_tolerance = 1.0;
     Solver_t solver( MPI_COMM_WORLD, cfg );
     solver.template setup<0, 1>( particles, npp );
-    solver.template solve<0, 1>( particles, /*compute_gradient=*/true );
+    solver.template solve<0, 1>( particles,
+                                 SolveOutputs::PotentialAndGradient );
 
     auto local_ids = [&]()
     {
@@ -2356,7 +2361,8 @@ TEST( MultiSolve, AdmissibleKeptRefresh )
                    MPI_COMM_WORLD );
     ASSERT_GT( changed, 0 ) << "no particle changed leaf: the check is void";
 
-    solver.template solve<0, 1>( particles, /*compute_gradient=*/true );
+    solver.template solve<0, 1>( particles,
+                                 SolveOutputs::PotentialAndGradient );
     const auto g1 = gather_grad();
 
     // Full setups on the same state, as _sort_and_setup_kept runs them.
@@ -2367,7 +2373,8 @@ TEST( MultiSolve, AdmissibleKeptRefresh )
               solver.builder().particle_keys(), n );
     dn.setup( up, n, TopologyChange::None );
     pp.setup( solver.builder(), solver.partitioner(), solver.comm_plan() );
-    solver.template solve<0, 1>( particles, /*compute_gradient=*/true );
+    solver.template solve<0, 1>( particles,
+                                 SolveOutputs::PotentialAndGradient );
     const auto g2 = gather_grad();
 
     if ( rank == 0 )
@@ -2465,7 +2472,8 @@ TEST( MultiSolve, P2POccupancyCompaction )
     cfg.complete_octants = true;
     Solver_t solver( MPI_COMM_WORLD, cfg );
     solver.template setup<0, 1>( particles, npp );
-    solver.template solve<0, 1>( particles, /*compute_gradient=*/true );
+    solver.template solve<0, 1>( particles,
+                                 SolveOutputs::PotentialAndGradient );
 
     const int n = solver.num_local_particles();
     const auto& cells = solver.builder().cells();
@@ -2479,7 +2487,8 @@ TEST( MultiSolve, P2POccupancyCompaction )
         p2p.set_cell_occupancy( occ_cells );
         p2p_t::potential_view_type pot( "p2p_occ_pot", n );
         p2p_t::gradient_view_type grad( "p2p_occ_grad", n );
-        p2p.execute( positions, charges, pot, grad, true );
+        p2p.execute( positions, charges, pot, grad,
+                     SolveOutputs::PotentialAndGradient );
         Kokkos::fence();
         auto pot_h =
             Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), pot );
@@ -2821,7 +2830,8 @@ TEST( MultiSolve, sharedOccupancy )
     // over ranks) holding another.
     auto solve = [&]( long long& held_other )
     {
-        solver.template solve<0, 1>( particles, /*compute_gradient=*/true );
+        solver.template solve<0, 1>( particles,
+                                     SolveOutputs::PotentialAndGradient );
         const std::uint64_t g = solver.cell_occupancy().generation;
         held_other = ( solver.downward().cell_occupancy_generation() != g ) +
                      ( solver.p2p().cell_occupancy_generation() != g );
@@ -2847,9 +2857,11 @@ TEST( MultiSolve, sharedOccupancy )
         Solver_t::potential_view_type pot( "shared_occ_ref_pot", n );
         Solver_t::gradient_view_type grad( "shared_occ_ref_grad", n );
         up.execute( charges, positions, solver.comm_plan() );
-        dn.execute( up.multipoles(), positions, pot, grad, true,
+        dn.execute( up.multipoles(), positions, pot, grad,
+                    SolveOutputs::PotentialAndGradient,
                     solver.comm_plan() );
-        p2p.execute( positions, charges, pot, grad, true );
+        p2p.execute( positions, charges, pot, grad,
+                     SolveOutputs::PotentialAndGradient );
         Kokkos::fence();
         const auto f_ref = to_vector( pot, grad );
         const auto f = to_vector( solver.potential(), solver.gradient() );
@@ -3067,7 +3079,8 @@ inline void run_fmm_and_compare( int num_particles, double mac_theta,
     cfg.softening = 0.0;
     Solver_t solver( MPI_COMM_WORLD, cfg );
     solver.template setup<0, 1>( particles, num_particles );
-    solver.template solve<0, 1>( particles, /*compute_gradient=*/true );
+    solver.template solve<0, 1>( particles,
+                                 SolveOutputs::PotentialAndGradient );
 
     const int n_local = solver.num_local_particles();
     auto positions = Cabana::slice<0>( particles );
@@ -3347,11 +3360,14 @@ TEST( SolveFusedM2L, multipleSolvesIdempotent )
     };
 
     std::vector<double> pot1, grad1, pot2, grad2, pot3, grad3;
-    solver.template solve<0, 1>( particles, /*compute_gradient=*/true );
+    solver.template solve<0, 1>( particles,
+                                 SolveOutputs::PotentialAndGradient );
     snapshot( pot1, grad1 );
-    solver.template solve<0, 1>( particles, true );
+    solver.template solve<0, 1>( particles,
+                                 SolveOutputs::PotentialAndGradient );
     snapshot( pot2, grad2 );
-    solver.template solve<0, 1>( particles, true );
+    solver.template solve<0, 1>( particles,
+                                 SolveOutputs::PotentialAndGradient );
     snapshot( pot3, grad3 );
 
     ASSERT_EQ( pot1.size(), pot2.size() );

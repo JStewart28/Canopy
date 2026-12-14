@@ -226,9 +226,9 @@ class P2P
     //   2. Intra-leaf pairs with Newton's third law (atomic accumulation).
     //   3. Inter-leaf pairs, one-way (no atomics needed).
     //
-    // Contributions are ADDED to potential_out and gradient_out.
-    // compute_gradient controls whether the gradient branch runs;
-    // gradient_out may have zero extent if unused.
+    // Contributions are ADDED to the outputs `outputs` selects. An output
+    // not selected is neither accumulated nor stored, and its view may have
+    // zero extent. The ghost gather runs in every mode.
     //
     // Parameters:
     //   positions         - Cabana slice of local particle positions
@@ -238,15 +238,14 @@ class P2P
     //                       are evaluated in a single execute() call,
     //                       sharing one ghost-particle halo exchange.
     //   potential_out     - caller-owned output; P2P adds its contribution.
-    //   gradient_out      - caller-owned output (x, y, z); ignored if
-    //                       compute_gradient is false.
-    //   compute_gradient  - true to evaluate gradient contributions.
+    //   gradient_out      - caller-owned output (x, y, z).
+    //   outputs           - which of the two P2P evaluates.
     // -----------------------------------------------------------------------
     template <class PositionSlice, class ChargeSlice>
     void execute( const PositionSlice& positions, const ChargeSlice& charges,
                   const potential_view_type& potential_out,
                   const gradient_view_type& gradient_out,
-                  bool compute_gradient );
+                  SolveOutputs outputs );
 
     // -----------------------------------------------------------------------
     // Accessors
@@ -1117,8 +1116,11 @@ template <class PositionSlice, class ChargeSlice>
 void P2P<MemorySpace, ExecutionSpace, KernelType>::execute(
     const PositionSlice& positions, const ChargeSlice& charges,
     const potential_view_type& potential_out,
-    const gradient_view_type& gradient_out, bool compute_gradient )
+    const gradient_view_type& gradient_out, SolveOutputs outputs )
 {
+    const bool want_potential = wants_potential( outputs );
+    const bool want_gradient = wants_gradient( outputs );
+
     CANOPY_RESET_TIMERS();
     {
     CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_P2P_TOTAL );
@@ -1216,8 +1218,9 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::execute(
                     {
                         const scalar_type qj =
                             static_cast<scalar_type>( charges( pj, c ) );
-                        phi[c] += qj * inv_r;
-                        if ( compute_gradient )
+                        if ( want_potential )
+                            phi[c] += qj * inv_r;
+                        if ( want_gradient )
                         {
                             gx[c] -= qj * dx * inv_r3;
                             gy[c] -= qj * dy * inv_r3;
@@ -1229,8 +1232,9 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::execute(
                 // Single-writer: no atomic needed.
                 for ( int c = 0; c < NComps; c++ )
                 {
-                    potential_out( pi, c ) += phi[c];
-                    if ( compute_gradient )
+                    if ( want_potential )
+                        potential_out( pi, c ) += phi[c];
+                    if ( want_gradient )
                     {
                         gradient_out( pi, c, 0 ) += gx[c];
                         gradient_out( pi, c, 1 ) += gy[c];
@@ -1324,8 +1328,9 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::execute(
                         {
                             const scalar_type qj =
                                 static_cast<scalar_type>( charges( pj, c ) );
-                            phi[c] += qj * inv_r;
-                            if ( compute_gradient )
+                            if ( want_potential )
+                                phi[c] += qj * inv_r;
+                            if ( want_gradient )
                             {
                                 gx[c] -= qj * dx * inv_r3;
                                 gy[c] -= qj * dy * inv_r3;
@@ -1358,8 +1363,9 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::execute(
                         for ( int c = 0; c < NComps; c++ )
                         {
                             const scalar_type qj = ghost_charges( pj, c );
-                            phi[c] += qj * inv_r;
-                            if ( compute_gradient )
+                            if ( want_potential )
+                                phi[c] += qj * inv_r;
+                            if ( want_gradient )
                             {
                                 gx[c] -= qj * dx * inv_r3;
                                 gy[c] -= qj * dy * inv_r3;
@@ -1372,8 +1378,9 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::execute(
                 // Single-writer: no atomic needed
                 for ( int c = 0; c < NComps; c++ )
                 {
-                    potential_out( pi, c ) += phi[c];
-                    if ( compute_gradient )
+                    if ( want_potential )
+                        potential_out( pi, c ) += phi[c];
+                    if ( want_gradient )
                     {
                         gradient_out( pi, c, 0 ) += gx[c];
                         gradient_out( pi, c, 1 ) += gy[c];
@@ -1421,13 +1428,15 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::execute(
             potential_view_type pot_scratch(
                 Kokkos::view_alloc( Kokkos::WithoutInitializing,
                                     "p2p_pot_scratch" ),
-                n_local_d );
+                want_potential ? n_local_d : 0 );
             gradient_view_type grad_scratch(
                 Kokkos::view_alloc( Kokkos::WithoutInitializing,
                                     "p2p_grad_scratch" ),
-                compute_gradient ? n_local_d : 0 );
-            Kokkos::deep_copy( pot_scratch, static_cast<scalar_type>( 0 ) );
-            if ( compute_gradient )
+                want_gradient ? n_local_d : 0 );
+            if ( want_potential )
+                Kokkos::deep_copy( pot_scratch,
+                                   static_cast<scalar_type>( 0 ) );
+            if ( want_gradient )
                 Kokkos::deep_copy( grad_scratch,
                                    static_cast<scalar_type>( 0 ) );
 
@@ -1491,8 +1500,9 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::execute(
                                     const scalar_type qj =
                                         static_cast<scalar_type>(
                                             charges( pj, c ) );
-                                    phi[c] += qj * inv_r;
-                                    if ( compute_gradient )
+                                    if ( want_potential )
+                                        phi[c] += qj * inv_r;
+                                    if ( want_gradient )
                                     {
                                         gx[c] -= qj * dx * inv_r3;
                                         gy[c] -= qj * dy * inv_r3;
@@ -1530,8 +1540,9 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::execute(
                                 {
                                     const scalar_type qj =
                                         ghost_charges_d( pj, c );
-                                    phi[c] += qj * inv_r;
-                                    if ( compute_gradient )
+                                    if ( want_potential )
+                                        phi[c] += qj * inv_r;
+                                    if ( want_gradient )
                                     {
                                         gx[c] -= qj * dx * inv_r3;
                                         gy[c] -= qj * dy * inv_r3;
@@ -1543,8 +1554,9 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::execute(
 
                         for ( int c = 0; c < NComps; c++ )
                         {
-                            pot_scratch( pi, c ) += phi[c];
-                            if ( compute_gradient )
+                            if ( want_potential )
+                                pot_scratch( pi, c ) += phi[c];
+                            if ( want_gradient )
                             {
                                 grad_scratch( pi, c, 0 ) += gx[c];
                                 grad_scratch( pi, c, 1 ) += gy[c];

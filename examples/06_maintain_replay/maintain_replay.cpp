@@ -58,6 +58,10 @@
 //   REPLAY_FIELD level=<L> max_abs_diff=<d> field_scale=<s> rel=<d/s>
 // field_scale is the largest per-row 2-norm of FILE's entries, max_abs_diff
 // the largest per-row 2-norm of the difference.
+//
+// --solve-outputs both|gradient (default both) is the SolveOutputs every
+// solve asks for: PotentialAndGradient or Gradient. REPLAY_CONFIG prints it
+// as solve_outputs=. The gradient files work in both modes.
 // ===========================================================================
 
 #include "Canopy_CartesianTaylorBasis.hpp"
@@ -407,6 +411,9 @@ static void print_usage( const char* prog )
         "  --near-softening-factor F  (default 0)\n"
         "  --m2l-op-count-cap C       (default 262144)\n"
         "  --label L                  run label in the output (default run)\n"
+        "  --solve-outputs both|gradient\n"
+        "                             outputs each solve evaluates "
+        "(default both)\n"
         "  --gradient-out-level L     level whose gradient --gradient-out\n"
         "                             writes and --gradient-ref compares\n"
         "  --gradient-out FILE        write the gradient at that level, by "
@@ -440,6 +447,8 @@ int main( int argc, char* argv[] )
         cfg.near_softening_factor = 0.0;
         cfg.m2l_op_count_cap = 262144;
         std::string label = "run";
+        Canopy::SolveOutputs solve_outputs =
+            Canopy::SolveOutputs::PotentialAndGradient;
         bool have_grad_level = false;
         int grad_level = 0;
         std::string grad_out, grad_ref;
@@ -462,6 +471,7 @@ int main( int argc, char* argv[] )
             OPT_NEAR_SOFT,
             OPT_OP_CAP,
             OPT_LABEL,
+            OPT_SOLVE_OUTPUTS,
             OPT_GRAD_LEVEL,
             OPT_GRAD_OUT,
             OPT_GRAD_REF,
@@ -488,6 +498,8 @@ int main( int argc, char* argv[] )
               OPT_NEAR_SOFT },
             { "m2l-op-count-cap", required_argument, nullptr, OPT_OP_CAP },
             { "label", required_argument, nullptr, OPT_LABEL },
+            { "solve-outputs", required_argument, nullptr,
+              OPT_SOLVE_OUTPUTS },
             { "gradient-out-level", required_argument, nullptr,
               OPT_GRAD_LEVEL },
             { "gradient-out", required_argument, nullptr, OPT_GRAD_OUT },
@@ -546,6 +558,14 @@ int main( int argc, char* argv[] )
                 break;
             case OPT_OP_CAP: cfg.m2l_op_count_cap = std::atoi( optarg ); break;
             case OPT_LABEL: label = optarg; break;
+            case OPT_SOLVE_OUTPUTS:
+                if ( std::strcmp( optarg, "both" ) == 0 )
+                    solve_outputs = Canopy::SolveOutputs::PotentialAndGradient;
+                else if ( std::strcmp( optarg, "gradient" ) == 0 )
+                    solve_outputs = Canopy::SolveOutputs::Gradient;
+                else
+                    bad = true;
+                break;
             case OPT_GRAD_LEVEL:
                 have_grad_level = true;
                 grad_level = std::atoi( optarg );
@@ -602,7 +622,7 @@ int main( int argc, char* argv[] )
                 "replication_depth=%d "
                 "imbalance_tolerance=%g softening=%g "
                 "near_softening_factor=%g m2l_op_count_cap=%d "
-                "exec_space=%s\n",
+                "solve_outputs=%s exec_space=%s\n",
                 label.c_str(), nprocs, n_total, levels.size(),
                 levels.front().first, levels.back().first, dir.c_str(),
                 P_ORDER, N_COMPS, cfg.ncrit, cfg.max_depth, cfg.mac_theta,
@@ -619,6 +639,8 @@ int main( int argc, char* argv[] )
                 cfg.replication_depth,
                 cfg.imbalance_tolerance, cfg.softening,
                 cfg.near_softening_factor, cfg.m2l_op_count_cap,
+                solve_outputs == Canopy::SolveOutputs::Gradient ? "gradient"
+                                                                : "both",
                 ExecutionSpace::name() );
             std::fflush( stdout );
         }
@@ -669,7 +691,8 @@ int main( int argc, char* argv[] )
             return ctx_base( state ) + " level=" + std::to_string( level );
         };
         auto solve = [&]() {
-            solver.template solve<Position, Charge>( particles, true );
+            solver.template solve<Position, Charge>(
+                particles, solve_outputs );
         };
         // Collective: every rank calls it.
         auto print_report = [&]( const char* tag, int level ) {

@@ -413,7 +413,8 @@ int main( int argc, char* argv[] )
             Solver_t solver( comm, cfg );
             Context ctx{ label, nprocs, n_total, "setup", rep_id, 0 };
             auto solve = [&]() {
-                solver.template solve<Position, Charge>( particles, true );
+                solver.template solve<Position, Charge>(
+                    particles, Canopy::SolveOutputs::PotentialAndGradient );
                 return std::string( "none" );
             };
 

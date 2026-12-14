@@ -198,7 +198,7 @@ int main( int argc, char* argv[] )
         int replication_depth = 3;
         double imbalance_tolerance = 0.10;
         double mac_theta = 0.5;
-        bool compute_gradient = true;
+        SolveOutputs outputs = SolveOutputs::PotentialAndGradient;
 
         int opt;
         while ( ( opt = getopt( argc, argv, "p:d:r:i:n:c:b:m:h" ) ) != -1 )
@@ -252,7 +252,7 @@ int main( int argc, char* argv[] )
         Solver_t solver( MPI_COMM_WORLD, cfg );
 
         solver.setup<Position, Charge>( particles, num_particles_per_rank );
-        solver.solve<Position, Charge>( particles, compute_gradient );
+        solver.solve<Position, Charge>( particles, outputs );
 
         // int num_local = solver.num_local_particles();
 

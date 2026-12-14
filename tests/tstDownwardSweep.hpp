@@ -179,7 +179,7 @@ void testZeroChargesGiveZeroLocalsAndPotential( int num_particles_per_rank,
     Kokkos::deep_copy( potential, 0.0 );
 
     downward.execute( upward.multipoles(), positions, potential, gradient,
-                      false, comm_plan );
+                      SolveOutputs::Potential, comm_plan );
 
     // All local coefficients must be zero
     auto h_L = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
@@ -271,7 +271,7 @@ void testLocalsAndPotentialNonzeroAfterExecute( int num_particles_per_rank,
     Kokkos::deep_copy( potential, 0.0 );
 
     downward.execute( upward.multipoles(), positions, potential, gradient,
-                      false, comm_plan );
+                      SolveOutputs::Potential, comm_plan );
 
     // Reduce max |local| across all ranks
     auto h_L = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
@@ -372,7 +372,7 @@ void testIdempotentExecution( int num_particles_per_rank, int ncrit,
     auto gradient1 = downward.allocate_gradient( num_local );
     Kokkos::deep_copy( potential1, 0.0 );
     downward.execute( upward.multipoles(), positions, potential1, gradient1,
-                      false, comm_plan );
+                      SolveOutputs::Potential, comm_plan );
 
     auto h_L1 = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
                                                      downward.locals() );
@@ -384,7 +384,7 @@ void testIdempotentExecution( int num_particles_per_rank, int ncrit,
     auto gradient2 = downward.allocate_gradient( num_local );
     Kokkos::deep_copy( potential2, 0.0 );
     downward.execute( upward.multipoles(), positions, potential2, gradient2,
-                      false, comm_plan );
+                      SolveOutputs::Potential, comm_plan );
 
     auto h_L2 = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
                                                      downward.locals() );
@@ -513,7 +513,7 @@ void testL2PApproximatesDirectSumSingleRank( int num_sources, int num_targets,
     Kokkos::deep_copy( potential, 0.0 );
 
     downward.execute( upward.multipoles(), positions, potential, gradient,
-                      false, comm_plan );
+                      SolveOutputs::Potential, comm_plan );
 
     // Copy positions, charges, and potential to host for comparison
     Kokkos::View<double* [3], TEST_MEMSPACE> d_pos( "d_pos", num_local );
@@ -682,7 +682,7 @@ void testL2PApproximatesDirectSumMultiRank( int num_sources, int num_targets,
     Kokkos::deep_copy( potential, 0.0 );
 
     downward.execute( upward.multipoles(), positions, potential, gradient,
-                      false, comm_plan );
+                      SolveOutputs::Potential, comm_plan );
 
     // Copy local data to host
     Kokkos::View<double* [3], TEST_MEMSPACE> d_pos( "d_pos", num_local );
@@ -1034,7 +1034,7 @@ void testL2PApproximatesDirectSumAdaptive( int num_dense_sources,
     Kokkos::deep_copy( potential, 0.0 );
 
     downward.execute( upward.multipoles(), positions, potential, gradient,
-                      false, comm_plan );
+                      SolveOutputs::Potential, comm_plan );
 
     Kokkos::View<double* [3], TEST_MEMSPACE> d_pos( "d_pos", num_local );
     Kokkos::View<double*, TEST_MEMSPACE> d_crg( "d_crg", num_local );
@@ -1260,7 +1260,7 @@ void testSkipsRebuildWhenClean()
     auto grad1 = fix.downward.allocate_gradient( fix.num_local );
     Kokkos::deep_copy( pot1, 0.0 );
     fix.downward.execute( fix.upward.multipoles(), positions, pot1, grad1,
-                          false, fix.comm_plan );
+                          SolveOutputs::Potential, fix.comm_plan );
 
     const int build_count_after_first =
         fix.downward.interaction_list_build_count();
@@ -1270,7 +1270,7 @@ void testSkipsRebuildWhenClean()
     auto grad2 = fix.downward.allocate_gradient( fix.num_local );
     Kokkos::deep_copy( pot2, 0.0 );
     fix.downward.execute( fix.upward.multipoles(), positions, pot2, grad2,
-                          false, fix.comm_plan );
+                          SolveOutputs::Potential, fix.comm_plan );
 
     EXPECT_EQ( fix.downward.interaction_list_build_count(),
                build_count_after_first );
@@ -1297,7 +1297,7 @@ void testRebuildsAfterInvalidate()
     auto grad1 = fix.downward.allocate_gradient( fix.num_local );
     Kokkos::deep_copy( pot1, 0.0 );
     fix.downward.execute( fix.upward.multipoles(), positions, pot1, grad1,
-                          false, fix.comm_plan );
+                          SolveOutputs::Potential, fix.comm_plan );
 
     const int build_count_after_first =
         fix.downward.interaction_list_build_count();
@@ -1319,7 +1319,7 @@ void testRebuildsAfterInvalidate()
     auto grad2 = fix.downward.allocate_gradient( fix.num_local );
     Kokkos::deep_copy( pot2, 0.0 );
     fix.downward.execute( fix.upward.multipoles(), positions, pot2, grad2,
-                          false, fix.comm_plan );
+                          SolveOutputs::Potential, fix.comm_plan );
 
     EXPECT_EQ( fix.downward.interaction_list_build_count(),
                build_count_after_first + 1 );
@@ -1385,7 +1385,7 @@ void testSetupTopologyNoneKeepsList()
         auto grad = fix.downward.allocate_gradient( fix.num_local );
         Kokkos::deep_copy( pot, 0.0 );
         fix.downward.execute( fix.upward.multipoles(), positions, pot, grad,
-                              false, fix.comm_plan );
+                              SolveOutputs::Potential, fix.comm_plan );
         return Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), pot );
     };
     auto expect_same = [&]( const auto& ref, const auto& got,
@@ -1511,7 +1511,7 @@ void testOccupancyCompaction()
         Kokkos::deep_copy( pot, 0.0 );
         downward.execute( upward.multipoles(),
                           Cabana::slice<Position>( particles ), pot, grad,
-                          false, comm_plan );
+                          SolveOutputs::Potential, comm_plan );
         return Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), pot );
     };
     auto max_rel_diff = [&]( const auto& ref, const auto& got )
@@ -2649,7 +2649,8 @@ struct TwoScaleFixture
         auto pot = downward.allocate_potential( num_local );
         auto grad = downward.allocate_gradient( num_local );
         Kokkos::deep_copy( pot, 0.0 );
-        downward.execute( upward.multipoles(), positions, pot, grad, false,
+        downward.execute( upward.multipoles(), positions, pot, grad,
+                          SolveOutputs::Potential,
                           comm_plan );
     }
 };

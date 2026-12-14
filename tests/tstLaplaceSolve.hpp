@@ -944,8 +944,8 @@ void with_laplace_solve( Fn&& after, std::size_t m2l_op_table_byte_budget = 0,
     // -----------------------------------------------------------------------
     for ( int step = 0; step < LS_NUM_STEPS; step++ )
     {
-        solver.template solve<Position, Charge>( particles,
-                                                 /*compute_gradient=*/true );
+        solver.template solve<Position, Charge>(
+            particles, SolveOutputs::PotentialAndGradient );
 
         if ( step + 1 == LS_NUM_STEPS )
             break;
@@ -2445,8 +2445,8 @@ void testReportingSwitch()
     {
         Solver_t solver( MPI_COMM_WORLD, cfg );
         solver.template setup<Position, Charge>( particles, n_local );
-        solver.template solve<Position, Charge>( particles,
-                                                 /*compute_gradient=*/true );
+        solver.template solve<Position, Charge>(
+            particles, SolveOutputs::PotentialAndGradient );
     }
     std::fflush( stdout );
     std::fflush( stderr );
@@ -2494,6 +2494,174 @@ void testReportingSwitch()
         << " timer_totals() must still gain downward_total with reporting off";
     EXPECT_GT( t_downward, 0.0 ) << "np=" << nprocs << " rank=" << rank;
 #endif
+}
+
+// ---------------------------------------------------------------------------
+// SolveOutputs selects work without changing the selected output. One tree,
+// the with_laplace_solve particle set and configuration, one solve per mode:
+//
+//   (a) PotentialAndGradient -> P0, G0
+//   (b) PotentialAndGradient -> P1, G1; floors f_P = max|P1-P0|,
+//       f_G = max|G1-G0| (run-to-run nondeterminism, 0 on Serial)
+//   (c) Gradient  -> potential() zero-extent, max|G-G0| <= f_G
+//   (d) Potential -> gradient() zero-extent,  max|P-P0| <= f_P
+//   (e) one owned particle's charges doubled on every rank that owns any,
+//       Gradient -> max|G-G0| > f_G, so (c)'s comparison is not vacuous
+//
+// Maxima are reduced over ranks.
+// ---------------------------------------------------------------------------
+template <class View>
+auto host_copy( const View& v )
+{
+    auto h = Kokkos::create_mirror( Kokkos::HostSpace(), v );
+    Kokkos::deep_copy( h, v );
+    return h;
+}
+
+template <class HostA, class HostB>
+double global_max_abs_diff( const HostA& a, const HostB& b )
+{
+    double m = 0.0;
+    const double* pa = a.data();
+    const double* pb = b.data();
+    for ( std::size_t i = 0; i < a.size(); i++ )
+        m = std::max( m, std::abs( pa[i] - pb[i] ) );
+    double g = 0.0;
+    MPI_Allreduce( &m, &g, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
+    return g;
+}
+
+template <class MemorySpace, class ExecutionSpace>
+void testSolveOutputsSelectWork()
+{
+    constexpr int P = LS_P;
+    using Scalar = double;
+    using DataTypes = Cabana::MemberTypes<Scalar[3], Scalar[1], Scalar[3],
+                                          int>;
+    using AoSoA_t = Cabana::AoSoA<DataTypes, MemorySpace>;
+    using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
+    using Solver_t =
+        Canopy::Solver<MemorySpace, ExecutionSpace, Scalar, P, LS_NCOMPS>;
+
+    int rank = 0, nprocs = 1;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+
+    const int n_total = LS_NUM_PARTICLES;
+    const int i_begin = rank * n_total / nprocs;
+    const int i_end = ( rank + 1 ) * n_total / nprocs;
+    const int n_initial = i_end - i_begin;
+
+    AoSoA_ht particles_h( "particles_h", n_initial );
+    {
+        std::mt19937 gen( 1234 + P );
+        std::uniform_real_distribution<double> pos_dist( 0.05, 0.95 );
+        std::uniform_real_distribution<double> q_dist( 0.5, 1.5 );
+        auto hp = Cabana::slice<Position>( particles_h );
+        auto hq = Cabana::slice<Charge>( particles_h );
+        auto hv = Cabana::slice<Velocity>( particles_h );
+        auto hid = Cabana::slice<GlobalId>( particles_h );
+        for ( int g = 0; g < n_total; g++ )
+        {
+            const double x = pos_dist( gen );
+            const double y = pos_dist( gen );
+            const double z = pos_dist( gen );
+            const double q = q_dist( gen );
+            if ( g < i_begin || g >= i_end )
+                continue;
+            const int i = g - i_begin;
+            hp( i, 0 ) = x;
+            hp( i, 1 ) = y;
+            hp( i, 2 ) = z;
+            hq( i, 0 ) = q;
+            hv( i, 0 ) = hv( i, 1 ) = hv( i, 2 ) = 0.0;
+            hid( i ) = g;
+        }
+    }
+    AoSoA_t particles( "particles", n_initial );
+    Cabana::deep_copy( particles, particles_h );
+
+    Canopy::FmmConfig cfg;
+    cfg.ncrit = LS_NCRIT;
+    cfg.max_depth = LS_MAX_DEPTH;
+    cfg.xmin_tol = cfg.xmax_tol = 0.1;
+    cfg.ymin_tol = cfg.ymax_tol = 0.1;
+    cfg.zmin_tol = cfg.zmax_tol = 0.1;
+    cfg.ncrit_tol = 0.1;
+    cfg.replication_depth = 2;
+    cfg.imbalance_tolerance = 0.05;
+    cfg.mac_theta = LS_MAC_THETA;
+    cfg.softening = 0.0;
+
+    Solver_t solver( MPI_COMM_WORLD, cfg );
+    solver.template setup<Position, Charge>( particles, n_initial );
+    const int n = solver.num_local_particles();
+    auto solve = [&]( SolveOutputs o )
+    { solver.template solve<Position, Charge>( particles, o ); };
+
+    // (a), (b)
+    solve( SolveOutputs::PotentialAndGradient );
+    const auto p0 = host_copy( solver.potential() );
+    const auto g0 = host_copy( solver.gradient() );
+    solve( SolveOutputs::PotentialAndGradient );
+    const double f_p =
+        global_max_abs_diff( host_copy( solver.potential() ), p0 );
+    const double f_g =
+        global_max_abs_diff( host_copy( solver.gradient() ), g0 );
+
+    // (c)
+    solve( SolveOutputs::Gradient );
+    EXPECT_EQ( solver.potential().extent( 0 ), 0u )
+        << "rank=" << rank << " Gradient must leave potential() zero-extent";
+    ASSERT_EQ( static_cast<int>( solver.gradient().extent( 0 ) ), n );
+    const double d_g =
+        global_max_abs_diff( host_copy( solver.gradient() ), g0 );
+
+    // (d)
+    solve( SolveOutputs::Potential );
+    EXPECT_EQ( solver.gradient().extent( 0 ), 0u )
+        << "rank=" << rank << " Potential must leave gradient() zero-extent";
+    ASSERT_EQ( static_cast<int>( solver.potential().extent( 0 ) ), n );
+    const double d_p =
+        global_max_abs_diff( host_copy( solver.potential() ), p0 );
+
+    // (e)
+    if ( n > 0 )
+    {
+        auto charges = Cabana::slice<Charge>( particles );
+        Kokkos::parallel_for(
+            "LaplaceSolve::double_one_charge",
+            Kokkos::RangePolicy<ExecutionSpace>( 0, 1 ),
+            KOKKOS_LAMBDA( int i ) {
+                for ( int c = 0; c < LS_NCOMPS; c++ )
+                    charges( i, c ) *= 2.0;
+            } );
+        Kokkos::fence();
+    }
+    solve( SolveOutputs::Gradient );
+    const double d_g_e =
+        global_max_abs_diff( host_copy( solver.gradient() ), g0 );
+
+    if ( rank == 0 )
+        std::printf( "[laplace-solve] nprocs=%d solve_outputs f_P=%.17g "
+                     "f_G=%.17g grad_only_dG=%.17g pot_only_dP=%.17g "
+                     "perturbed_dG=%.17g\n",
+                     nprocs, f_p, f_g, d_g, d_p, d_g_e );
+
+    EXPECT_LE( d_g, f_g ) << "np=" << nprocs
+                          << " Gradient changed the gradient beyond the "
+                             "PotentialAndGradient run-to-run floor";
+    EXPECT_LE( d_p, f_p ) << "np=" << nprocs
+                          << " Potential changed the potential beyond the "
+                             "PotentialAndGradient run-to-run floor";
+    EXPECT_GT( d_g_e, f_g ) << "np=" << nprocs
+                            << " doubling a charge did not move the gradient "
+                               "past the floor: the comparison is vacuous";
+    if constexpr ( std::is_same_v<ExecutionSpace, Kokkos::Serial> )
+    {
+        EXPECT_EQ( f_g, 0.0 ) << "np=" << nprocs;
+        EXPECT_EQ( f_p, 0.0 ) << "np=" << nprocs;
+    }
 }
 
 } // namespace LaplaceSolveTest
@@ -2570,6 +2738,16 @@ TEST( LaplaceSolve, m2lFallbackReasonBreakdown )
 TEST( LaplaceSolve, reportingSwitch )
 {
     LaplaceSolveTest::testReportingSwitch<TEST_MEMSPACE, TEST_EXECSPACE>();
+}
+
+//---------------------------------------------------------------------------//
+// np 1-6: each SolveOutputs value skips the output it does not ask for and
+// leaves the one it does bitwise at the run-to-run floor.
+//---------------------------------------------------------------------------//
+TEST( LaplaceSolve, solveOutputsSelectWork )
+{
+    LaplaceSolveTest::testSolveOutputsSelectWork<TEST_MEMSPACE,
+                                                 TEST_EXECSPACE>();
 }
 
 //---------------------------------------------------------------------------//

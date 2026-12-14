@@ -173,7 +173,7 @@ int main( int argc, char* argv[] )
         int replication_depth = 3;
         double imbalance_tolerance = 0.10;
         double mac_theta = 0.5;
-        bool compute_gradient = true;
+        SolveOutputs outputs = SolveOutputs::PotentialAndGradient;
         int num_steps = 3;
         double dt = 1e-4;
         double G = 1.0;
@@ -267,7 +267,7 @@ int main( int argc, char* argv[] )
             MPI_Barrier( MPI_COMM_WORLD );
             const auto t_solve0 = clock::now();
 
-            solver.solve<Position, Mass>( particles, compute_gradient );
+            solver.solve<Position, Mass>( particles, outputs );
 
             Kokkos::fence();
             MPI_Barrier( MPI_COMM_WORLD );

@@ -113,15 +113,24 @@ solver.setup<0, 1>(particles, num_local);
 **2. Solve** (call once per timestep):
 
 ```cpp
-bool compute_gradient = true; // also evaluate gradient of the potential
-solver.solve<0, 1>(particles, compute_gradient);
+solver.solve<0, 1>(particles, Canopy::SolveOutputs::PotentialAndGradient);
 
 // Retrieve results (Kokkos views, indexed by local particle)
 auto phi  = solver.potential(); // shape: (num_local,)
-auto grad = solver.gradient();  // shape: (num_local, 3) — only valid if compute_gradient == true
+auto grad = solver.gradient();  // shape: (num_local, 3)
 ```
 
 `solve()` runs the full FMM pipeline: P2M → M2M → M2L → L2L → L2P → P2P. Output views are zeroed before each call, so results are not accumulated across timesteps.
+
+The second argument, `Canopy::SolveOutputs` (`src/Canopy_Helpers.hpp`), selects which outputs are evaluated:
+
+| Value | `potential()` | `gradient()` |
+|---|---|---|
+| `SolveOutputs::Potential` | evaluated | zero-extent |
+| `SolveOutputs::Gradient` | zero-extent | evaluated |
+| `SolveOutputs::PotentialAndGradient` | evaluated | evaluated |
+
+An output that is not asked for is skipped in L2P and P2P and is a zero-extent view after `solve()`, never a stale one.
 
 **3. Between timesteps — maintaining the solver**
 
@@ -216,7 +225,7 @@ solver.setup<0, 1>(particles, num_local);
 
 for (int step = 0; step < nsteps; ++step)
 {
-    solver.solve<0, 1>(particles, /*compute_gradient=*/false);
+    solver.solve<0, 1>(particles, Canopy::SolveOutputs::Potential);
 
     auto phi = solver.potential(); // use phi in your time integrator
 
@@ -402,12 +411,15 @@ maintain_replay [--ncrit 64] [--max-depth 10] [--mac-theta 0.3] [--bbox-tol 0.1]
                 [--replication-depth 3]
                 [--imbalance-tolerance 0.10] [--softening 0.04]
                 [--near-softening-factor 0] [--m2l-op-count-cap 262144]
-                [--label run]
+                [--label run] [--solve-outputs both|gradient (both)]
                 [--gradient-out-level L [--gradient-out FILE]
                                         [--gradient-ref FILE]] <dir>
 ```
 
 `--bbox-tol` sets all six bounding-box tolerances. Tree balancing is off.
+`--solve-outputs` is the `Canopy::SolveOutputs` every solve asks for:
+`both` (`PotentialAndGradient`) or `gradient` (`Gradient`); `REPLAY_CONFIG`
+prints it as `solve_outputs=`.
 `--gradient-out-level L` names a level; after its solve, outside the timed
 calls, rank 0 gathers `gradient()` by row. `--gradient-out FILE` writes it to
 `FILE`: N rows, each the particle's 9 (component, dimension) entries as
@@ -842,12 +854,11 @@ or dropping fences between independent launches, would cut it.
 
 ### A gradient-only solve
 
-`Solver::solve(particles, bool compute_gradient)` always allocates and zeroes
-the potential, and P2P (`phi[c] += qj * inv_r` in `src/Canopy_P2P.hpp`) and
-both bases' `l2p_evaluate` always accumulate it. A caller that needs only the
-gradient pays for it anyway. Replacing the `bool` with an enum (potential,
-gradient, both) lets each phase skip what is not asked for. This is task C8
-of `tasks/canopy0.md`, not yet implemented. Not measured.
+`Solver::solve(particles, SolveOutputs::Gradient)` skips the potential's
+allocation, zeroing, P2P accumulation and L2P store. Both bases'
+`l2p_evaluate` still compute the L2P potential. Whether the gradient-only mode
+saves time is not measured yet: task V1 of `tasks/solve-work-trim.md`
+measures it on `examples/06_maintain_replay` (`--solve-outputs gradient`).
 
 ### Per-cell source radius in the MAC
 

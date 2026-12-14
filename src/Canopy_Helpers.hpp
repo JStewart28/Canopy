@@ -9,6 +9,25 @@
 namespace Canopy
 {
 
+// Which outputs a solve evaluates. An output not asked for is skipped in
+// every phase and left zero-extent by Solver::solve.
+enum class SolveOutputs
+{
+    Potential,            // potential() only; gradient() is zero-extent
+    Gradient,             // gradient() only; potential() is zero-extent
+    PotentialAndGradient
+};
+
+constexpr bool wants_potential( SolveOutputs o )
+{
+    return o != SolveOutputs::Gradient;
+}
+
+constexpr bool wants_gradient( SolveOutputs o )
+{
+    return o != SolveOutputs::Potential;
+}
+
 template <class SliceType, class MemorySpace>
 struct MirrorViewType;
 
