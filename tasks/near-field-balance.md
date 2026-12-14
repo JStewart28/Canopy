@@ -808,7 +808,7 @@ count/near) and `VERDICT INCOMPLETE missing …`. On `N/runs/t3_theta` it
 exits 1 naming `theta`. The four copies in `N/stage/jobs/` differ from the
 committed script only in their directive lines, and `bash -n` passes on each.
 
-### T4 — Replay runs at np 4–64 and the verdict — **NOT STARTED**
+### T4 — Replay runs at np 4–64 and the verdict — **DONE**
 
 **Depends on:** T3.
 
@@ -822,8 +822,9 @@ and noise rules).
 
 **Do:**
 
-1. `git diff <T3 last commit>..HEAD -- src examples` is empty (else rebuild
-   `maintain_replay` and say why). `stage_nfb.sh build-tuolumne N/stage`;
+1. `git diff 9ac0492..HEAD -- src examples` is empty (else rebuild
+   `maintain_replay` and say why).
+   `bash scripts/tuolumne/near_field_balance/stage_nfb.sh build-tuolumne N/stage`;
    `DIRTY` is empty; `md5sum N/stage/bin/maintain_replay` equals `MD5`.
 2. Confirm each copy in `N/stage/jobs/` still `diff`s against the committed
    script in only its three directive lines. Submit the four replay jobs
@@ -839,7 +840,7 @@ and noise rules).
    matches its tag (policy, np, `partition_weight`) and every `REPLAY_MEDIAN`
    has `n=12`. A job that fails the audit is resubmitted once unchanged; a
    second failure of the same kind stops the task.
-4. `compare_weight.py N/runs/np04 N/runs/np16 N/runs/np32 N/runs/np64 --csv N/results/compare_weight.csv | tee N/results/compare_weight.txt`.
+4. `python3 scripts/tuolumne/near_field_balance/compare_weight.py N/runs/np04 N/runs/np16 N/runs/np32 N/runs/np64 --csv N/results/compare_weight.csv | tee N/results/compare_weight.txt`.
    If it prints `NEEDS-REPEAT`, resubmit those np's jobs with `<reps>` = `c,d`
    into the same run directories, then rerun the comparison.
 5. Apply the verdict. On VOID, record it and stop for the user.
@@ -850,6 +851,21 @@ exactly one of VOID, KEEP or REJECT, matching `compare_weight.py`'s final
 the void check ($P$ of every `count` arm at np ≥ 16, or the failing value), and
 for KEEP/REJECT every $E^{*}$, $P$ and $B$ clause with its PASS/FAIL. Every
 job's ID, nodes, queue, limit and run time is on the `**Jobs:**` line.
+
+**Met.** The verdict is **REJECT**, matching `compare_weight.py`'s final line
+`VERDICT REJECT` (log, `## T4`).
+- **Void check:** passes. The `count` $P$ values are `ex` 3.7375/5.0209/6.5353
+  at np 16/32/64 and `adm` 3.1542/4.8389 at np 16/64.
+- **Deciding clauses** (near/count):
+  - `ex` $E^{*}$ fails at np 32 (0.6316/0.5778 = 1.0932) and np 64
+    (0.8032/0.7089 = 1.1329), and at np 4 (1.0854 > 1.02).
+  - `adm` $E^{*}$ fails at np 16 (1.2772) and np 64 (2.4204), and `adm` $B$
+    fails at 2 vs 0 and 8 vs 0.
+  - Passing: `ex` np 16 $E^{*}$ (0.9928), and the three `ex` $P$ clauses
+    (0.9468, 0.9629, 0.9766).
+- **Jobs:** `f3qxmkoZxAxo` (np 4), `f3qxmm5kQLM5` and `f3qxp2BSarsH` (np 16,
+  reps a–d), `f3qxmmNctALf` and `f3qxp2TPh8iT` (np 32, reps a–d), and
+  `f3qxmmemrLSb` and `f3qy7GocYGZV` (np 64, reps a–d).
 
 ### T5 — Settle: hand-over note, revert on REJECT — **NOT STARTED**
 

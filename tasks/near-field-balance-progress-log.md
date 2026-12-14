@@ -644,3 +644,191 @@ Checks made by reading:
   and `python3 compare_weight.py`).
 
 **Affects:** none
+
+
+## T4
+
+**Commits:** none for code. Stage `N/stage` (`N` =
+`/p/lustre5/stewartj/Canopy/opt_near-field-balance`) holds `COMMIT`
+`13d890deac37c017181cf8db1719b9e88b2eec0f` (HEAD at staging), an empty `DIRTY`,
+`build_config.txt` `RelWithDebInfo`, profiling ON, level 2, and `MD5`
+`fef663c0a8dd21459e2ae8f1cce30420`. The binary is T3's
+`build-tuolumne/examples/06_maintain_replay/maintain_replay`, built at
+`9ac0492`. Its md5 is the same as T3's staged binary. `git diff 9ac0492..HEAD -- src examples`
+is empty, so `COMMIT` differs from `9ac0492` only outside `src examples`.
+
+**Jobs:** every job used the `N/stage/jobs/` copy for its node count, and its
+first three arguments were `N/stage N/runs/<npNN> <np>`. Every job log is at
+`N/logs/canopy-nfb-replay.<jobid>.log`. Every job ended `### nfb status=0`
+and flux shows COMPLETED.
+
+| Job | Copy | Args after `<np>` | Nodes | Queue | Limit | Queue wait | Run time | Run dir |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `f3qxmkoZxAxo` | `run_nfb_replay.n1.pdebug-15m.flux` | `ex count,near-field a,b` | 1 | `pdebug` | 15m | 0.9 min | 1.6 min | `N/runs/np04` |
+| `f3qxmm5kQLM5` | `run_nfb_replay.n4.pdebug-20m.flux` | `ex,adm count,near-field a,b` | 4 | `pdebug` | 20m | 1.8 min | 2.8 min | `N/runs/np16` |
+| `f3qxmmNctALf` | `run_nfb_replay.n8.pbatch-20m.flux` | `ex count,near-field a,b` | 8 | `pbatch` | 20m | 2.8 min | 1.6 min | `N/runs/np32` |
+| `f3qxmmemrLSb` | `run_nfb_replay.n16.pbatch-30m.flux` | `ex,adm count,near-field a,b` | 16 | `pbatch` | 30m | 39.1 min | 3.2 min | `N/runs/np64` |
+| `f3qxp2BSarsH` | `run_nfb_replay.n4.pdebug-20m.flux` | `ex,adm count,near-field c,d` | 4 | `pdebug` | 20m | 0.9 min | 2.9 min | `N/runs/np16` |
+| `f3qxp2TPh8iT` | `run_nfb_replay.n8.pbatch-20m.flux` | `ex count,near-field c,d` | 8 | `pbatch` | 20m | 0.6 min | 1.7 min | `N/runs/np32` |
+| `f3qy7GocYGZV` | `run_nfb_replay.n16.pbatch-30m.flux` | `ex,adm count,near-field c,d` | 16 | `pbatch` | 30m | 0.7 min | 3.2 min | `N/runs/np64` |
+
+The last three rows are the noise-rule repeats. An interim
+`compare_weight.py` over np 4/16/32 after reps `a,b` marked `ex` np 16
+$E^{*}$ (0.9914) and `ex` np 32 $P$ (0.9620) CLOSE, so np 16 and np 32 were
+repeated while np 64 was still queued. The full run over np 4–64 then printed
+`VERDICT NEEDS-REPEAT 64`, because `ex` np 64 $P$ (0.9727) was CLOSE, so np 64
+was repeated. Every run directory is kept in place for the review.
+
+**Audit (Do step 3), per job:**
+- The provenance block shows `In environment /g/g20/stewartj/spack_envs/tuolumne_trilinos`,
+  Cray clang 20.0.0, `COMMIT` `13d890d…` and an empty `DIRTY`. The binary md5
+  `fef663c0…` equals the stage `MD5`, and `np`/`nodes` are 4/1, 16/4, 32/8 or
+  64/16.
+- Every `### launch` line has `done=1`. The `rc=139` at np ≥ 16 is the known
+  segfault at exit after `REPLAY_DONE` (`Known_issues.md`). np 4 has `rc=0`.
+- Every launch log's `REPLAY_CONFIG` matches its tag in `maintain_policy`
+  (`exact`/`admissible`), `np` and `partition_weight` (`count`/`near-field`).
+- Every `REPLAY_MEDIAN` line in every launch log has `n=12`.
+- No job failed the audit, and none was resubmitted.
+
+**Comparison** (`python3 scripts/tuolumne/near_field_balance/compare_weight.py N/runs/np04 N/runs/np16 N/runs/np32 N/runs/np64 --csv N/results/compare_weight.csv`,
+rc=0, output teed to `N/results/compare_weight.txt`) after every repeat:
+
+```
+== ex np 4
+      weight       reps       E*_s      s(E*)        E_s        S_s          P       s(P)    P_inter    P_ghost          B   repart_s      cpb_s  imbalance
+       count          2     0.7286     0.0024     0.7256     0.5910     1.9868     0.0000     2.0016     1.3043         12     0.0277     0.2091     0.0240
+  near-field          2     0.7908     0.0023     0.7865     0.8595     1.9953     0.0011     2.0100     1.2840         12     0.0594     0.2096     0.0639
+  clause E*_near <= 1.02 E*_count: 0.7908 / 0.7286 = 1.0854 FAIL
+== ex np 16
+      weight       reps       E*_s      s(E*)        E_s        S_s          P       s(P)    P_inter    P_ghost          B   repart_s      cpb_s  imbalance
+       count          4     0.6174     0.0056     0.6146     0.5562     3.7375     0.0052     3.8429     1.2188         12     0.0251     0.1205     0.0815
+  near-field          4     0.6130     0.0047     0.6092     0.7587     3.5387     0.0040     3.6434     1.2088         12     0.0327     0.1205     0.0768
+  clause E*_near <= 1.02 E*_count: 0.6130 / 0.6174 = 0.9928 PASS
+  clause P_near < 1.00 P_count: 3.5387 / 3.7375 = 0.9468 PASS
+== ex np 32
+      weight       reps       E*_s      s(E*)        E_s        S_s          P       s(P)    P_inter    P_ghost          B   repart_s      cpb_s  imbalance
+       count          4     0.5778     0.0076     0.5753     0.5015     5.0209     0.0070     5.3164     1.1901         12     0.0250     0.1060     0.0663
+  near-field          4     0.6316     0.0373     0.6282     0.6879     4.8348     0.0054     5.0989     1.1959         12     0.0667     0.1055     0.0871
+  clause E*_near < 1.00 E*_count: 0.6316 / 0.5778 = 1.0932 FAIL
+  clause P_near < 1.00 P_count: 4.8348 / 5.0209 = 0.9629 PASS
+== ex np 64
+      weight       reps       E*_s      s(E*)        E_s        S_s          P       s(P)    P_inter    P_ghost          B   repart_s      cpb_s  imbalance
+       count          4     0.7089     0.0126     0.7065     0.4949     6.5353     0.0111     7.4629     1.1122         12     0.1174     0.0994     0.0916
+  near-field          4     0.8032     0.0096     0.7997     0.6978     6.3821     0.0035     7.2392     1.1067         12     0.2154     0.0992     0.1079
+  clause E*_near < 1.00 E*_count: 0.8032 / 0.7089 = 1.1329 FAIL
+  clause P_near < 1.00 P_count: 6.3821 / 6.5353 = 0.9766 PASS
+== adm np 16
+      weight       reps       E*_s      s(E*)        E_s        S_s          P       s(P)    P_inter    P_ghost          B   repart_s      cpb_s  imbalance
+       count          4     0.4681     0.0086     0.4644     0.7452     3.1542     0.0075     3.9534     1.1782          0        n/a        n/a     0.0607
+  near-field          4     0.5979     0.0109     0.5912     1.3388     2.9729     0.0055     3.7703     1.1651          2     0.0000     0.0000     0.0988
+  clause E*_near <= 1.02 E*_count: 0.5979 / 0.4681 = 1.2772 FAIL
+  clause B_near <= B_count + 1: 2 vs 0 FAIL
+== adm np 64
+      weight       reps       E*_s      s(E*)        E_s        S_s          P       s(P)    P_inter    P_ghost          B   repart_s      cpb_s  imbalance
+       count          4     0.4652     0.0154     0.4623     0.5830     4.8389     0.0090     8.0004     1.1059          0        n/a        n/a     0.0990
+  near-field          4     1.1260     0.0081     1.1209     1.0232     4.4747     0.0110     7.3949     1.1122          8     0.2500     0.1737     0.1038
+  clause E*_near <= 1.02 E*_count: 1.1260 / 0.4652 = 2.4204 FAIL
+  clause B_near <= B_count + 1: 8 vs 0 FAIL
+void check (count P >= 1.5): ex np16 P=3.7375, ex np32 P=5.0209, ex np64 P=6.5353, adm np16 P=3.1542, adm np64 P=4.8389 ok
+VERDICT REJECT
+```
+
+**Verdict: REJECT** (`VERDICT REJECT`). The void check passes. The `count`
+$P$ values are `ex` np 16 3.7375, np 32 5.0209 and np 64 6.5353, and `adm`
+np 16 3.1542 and np 64 4.8389, all ≥ 1.5. The clauses, with the near/count
+values:
+
+| Clause | near | count | ratio | Result |
+| --- | --- | --- | --- | --- |
+| `ex` np 4 $E^{*}_{\text{near}} \le 1.02\,E^{*}_{\text{count}}$ | 0.7908 | 0.7286 | 1.0854 | FAIL |
+| `ex` np 16 $E^{*}_{\text{near}} \le 1.02\,E^{*}_{\text{count}}$ | 0.6130 | 0.6174 | 0.9928 | PASS |
+| `ex` np 32 $E^{*}_{\text{near}} < E^{*}_{\text{count}}$ | 0.6316 | 0.5778 | 1.0932 | FAIL |
+| `ex` np 64 $E^{*}_{\text{near}} < E^{*}_{\text{count}}$ | 0.8032 | 0.7089 | 1.1329 | FAIL |
+| `ex` np 16 $P_{\text{near}} < P_{\text{count}}$ | 3.5387 | 3.7375 | 0.9468 | PASS |
+| `ex` np 32 $P_{\text{near}} < P_{\text{count}}$ | 4.8348 | 5.0209 | 0.9629 | PASS |
+| `ex` np 64 $P_{\text{near}} < P_{\text{count}}$ | 6.3821 | 6.5353 | 0.9766 | PASS |
+| `adm` np 16 $E^{*}_{\text{near}} \le 1.02\,E^{*}_{\text{count}}$ | 0.5979 | 0.4681 | 1.2772 | FAIL |
+| `adm` np 16 $B_{\text{near}} \le B_{\text{count}} + 1$ | 2 | 0 | — | FAIL |
+| `adm` np 64 $E^{*}_{\text{near}} \le 1.02\,E^{*}_{\text{count}}$ | 1.1260 | 0.4652 | 2.4204 | FAIL |
+| `adm` np 64 $B_{\text{near}} \le B_{\text{count}} + 1$ | 8 | 0 | — | FAIL |
+
+Every $E^{*}$ clause at np 32 and 64 fails, and so does every `adm` clause.
+The near-field weight lowers $P$ by 2–5 % under `ex`, and by 6–8 % under
+`adm`. It never lowers the slowest rank's evaluation wall.
+
+**Risk readings:**
+- **R1/R4.** In every `near-field` arm, $P_{\text{inter}}$ stays far above the
+  work imbalance the partition targeted (`imbalance=`, the max/mean − 1 of
+  pair work). `ex`: 2.01 vs 0.064 (np 4), 3.64 vs 0.077 (np 16), 5.10 vs 0.087
+  (np 32), 7.24 vs 0.108 (np 64). `adm`: 3.77 vs 0.099 (np 16), 7.39 vs 0.104
+  (np 64). $P_{\text{ghost}}$ is 1.10–1.28 in every arm, so `p2p_total`'s
+  imbalance comes from the inter kernel, not ghost communication. R4's
+  signature (high $P_{\text{ghost}}$ with $P_{\text{inter}}$ near 1) is absent.
+  The R1 signature is present, but at every np including np 4, not only at
+  high np. The design's R1 remedy (raise $K$) applies when they disagree only at
+  high np. The disagreement at np 4 suggests that the per-rank inter-kernel time
+  does not track the pair count. That is an inference from these figures; no
+  run tested it.
+- **R2.** `ex` `near` $P$ exceeds `adm` `near` $P$: 3.54 vs 2.97 at np 16 (1.19×)
+  and 6.38 vs 4.47 at np 64 (1.43×). The `count` arms show the same gap,
+  though: 3.74 vs 3.15 (1.18×) and 6.54 vs 4.84 (1.35×). The gap is therefore
+  a property of the policy (tree and lists), not of stale or estimated work.
+  The `adm` arm, whose work is exact after the setup pass, also leaves
+  $P_{\text{inter}}$ at 3.8–7.4 with the work imbalance at about 0.10, so an
+  exact-work traversal would not close it. **Decision (mine):** the R2
+  condition is not taken as met, and no `Optimizations.md` entry is added
+  for it.
+- **R3.** `adm` `near` takes 2 (np 16) and 8 (np 64) `Rebalance` actions,
+  against 0 for `count`. Every one is `reason=RankImbalance`, with
+  `imbalance` 0.096–0.156 (for example `adm_near_np64_a.log`, levels
+  2002–2010). This is R3's drifting-work-metric signature. Each Rebalance
+  costs `repart_s` 0.25 s and `cpb_s` 0.17 s at np 64. That explains most of
+  the `adm` np 64 $E$ (1.12 s vs 0.46 s).
+- **R7.** The $S_{\text{near}}/S_{\text{count}}$ ratios are 1.45 (`ex` np 4),
+  1.36 (`ex` 16), 1.37 (`ex` 32), 1.41 (`ex` 64), 1.80 (`adm` 16) and
+  1.75 (`adm` 64). None exceeds 2, so nothing goes into `Optimizations.md`.
+- The `ex` $E$ cost is mostly the repartition. `repart_s` (near vs count) is
+  0.059 vs 0.028 at np 4, 0.067 vs 0.025 at np 32 and 0.215 vs 0.117 at np 64,
+  while `cpb_s` is unchanged.
+
+**Decisions:**
+- Set by the prompt: do not rebuild. `git diff 9ac0492..HEAD -- src examples`
+  is empty, so T3's binary was staged.
+- Set by the prompt: stage into `N/stage/` although `N/stage/jobs/` exists.
+  `stage_nfb.sh` adds only `bin/` and the four record files, and `jobs/` was
+  not touched.
+- Each `N/stage/jobs/` copy was re-diffed against the committed
+  `run_nfb_replay.flux` before submission. The n1 copy is identical, and the
+  n4, n8 and n16 copies differ only in their `--nodes`, `-q` and
+  `--time-limit` lines (output identical to `## T3`, Step 3). Each copy passes
+  `bash -n`.
+- The np 16 and np 32 `c,d` repeats were submitted from the interim
+  comparison, before the np 64 job had started. Their CLOSE clauses come from
+  their own np's reps, so the np 64 result could not change the need for
+  them.
+- The loop's guard refused a `mkdir -p $N/results` written with the shell
+  variable. The same directory written as a literal absolute path was
+  allowed.
+- The exit segfaults (`rc=139`) left 1536 untracked `tuolumne*-maintain_replay-*.core`
+  files (24 MB) in the clone's root, the jobs' working directory. They are
+  not committed. The repository root is outside this session's writable
+  paths, so they are left for the user to delete.
+- Cosmetic design-doc corrections in T4 **Do**: step 1 names
+  `9ac0492` and `bash scripts/tuolumne/near_field_balance/stage_nfb.sh`, and
+  step 4 names `python3 scripts/tuolumne/near_field_balance/compare_weight.py`.
+
+**Affects:** T5. The verdict is **REJECT**, so T5's **REJECT** branch of
+**Fill in** applies:
+- the note;
+- a `git revert` of every `[NFB-T1]`, `[NFB-T2]` and `[NFB-T3]` commit, newest
+  first;
+- the `Optimizations.md` entry "Balance near-field P2P work across ranks", with
+  these figures and job IDs:
+  - `ex` np 32 $E^{*}$ 0.6316/0.5778 = 1.0932, np 64 0.8032/0.7089 = 1.1329;
+  - $P$ 0.9629 and 0.9766;
+  - jobs `f3qxmmNctALf`, `f3qxp2TPh8iT`, `f3qxmmemrLSb` and `f3qy7GocYGZV`.
+
+The table points to neither R2 nor R4 as the cause. It points to a P2P
+inter-kernel time that does not follow pair work (the R1 signature at every
+np) and to R3's extra `RankImbalance` Rebalances under `adm`. Name those.
