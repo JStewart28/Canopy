@@ -126,9 +126,21 @@ written once. `repartition` gains the matching four-argument overload.
 `partition()` (the initial, non-adaptive partition) has no work overload:
 there is no plan for its tree.
 
+Under `NearFieldWork` an adaptive call checks its result. Started from a
+particle-count partition far from work balance, `ParMETIS_V3_AdaptiveRepart`
+can miss its own `ubvec` on constraint 0 where `ParMETIS_V3_PartKway` meets
+it: in T1's fixture at np 6 it returns 1.152 where PartKway returns 1.027
+(progress log, T1). So after `AdaptiveRepart` every rank gathers the scaled
+constraint-0 weights (one `MPI_Allgatherv` of `n_local` `long long`, outside
+the profiling guard) and computes constraint 0's max/mean from the gathered
+parts. When that exceeds `1 + imbalance_tolerance`, every rank reruns
+`PartKway` on the same graph and communicator, and the result with the lower
+constraint-0 max/mean is kept. The data are replicated, so every rank takes
+the same branch. `ParticleCount` never takes this path.
+
 A `leaf_work` whose size is not `cells.size()` throws `std::invalid_argument`
 on every rank: the local mismatch flag joins the existing vertex-count
-`MPI_Allreduce` (`:496-503`), which becomes a three-element `MPI_MAX`, so no
+`MPI_Allreduce` (`:494-501`), which becomes a three-element `MPI_MAX`, so no
 rank throws while another waits in a collective. At np 1 the check is local
 (the np 1 path returns before that collective, `:487-492`).
 
@@ -164,9 +176,11 @@ rank throws while another waits in a collective. At np 1 the check is local
 
 ### Diagnostics
 
-The profiling-build `[Canopy diag] partition` line (`:691-783`) gains
+The profiling-build `[Canopy diag] partition` line (`:692-779`) gains
 `weight=count|near_field`, `fallback_leaves=<n>` (supplied occupied leaves
-that took $n_t \rho$, global) and reports constraint 0's max/mean from the
+that took $n_t \rho$, global), `c0_adaptive=` and `c0_kway=` (the
+`NearFieldWork` check's constraint-0 max/mean, −1 when not run), `method=AdaptiveRepart->PartKway`
+when the rerun is kept, and reports constraint 0's max/mean from the
 weights ParMETIS saw. Rank 0 does not hold the other ranks' weights, so under
 `#if defined( CANOPY_ENABLE_PROFILING )` every rank (outside the rank-0 branch)
 contributes its local constraint-0 weights to one `MPI_Allgatherv` laid out
@@ -374,13 +388,13 @@ Rules (Conventions repeats them as checkable rows):
 | Builds: one `make -j 32` per build naming exactly the task's Build budget targets; never a bare `make`. | Build time; `CLAUDE.md` "Builds". | the `make` lines in the log section |
 | A reviewing session recompiles nothing when `git diff <impl commit>..HEAD -- src tests examples CMakeLists.txt cmake` is empty; it reuses the binaries and job outputs on the log's `**Commits:**`/`**Jobs:**` lines. | Compiling is the bottleneck; an unchanged tree rebuilds identical binaries. | the review section quotes the diff's output |
 | Tests through `scripts/tuolumne/run_ctest_near_field_balance.flux <tag> '<StemA\|StemB>' <serial\|both>`: anchored regexes `^Canopy_Test_(<stems>)_MPI_SERIAL_np_[1-6]$`, and with `both` also `^Canopy_Test_(<stems>)_MPI_HIP_np_[1-4]$` under the HIP environment of `systems/tuolumne/claude.md` §4. | `CLAUDE.md` "Tests"; flux refuses HIP np 5–6. | the script's provenance block in the job log |
-| `ParticleCount` is bit-for-bit the current partition: the two-argument `partition_cells` and three-argument `repartition` produce the same owner map as before (the `owner_map_hash` in the diag line). | Canopy's default and every existing caller must not change. | T1's existing `TreePartitioner` tests pass; `git diff` of the graph/ParMETIS section shows only the `vwgt[l * ncon]` line and the size-check flag |
+| `ParticleCount` is bit-for-bit the current partition: the two-argument `partition_cells` and three-argument `repartition` produce the same owner map as before (the `owner_map_hash` in the diag line). | Canopy's default and every existing caller must not change. | T1's existing `TreePartitioner` tests pass; `git diff` of the graph section shows only the `vwgt[l * ncon]` line and the size-check flag; the ParMETIS section moves the solve into a `solve( use_adaptive )` lambda with the same calls, arguments and collectives in the same order for `ParticleCount`, and adds the `NearFieldWork` check (Approach, "Weights") |
 | One implementation: both `partition_cells` overloads and both `repartition` overloads call private `_partition_cells(cells, adaptive, const std::vector<std::int64_t>*)`. No `…WithWork`/`…Weighted` names. | Overload, do not near-duplicate. | `grep -nE 'partition_cells_?[A-Z]\|WithWork\|Weighted' src/` empty |
 | `PartitionWeight` is an `enum class`; no `bool` selects the weight. | Type tags over bare flags. | by reading |
 | `leaf_work` is `std::vector<std::int64_t>` indexed like `TreeBuilder::cells()`, `r_t` for listed leaves, −1 otherwise; documented on `p2p_leaf_work` and on the overloads with its unit (particle pairs per evaluation, unscaled). | Units and conventions on declarations. | by reading |
 | Constraint-0 weights are scaled to `K = 2^26` with `std::llround`, floor 1 for an occupied leaf; raw sums are `long long`/`std::int64_t`; no raw `r_t` reaches `idx_t`. | `idx_t` is 32-bit. | `grep -n 'idx_t' ` in the diff shows no assignment from an unscaled work value |
 | Fail loudly: `p2p_leaf_work` on an invalid plan throws `std::logic_error`; a `leaf_work` of the wrong size throws `std::invalid_argument` on every rank after the shared `MPI_Allreduce`; `maintain_replay --partition-weight <other>` prints `maintain_replay: --partition-weight: unknown value '<v>' (count\|near-field)` on rank 0's stderr and exits 1 before `REPLAY_CONFIG`. | A lenient path gives a plausible wrong partition or a mislabelled run. | T1's failure-direction tests; T3's bogus launch |
-| Every rank calls every collective in the same order: the two weight `MPI_Allreduce`s run on every rank whenever `leaf_work` is given at np > 1, before the `MPI_Comm_split`; the diag `MPI_Allgatherv` runs on every rank under the compile-time `CANOPY_ENABLE_PROFILING` guard, outside the `_rank == 0` branch; `_rank_imbalance`'s `MPI_Allgather` runs on every rank. No collective sits behind a rank-dependent branch or a throw only some ranks reach. | Deadlocks appear only at rank counts the tests may not use. | by reading; T1/T2 pass at np 1–6 |
+| Every rank calls every collective in the same order: the two weight `MPI_Allreduce`s run on every rank whenever `leaf_work` is given at np > 1, before the `MPI_Comm_split`; under `NearFieldWork` after `AdaptiveRepart`, the weight `MPI_Allgatherv` and any `PartKway` rerun run on every rank, decided from replicated data; the diag `MPI_Allgatherv` (skipped when the check already gathered the weights, a condition identical on every rank) runs on every rank under the compile-time `CANOPY_ENABLE_PROFILING` guard, outside the `_rank == 0` branch; `_rank_imbalance`'s `MPI_Allgather` runs on every rank. No collective sits behind a rank-dependent branch or a throw only some ranks reach. | Deadlocks appear only at rank counts the tests may not use. | by reading; T1/T2 pass at np 1–6 |
 | Library code takes `_comm`; no `MPI_COMM_WORLD` in `src/`. No `#ifdef KOKKOS_ENABLE_*` in `src/`. | Toolchain rules. | `git diff origin/develop -- src \| grep -nE 'MPI_COMM_WORLD\|KOKKOS_ENABLE_'` empty |
 | No Kokkos kernel or View is added by T1. T2 adds none either: it reorders existing calls. Any View touched keeps its label and memory space; host reads of device data follow a fence (the existing `Kokkos::fence( "_finish_topology_change: pre-setup" )` pattern). | No allocation in hot paths; fence before the host reads. | `git diff origin/develop -- src \| grep -n 'View<\|parallel_'` empty |
 | New tests are added to existing stems (`tests/tstCommunicationPlan.hpp`, `tests/tstMultiSolve.hpp`) and so carry their labels (`unit`, `regression`) and run at every rank in `Canopy_TEST_MPI_RANKS`; no new stem, no CMake change. | Registration at the right ranks and tier; no extra targets. | `git diff origin/develop -- tests/CMakeLists.txt` empty |
@@ -426,12 +440,12 @@ Rules (Conventions repeats them as checkable rows):
   gathers parts with one `MPI_Allgatherv` (`:671-679`). At np 1 it returns
   before any collective (`:487-492`).
 - `partition()` and `repartition()` are its only callers (`:1115-1125`,
-  `:1150-1165`). The Solver calls `partition()` in `_full_setup` (`:966-970`)
+  `:1152-1165`). The Solver calls `partition()` in `_full_setup` (`:966-970`)
   and `repartition()` only in `_finish_topology_change` (`:1048-1050`), which
   `rebalance()` (`:565-588`) and both `auto_maintain` policies' Rebalance
   paths reach. `tests/tstTreePartitioner.hpp` calls `partition`, `repartition`
   and `vote_internal_owners` directly.
-- The profiling diag block (`:691-783`) contains an `H2 SCRATCH` block
+- The profiling diag block (`:692-779`) contains an `H2 SCRATCH` block
   (`:757-766`) that prints a `[H2SCR]` line to stderr.
 - `CommunicationPlan::p2p_plan().neighbor_lists` maps each owned leaf key to
   its P2P neighbour keys, itself included (`src/Canopy_CommunicationPlan.hpp:118-136`).
@@ -515,8 +529,9 @@ Shared definitions:
 
 **Fill in:**
 
-- `build-tuolumne/` in the clone, which exists on `opt/near-field-balance`
-  off `develop` (spack environment per `systems/tuolumne/claude.md` §1).
+- `build-tuolumne/` in the clone (branch `opt/near-field-balance` off
+  `develop`), which **Do** step 1 creates and configures (spack environment
+  per `systems/tuolumne/claude.md` §1).
 - `scripts/tuolumne/run_ctest_near_field_balance.flux`: copied from
   `scripts/tuolumne/run_ctest_optimizations1.flux`; `CANOPY_SRC` = the clone,
   `--output` and log names `nfb`; third argument `serial|both` (`serial` skips
@@ -529,8 +544,10 @@ Shared definitions:
   - the public `partition_cells(cells, adaptive, leaf_work)` overload and the
     private `_partition_cells` holding today's body (`:413-689`), with the
     weights of Approach, "Weights", replacing `:601`;
-  - the size check folded into `n_minmax` (`:496-503`);
-  - the four-argument `repartition` overload (beside `:1150-1165`);
+  - the size check folded into `n_minmax` (`:494-501`);
+  - the `NearFieldWork` AdaptiveRepart check and PartKway rerun of
+    Approach, "Weights";
+  - the four-argument `repartition` overload (beside `:1152-1165`);
   - the diag additions of Approach, "Diagnostics".
 - `tests/tstCommunicationPlan.hpp`: tests `p2pLeafWork` and
   `nearFieldWorkBalance` (below), registered as `TEST( CommunicationPlan, … )`
@@ -541,7 +558,7 @@ Shared definitions:
 **Removes:** the `H2 SCRATCH` block (`src/Canopy_TreePartitioner.hpp:757-766`)
 and its `[H2SCR]` output.
 
-**Reference:** `src/Canopy_TreePartitioner.hpp:413-783`;
+**Reference:** `src/Canopy_TreePartitioner.hpp:413-782` (diag block `:692-779`);
 `src/Canopy_CommunicationPlan.hpp:118-136`, `:706-731`, `:1355-1386`,
 `:1559`; `tests/tstTreePartitioner.hpp:893-964` (balance-measurement pattern,
 fixture guards), `:46-75` (clustered fixture);

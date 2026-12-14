@@ -44,4 +44,132 @@ departed from the task's stated **Do** steps, and why — a task marked `**DONE*
 that was done differently than it was written is the quietest way for a design
 to stop describing the code.
 
-(No entries yet.)
+## T1
+
+**Commits:** `77e0061` (gate script), `96cfa46` (`p2p_leaf_work`, weights,
+diag), `bb89405` (tests), `e4933ce` (gate script jobid fix), `1d21387`
+(granularity diagnostics in the test), `095e77c` (PartKway rerun); the last
+implementing commit is `095e77c`.
+
+**Jobs:**
+
+- `f3qwnVuBHpZ5`: this is the exit-criterion run. Script
+  `scripts/tuolumne/run_ctest_near_field_balance.flux t1 'CommunicationPlan|TreePartitioner' serial`
+  at HEAD `095e77c`. Job log
+  `build-tuolumne/canopy-ctest-nfb.f3qwnVuBHpZ5.log`, LastTest
+  `build-tuolumne/ctest-nfb-t1-serial.f3qwnVuBHpZ5.LastTest.log`. Binaries:
+  `build-tuolumne/tests/Canopy_Test_CommunicationPlan_MPI_SERIAL` md5
+  `65c908ab761ccfd82183beab05cf633d`, and
+  `build-tuolumne/tests/Canopy_Test_TreePartitioner_MPI_SERIAL` md5
+  `7bce970b9b0edf402546cf8f5c3548b7`. Direction: pass. All 12 entries
+  (both stems, SERIAL np 1–6) pass, with `rc_serial=0 rc_hip=skipped`.
+  `p2pLeafWork` and `nearFieldWorkBalance` show `[ OK ]` on all 21 rank
+  instances. The latter includes the failure direction: a `leaf_work` one
+  entry short throws `std::invalid_argument` on every rank at np 1–6, and
+  the following `MPI_Barrier` returns. `p2pLeafWork` also covers the
+  `std::logic_error` on an unbuilt plan.
+- `f3qwEEJB4NGo` (HEAD `bb89405`): failed at np 6 only. Its `near` was
+  1.1521 > 1.10, so R5 fired. Logs are
+  `build-tuolumne/canopy-ctest-nfb.f3qwEEJB4NGo.log` and
+  `build-tuolumne/ctest-nfb-t1-serial.f3qwEEJB4NGo.LastTest.log`. The same
+  file was also written as `...nojob.LastTest.log`; see the jobid fix below.
+- `f3qwQoG1qukK` (HEAD `1d21387`): the diagnosis run. It failed the same
+  way, with granularity numbers below.
+
+Builds: `make -j 32 Canopy_Test_CommunicationPlan_MPI_SERIAL Canopy_Test_TreePartitioner_MPI_SERIAL`
+(`build-tuolumne/build-t1.log`). Rebuilds:
+`build-t1-diag.log` (CommunicationPlan only, a test-only change) and
+`build-t1-kway.log` (both targets). None of the build logs has a warning.
+
+**Decisions** (from the prompt, not reopened):
+
+- `owner_map_agrees_across_ranks` is a local copy in
+  `tests/tstCommunicationPlan.hpp` (namespace `LeafWorkTest`). Including
+  `tstTreePartitioner.hpp` would register its `TEST`s twice.
+- `nearFieldWorkBalance` measures a partition's work imbalance this way:
+  each rank sums the non-negative `p2p_leaf_work( builder.cells() )` under
+  the plan built for that partition, then one `MPI_Allgather` gives
+  max/mean.
+- The fixture is `generate_test_particles` (30 % Gaussian cluster). No
+  `.clang-tidy` exists, so there is no clang-tidy step.
+
+**Decisions taken in this session:**
+
+- `nearFieldWorkBalance` fixture: 48,000 particles in total, split over the
+  ranks, with ncrit 32, max_depth 10, tolerance 0.1,
+  `set_near_softening( 0.01, 4.0 )` and `imbalance_tolerance` 0.05.
+  **`replication_depth` = `max_depth`**, so every vertex is a leaf and
+  `B = 0`. With bands, the cluster's deep cells form their own band, which
+  forces an even split of the cluster under either weight. The
+  `ParticleCount` work imbalance then stays near 1, under the fixture
+  guard's 1.20. Guard values, with min leaves/rank in parentheses: np 2
+  1.3636 (1890), np 3 1.7618 (1176), np 4 1.5717 (941), np 5 1.8267 (734),
+  np 6 2.1861 (600).
+- `p2pLeafWork` uses 4,000 particles per rank, ncrit 32, max_depth 10 and
+  replication depth 2. The rebuilt tree uses 60 % of each rank's local
+  particles. The test asserts that at least one listed neighbour vanishes
+  globally, so the "missing contributes 0" path is exercised.
+- `repartition` gains a private `_repartition( …, const std::vector<std::int64_t>* )`
+  beside `_partition_cells`, so the two public `repartition` overloads share
+  one body. This is the same pattern as `partition_cells`, and both public
+  overloads are inline in the class. No public signature exists beyond the
+  design's.
+- The `[nfb-fixture]` and `[nfb-diag]` lines stay in the test as
+  diagnostics. They print the heaviest leaf's share, the LPT bound,
+  PartKway's imbalance, and the near imbalance from the owner map as a
+  cross-check of the per-plan measurement.
+- The diag line's constraint-0 `imbalance` field now comes from the gathered
+  weights ParMETIS saw. Under `ParticleCount` these are the same
+  `global_count` values as before.
+
+**Bugs found by running:**
+
+- **R5 fired, and the cause was AdaptiveRepart, not granularity.** In job
+  `f3qwEEJB4NGo`, `near` at np 6 was 1.1521. The diagnosis job showed the
+  heaviest leaf is at most 1.52 % of the mean rank work, and the LPT bound
+  is 1.0000 at every np. `PartKway` on the same fully known work gives
+  1.027–1.030. `AdaptiveRepart` (itr 100), started from the particle-count
+  partition, missed its own `ubvec` 1.05: 1.0689 at np 2 and 1.1521 at
+  np 6. The user chose option A, now in the design under Approach,
+  "Weights", in Conventions and in T1's **Fill in**. Under `NearFieldWork`,
+  after `AdaptiveRepart`, every rank gathers the scaled constraint-0
+  weights. If max/mean exceeds `1 + imbalance_tolerance`, it reruns
+  `PartKway` and keeps the lower-imbalance result. The ParMETIS solve moved
+  into a `solve( use_adaptive )` lambda. `ParticleCount` makes the same
+  ParMETIS call, `pm_failed` Allreduce and parts `Allgatherv` in the same
+  order; `MPI_Comm_free( &pm_comm )` moved after the gather. The existing
+  `TreePartitioner` tests pass at np 1–6.
+- The gate script's `JOBID=${FLUX_JOB_ID:-nojob}` gave `nojob` inside
+  `flux batch`, so `LastTest.log` was copied as `...nojob...`. Fixed in
+  `e4933ce`: it now falls back to `flux getattr jobid`, converted to f58.
+
+**`[nfb]` numbers (job `f3qwnVuBHpZ5`), work max/mean:**
+
+| np | count | near | path taken (diag line) | fallback |
+| --- | --- | --- | --- | --- |
+| 2 | 1.3636 | 1.0283 | AdaptiveRepart 1.0689 → PartKway 1.0283 kept | 0 |
+| 3 | 1.7618 | 1.0498 | AdaptiveRepart | 0 |
+| 4 | 1.5717 | 1.0494 | AdaptiveRepart | 0 |
+| 5 | 1.8267 | 1.0499 | AdaptiveRepart | 0 |
+| 6 | 2.1861 | 1.0300 | AdaptiveRepart 1.1521 → PartKway 1.0300 kept | 0 |
+
+**Design-doc corrections (cosmetic):** the vertex-count `MPI_Allreduce` was
+re-cited `:494-501`, the diag block `:692-779` and `repartition` `:1152-1165`.
+T1's **Fill in** now says **Do** step 1 creates `build-tuolumne/`.
+
+**Optimization noted:** the PartKway rerun costs one extra ParMETIS solve
+plus migration away from the current owners. It happens whenever
+AdaptiveRepart misses the tolerance, which T2's first work repartition
+after a `ParticleCount` setup is likely to do. It is recorded in
+`Optimizations.md`.
+
+**Affects:**
+
+- T2: T2 cites line numbers in `src/Canopy_TreePartitioner.hpp`, which have
+  shifted. `repartition` is now an inline overload pair in the class
+  calling `_repartition`. T2's first `NearFieldWork` repartition in
+  `_full_setup` may take the PartKway rerun, so it migrates more than an
+  adaptive step would. That cost belongs in R7's `S`.
+- T3/T4: `[Canopy diag] partition` carries `c0_adaptive`/`c0_kway` and a
+  `method=AdaptiveRepart->PartKway` value, but replay runs print no diag
+  lines.

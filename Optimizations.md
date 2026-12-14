@@ -42,3 +42,13 @@
   remove the allocations, provided no reader relies on each rebuild handing
   out new Views (the design keeps them fresh per rebuild, `tasks/optimizations1.md`,
   Conventions). Observed in V1 (progress log `## V1`).
+
+## Near-field balance (`tasks/near-field-balance.md`)
+
+- **Avoid the second ParMETIS solve under `NearFieldWork`.** When
+  `AdaptiveRepart` misses `ubvec` on constraint 0, `_partition_cells`
+  (`src/Canopy_TreePartitioner.hpp`) reruns `PartKway`. That costs a second
+  solve and a migration away from the current owners. A lower `itr`, or a
+  start that is already work-weighted, might let `AdaptiveRepart` meet the
+  tolerance by itself. In T1's fixture it missed at np 2 (1.069) and np 6
+  (1.152). Observed in T1 (progress log `## T1`).
