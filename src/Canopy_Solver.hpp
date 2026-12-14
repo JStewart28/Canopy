@@ -26,16 +26,13 @@
 
 #include <mpi.h>
 
-#include <algorithm>
 #include <cmath>
 #include <cstddef>
-#include <cstdint>
 #include <cstdio>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
-#include <vector>
 
 namespace Canopy
 {
@@ -199,26 +196,14 @@ struct FmmConfig
     double max_leaf_occupancy_factor = 2.0;
 
     // AdmissibleTopology: a kept tree is rebalanced once, after particles
-    // are redistributed to the current owners, the rank imbalance of the
-    // active partition_weight exceeds this: max over ranks of (local
-    // particle count / mean) - 1 under ParticleCount, of (local near-field
-    // pair work / mean) - 1 under NearFieldWork. Dimensionless, >= 0.
+    // are redistributed to the current owners, max over ranks of (local
+    // particle count / mean) - 1 exceeds this. Dimensionless, >= 0.
     double rebalance_imbalance_tolerance = 0.10;
 
     // Which pairs naming an empty leaf the communication plan keeps; see
     // EmptyLeafPairs. NearOccupied drops every pair that names an empty leaf
     // touching no occupied leaf, and requires complete_octants.
     EmptyLeafPairs empty_leaf_pairs = EmptyLeafPairs::All;
-
-    // ParMETIS constraint 0 of a leaf at every repartition; see
-    // PartitionWeight. ParticleCount: its particle count. NearFieldWork: its
-    // P2P pair work from the communication plan in force
-    // (CommunicationPlan::p2p_leaf_work), an estimate for leaves that plan
-    // does not list. setup() and rebuild() partition by particle count and,
-    // under NearFieldWork on more than one rank, then run one work
-    // repartition, migration and plan build. Also selects the rank
-    // imbalance that rebalance_imbalance_tolerance bounds.
-    PartitionWeight partition_weight = PartitionWeight::ParticleCount;
 };
 
 // ============================================================================
@@ -311,10 +296,7 @@ class Solver
         long long strays = -1;
         // Largest leaf global particle count in the final tree.
         int max_leaf_count = 0;
-        // Rank imbalance of the active partition_weight after the call: max
-        // over ranks of (local particle count / mean) - 1 under
-        // ParticleCount, of (owned leaves' P2P pair work / mean) - 1 under
-        // NearFieldWork.
+        // max over ranks of (local particle count / mean) - 1, after the call.
         double rank_imbalance = 0.0;
         int num_cells = 0;
         int num_leaves = 0;
@@ -366,7 +348,6 @@ class Solver
         , _maintain_policy( cfg.maintain_policy )
         , _max_leaf_occupancy_factor( cfg.max_leaf_occupancy_factor )
         , _rebalance_imbalance_tolerance( cfg.rebalance_imbalance_tolerance )
-        , _partition_weight( cfg.partition_weight )
     {
         // Without complete octants a kept tree strays on about the first
         // evaluation, and the policy would silently rebalance every time.
@@ -639,10 +620,9 @@ class Solver
     //     max_leaf_occupancy_factor * ncrit → Rebalance (LeafOccupancy), or
     //     an occupied leaf outside the communication plan's live set
     //     → Rebalance (OutsideLiveSet);
-    //   - redistribute to the current owners and rebin again; a rank
-    //     imbalance of the active partition_weight (particle count, or
-    //     near-field pair work) above rebalance_imbalance_tolerance
-    //     → Rebalance (RankImbalance);
+    //   - redistribute to the current owners and rebin again; a per-rank
+    //     imbalance above rebalance_imbalance_tolerance → Rebalance
+    //     (RankImbalance);
     //   - otherwise → Migrate: sort by leaf and the sweep setups, with the
     //     communication plan and the device interaction list kept.
     //   A Rebalance here is a fresh build() followed by the same path as
@@ -833,43 +813,16 @@ class Solver
         return ( n_new - matched ) + ( n_old - matched );
     }
 
-    // Rank imbalance of the active partition_weight. ParticleCount: max over
-    // ranks of (local particle count / mean) - 1, the global count being the
-    // sum of the leaves' global_count; one MPI_Allreduce. NearFieldWork: max
-    // over ranks of (local work / mean) - 1, the local work being the sum of
-    // the non-negative p2p_leaf_work entries (the owned leaves of the plan in
-    // force, at the current counts); one MPI_Allgather. 0 when the global
-    // total is 0. Collective.
+    // max over ranks of (local particle count / mean) - 1, the global count
+    // being the sum of the leaves' global_count. Collective: one
+    // MPI_Allreduce of the local particle count.
     double _rank_imbalance() const
     {
-        int nprocs = 1;
-        if ( _partition_weight == PartitionWeight::NearFieldWork )
-        {
-            long long local = 0;
-            for ( const std::int64_t w :
-                  _comm_plan.p2p_leaf_work( _builder.cells() ) )
-                if ( w > 0 )
-                    local += w;
-            MPI_Comm_size( _comm, &nprocs );
-            std::vector<long long> all( nprocs, 0 );
-            MPI_Allgather( &local, 1, MPI_LONG_LONG, all.data(), 1,
-                           MPI_LONG_LONG, _comm );
-            long long max_w = 0;
-            long long sum_w = 0;
-            for ( const long long w : all )
-            {
-                max_w = std::max( max_w, w );
-                sum_w += w;
-            }
-            return sum_w > 0 ? static_cast<double>( max_w ) * nprocs /
-                                       static_cast<double>( sum_w ) -
-                                   1.0
-                             : 0.0;
-        }
         long long n_global = 0;
         for ( const auto& c : _builder.cells() )
             if ( c.is_leaf )
                 n_global += c.global_count;
+        int nprocs = 1;
         MPI_Comm_size( _comm, &nprocs );
         int max_local = 0;
         MPI_Allreduce( &_num_local, &max_local, 1, MPI_INT, MPI_MAX, _comm );
@@ -880,7 +833,7 @@ class Solver
     }
 
     // Fill _report from the current tree, communication plan and particle
-    // counts. Collective: _rank_imbalance's one collective.
+    // counts. Collective: one MPI_Allreduce of the local particle count.
     void _fill_report( MaintenanceAction action,
                        typename MaintenanceReport::Reason reason,
                        long long keys_changed, long long strays = -1,
@@ -1044,11 +997,11 @@ class Solver
             // phantom-send M2M plan and an MPI_ERR_TRUNCATE later in the
             // upward sweep.
             //
-            // This refresh does not re-partition: cells of step 2's tree
-            // keep their partitioned owners; a leaf that wasn't in it is
-            // voted on by local particle keys, and an internal cell that
-            // wasn't by the vote rule. Setup re-partitions only in step 6b
-            // (NearFieldWork, more than one rank).
+            // We DO NOT re-partition here: a second partition can emit a
+            // different assignment, triggering a second multi-GB particle
+            // migration. Cells of step 2's tree keep their partitioned
+            // owners; a leaf that wasn't in it is voted on by local particle
+            // keys, and an internal cell that wasn't by the vote rule.
             {
                 CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_PARTITION );
                 _partitioner.refresh_ownership_for_current_tree(
@@ -1072,51 +1025,6 @@ class Solver
             // interaction list must be rebuilt on the next solve.
             _downward.invalidate_interaction_list();
 
-            // Step 6b: under NearFieldWork on more than one rank, one work
-            // repartition from the plan just built, which describes this
-            // tree. Step 2 cannot weight by work: there is no plan for its
-            // tree, and on rebuild() the plan in force belongs to another
-            // root box. The cost is a second partition, migration and plan
-            // build per setup()/rebuild(); without it a kept tree
-            // (AdmissibleTopology) stays balanced by particle count until its
-            // first topology change. The rank count is the same on every
-            // rank, so every rank takes the same branch.
-            int nprocs = 1;
-            MPI_Comm_size( _comm, &nprocs );
-            if ( _partition_weight == PartitionWeight::NearFieldWork &&
-                 nprocs > 1 )
-            {
-                {
-                    CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_PARTITION );
-                    _partitioner.repartition(
-                        _builder, particles, _num_local,
-                        _comm_plan.p2p_leaf_work( _builder.cells() ) );
-                }
-                _num_local = _partitioner.num_local_particles();
-                {
-                    CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_BUILDER_BUILD );
-                    _rekey_migrated<PositionIdx>( particles );
-                }
-                {
-                    CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_SORT_BY_LEAF );
-                    _partitioner.sort_particles_by_leaf( _builder, particles );
-                }
-                {
-                    CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_PARTITION );
-                    _partitioner.refresh_ownership_for_current_tree(
-                        _builder, particles );
-                }
-                {
-                    CANOPY_SCOPED_TIMER(
-                        Canopy::Profiling::TIMER_COMM_PLAN_BUILD );
-                    _comm_plan.build( _builder.cells(),
-                                      _partitioner.ownership(),
-                                      _partitioner.cell_owner_map(),
-                                      _replication_depth );
-                }
-                _downward.invalidate_interaction_list();
-            }
-
             // Step 7: setup sweeps and P2P (not individually timed)
             _upward.setup( _builder.cells(), _partitioner.cell_owner_map(),
                            _builder.particle_keys(), _num_local );
@@ -1138,15 +1046,8 @@ class Solver
     template <int PositionIdx, class AoSoA>
     void _finish_topology_change( AoSoA& particles )
     {
-        // Under NearFieldWork the plan in force is the previous tree's; its
-        // neighbour lists give the surviving leaves' work (p2p_leaf_work).
         { CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_REPARTITION );
-          if ( _partition_weight == PartitionWeight::NearFieldWork )
-              _partitioner.repartition(
-                  _builder, particles, _num_local,
-                  _comm_plan.p2p_leaf_work( _builder.cells() ) );
-          else
-              _partitioner.repartition( _builder, particles, _num_local ); }
+          _partitioner.repartition( _builder, particles, _num_local ); }
         _num_local = _partitioner.num_local_particles();
 
         { CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_BUILDER_BUILD );
@@ -1325,9 +1226,6 @@ class Solver
     MaintainPolicy _maintain_policy;
     double _max_leaf_occupancy_factor;
     double _rebalance_imbalance_tolerance;
-    // Constraint 0 of every repartition and the measure of _rank_imbalance;
-    // FmmConfig::partition_weight.
-    PartitionWeight _partition_weight;
     // Fraction of the mean inter-particle spacing used as the auto-softening
     // length. 0.1 is a standard collisionless-N-body choice and matches the
     // smallest softening empirically observed to keep the clustering test
