@@ -1073,11 +1073,23 @@ class Solver
         {
             CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_MAINT_SWEEP_SETUP );
             Kokkos::fence( "_finish_topology_change: pre-setup" );
-            _upward.setup( _builder.cells(), _partitioner.cell_owner_map(),
-                           _builder.particle_keys(), _num_local );
-            _push_root_half_width();
-            _downward.setup( _upward, _num_local, TopologyChange::Changed );
-            _p2p.setup( _builder, _partitioner, _comm_plan );
+            {
+                CANOPY_SCOPED_TIMER_DETAILED(
+                    Canopy::Profiling::TIMER_MAINT_UP_SETUP );
+                _upward.setup( _builder.cells(), _partitioner.cell_owner_map(),
+                               _builder.particle_keys(), _num_local );
+                _push_root_half_width();
+            }
+            {
+                CANOPY_SCOPED_TIMER_DETAILED(
+                    Canopy::Profiling::TIMER_MAINT_DN_SETUP );
+                _downward.setup( _upward, _num_local, TopologyChange::Changed );
+            }
+            {
+                CANOPY_SCOPED_TIMER_DETAILED(
+                    Canopy::Profiling::TIMER_MAINT_P2P_SETUP );
+                _p2p.setup( _builder, _partitioner, _comm_plan );
+            }
         }
         CANOPY_PRINT_COMMPLAN_TIMERS( _comm );
     }

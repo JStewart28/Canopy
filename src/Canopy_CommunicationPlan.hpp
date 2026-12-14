@@ -1521,26 +1521,37 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::finalize_m2l_plan_indexed(
     _m2l_plan.sends.clear();
     _m2l_plan.receives.clear();
 
-    std::vector<int> offsets, payload;
-    impl::for_each_target_group(
-        _m2l_emits, static_cast<int>( cells.size() ), offsets, payload,
-        [&]( int t, const int* first, const int* last )
-        {
-            auto& list = _m2l_plan.interaction_lists[cells[t].key];
-            list.reserve( list.size() + ( last - first ) );
-            for ( const int* s = first; s != last; ++s )
-                list.push_back( { cells[*s].key, *s } );
-        } );
-    sort_interaction_lists();
-
-    impl::sort_unique( _m2l_recv_buf );
-    impl::sort_unique( _m2l_send_buf );
-    _m2l_plan.receives.reserve( _m2l_recv_buf.size() );
-    for ( const auto& [key, from_rank] : _m2l_recv_buf )
-        _m2l_plan.receives.push_back( { key, from_rank } );
-    _m2l_plan.sends.reserve( _m2l_send_buf.size() );
-    for ( const auto& [key, to_rank] : _m2l_send_buf )
-        _m2l_plan.sends.push_back( { key, to_rank } );
+    {
+        CANOPY_SCOPED_TIMER_DETAILED(
+            Canopy::Profiling::TIMER_COMMPLAN_M2L_GROUP );
+        std::vector<int> offsets, payload;
+        impl::for_each_target_group(
+            _m2l_emits, static_cast<int>( cells.size() ), offsets, payload,
+            [&]( int t, const int* first, const int* last )
+            {
+                auto& list = _m2l_plan.interaction_lists[cells[t].key];
+                list.reserve( list.size() + ( last - first ) );
+                for ( const int* s = first; s != last; ++s )
+                    list.push_back( { cells[*s].key, *s } );
+            } );
+    }
+    {
+        CANOPY_SCOPED_TIMER_DETAILED(
+            Canopy::Profiling::TIMER_COMMPLAN_M2L_SORT );
+        sort_interaction_lists();
+    }
+    {
+        CANOPY_SCOPED_TIMER_DETAILED(
+            Canopy::Profiling::TIMER_COMMPLAN_M2L_XFER );
+        impl::sort_unique( _m2l_recv_buf );
+        impl::sort_unique( _m2l_send_buf );
+        _m2l_plan.receives.reserve( _m2l_recv_buf.size() );
+        for ( const auto& [key, from_rank] : _m2l_recv_buf )
+            _m2l_plan.receives.push_back( { key, from_rank } );
+        _m2l_plan.sends.reserve( _m2l_send_buf.size() );
+        for ( const auto& [key, to_rank] : _m2l_send_buf )
+            _m2l_plan.sends.push_back( { key, to_rank } );
+    }
 }
 
 template <class MemorySpace, class ExecutionSpace>
@@ -1551,30 +1562,37 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::finalize_p2p_plan_indexed(
     _p2p_plan.ghost_leaf_owners.clear();
     _p2p_plan.send_leaves.clear();
 
-    std::vector<int> offsets, payload;
-    impl::for_each_target_group(
-        _p2p_emits, static_cast<int>( cells.size() ), offsets, payload,
-        [&]( int t, const int* first, const int* last )
-        {
-            auto& list = _p2p_plan.neighbor_lists[cells[t].key];
-            list.reserve( list.size() + ( last - first ) );
-            for ( const int* s = first; s != last; ++s )
-                list.push_back( cells[*s].key );
-            std::sort( list.begin(), list.end() );
-        } );
-
-    impl::sort_unique( _p2p_ghost_buf );
-    impl::sort_unique( _p2p_send_buf );
-    _p2p_plan.ghost_leaf_keys.reserve( _p2p_ghost_buf.size() );
-    _p2p_plan.ghost_leaf_owners.reserve( _p2p_ghost_buf.size() );
-    for ( MortonKey gk : _p2p_ghost_buf )
     {
-        _p2p_plan.ghost_leaf_keys.push_back( gk );
-        _p2p_plan.ghost_leaf_owners.push_back( owner_of( gk ) );
+        CANOPY_SCOPED_TIMER_DETAILED(
+            Canopy::Profiling::TIMER_COMMPLAN_P2P_LISTS );
+        std::vector<int> offsets, payload;
+        impl::for_each_target_group(
+            _p2p_emits, static_cast<int>( cells.size() ), offsets, payload,
+            [&]( int t, const int* first, const int* last )
+            {
+                auto& list = _p2p_plan.neighbor_lists[cells[t].key];
+                list.reserve( list.size() + ( last - first ) );
+                for ( const int* s = first; s != last; ++s )
+                    list.push_back( cells[*s].key );
+                std::sort( list.begin(), list.end() );
+            } );
     }
-    _p2p_plan.send_leaves.reserve( _p2p_send_buf.size() );
-    for ( const auto& [k, r] : _p2p_send_buf )
-        _p2p_plan.send_leaves.push_back( { k, r } );
+    {
+        CANOPY_SCOPED_TIMER_DETAILED(
+            Canopy::Profiling::TIMER_COMMPLAN_P2P_XFER );
+        impl::sort_unique( _p2p_ghost_buf );
+        impl::sort_unique( _p2p_send_buf );
+        _p2p_plan.ghost_leaf_keys.reserve( _p2p_ghost_buf.size() );
+        _p2p_plan.ghost_leaf_owners.reserve( _p2p_ghost_buf.size() );
+        for ( MortonKey gk : _p2p_ghost_buf )
+        {
+            _p2p_plan.ghost_leaf_keys.push_back( gk );
+            _p2p_plan.ghost_leaf_owners.push_back( owner_of( gk ) );
+        }
+        _p2p_plan.send_leaves.reserve( _p2p_send_buf.size() );
+        for ( const auto& [k, r] : _p2p_send_buf )
+            _p2p_plan.send_leaves.push_back( { k, r } );
+    }
 }
 
 // --------------------------------------------------------------------------

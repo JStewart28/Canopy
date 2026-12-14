@@ -139,7 +139,16 @@ static constexpr const char* TIMER_COMMPLAN_SUBTREE_RELEVANCE  = "commplan_subtr
 static constexpr const char* TIMER_COMMPLAN_DTT_TRAVERSAL      = "commplan_dtt_traversal";
 static constexpr const char* TIMER_COMMPLAN_LIVE_SET          = "commplan_live_set";
 static constexpr const char* TIMER_COMMPLAN_FINALIZE_M2L       = "commplan_finalize_m2l";
+// Nested in TIMER_COMMPLAN_FINALIZE_M2L (indexed build): the grouping and
+// map fill, sort_interaction_lists(), and the receives/sends dedup and copy.
+static constexpr const char* TIMER_COMMPLAN_M2L_GROUP          = "commplan_m2l_group";
+static constexpr const char* TIMER_COMMPLAN_M2L_SORT           = "commplan_m2l_sort";
+static constexpr const char* TIMER_COMMPLAN_M2L_XFER           = "commplan_m2l_xfer";
 static constexpr const char* TIMER_COMMPLAN_FINALIZE_P2P       = "commplan_finalize_p2p";
+// Nested in TIMER_COMMPLAN_FINALIZE_P2P (indexed build): the grouping, map
+// fill and per-list sort, and the ghost/send dedup and copy.
+static constexpr const char* TIMER_COMMPLAN_P2P_LISTS          = "commplan_p2p_lists";
+static constexpr const char* TIMER_COMMPLAN_P2P_XFER           = "commplan_p2p_xfer";
 
 // Build-ilist — detailed (level 2) sub-phases inside
 // DownwardSweep::build_interaction_list_device(). Names match the Stage 1-5
@@ -195,6 +204,15 @@ static constexpr const char* TIMER_MAINT_KEY_SNAPSHOT  = "maint_key_snapshot";
 static constexpr const char* TIMER_MAINT_COMPARE_BUILD = "maint_compare_build";
 static constexpr const char* TIMER_MAINT_KEY_DIFF      = "maint_key_diff";
 static constexpr const char* TIMER_MAINT_SWEEP_SETUP   = "maint_sweep_setup";
+// Detailed (level 2), nested in TIMER_MAINT_SWEEP_SETUP in
+// _finish_topology_change only (Rebalance setups): the upward setup with the
+// root half-width push, the downward setup, and the P2P setup.
+static constexpr const char* TIMER_MAINT_UP_SETUP      = "maint_up_setup";
+static constexpr const char* TIMER_MAINT_DN_SETUP      = "maint_dn_setup";
+static constexpr const char* TIMER_MAINT_P2P_SETUP     = "maint_p2p_setup";
+// Detailed (level 2): the build_neighbor_lists_device call in every
+// P2P::setup, so it counts setups outside maintenance too.
+static constexpr const char* TIMER_P2P_SETUP_NBR_LISTS = "p2p_setup_nbr_lists";
 // MaintainPolicy::AdmissibleTopology: each TreeBuilder::rebin call, and the
 // whole admissibility check (rebin, redistribute, rebin, imbalance).
 static constexpr const char* TIMER_MAINT_REBIN         = "maint_rebin";

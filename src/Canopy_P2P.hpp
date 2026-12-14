@@ -458,7 +458,11 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::setup(
 
     // Build neighbor lists on device (maps target leaf -> local + ghost
     // neighbors). Uses key_to_idx + _ghost_leaf_key_to_idx.
-    build_neighbor_lists_device( comm_plan, key_to_idx );
+    {
+        CANOPY_SCOPED_TIMER_DETAILED(
+            Canopy::Profiling::TIMER_P2P_SETUP_NBR_LISTS );
+        build_neighbor_lists_device( comm_plan, key_to_idx );
+    }
 
     // Build particle -> league mapping for the flat inter-leaf kernel.
     {
