@@ -74,6 +74,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <set>
@@ -1260,12 +1261,15 @@ void runPathAgreement()
 //   (a) PotentialAndGradient -> P0, G0
 //   (b) PotentialAndGradient -> P1, G1; floors f_P = max|P1-P0|,
 //       f_G = max|G1-G0| (run-to-run nondeterminism, 0 on Serial)
-//   (c) Gradient  -> potential() zero-extent, max|G-G0| <= f_G
-//   (d) Potential -> gradient() zero-extent,  max|P-P0| <= f_P
+//   (c) Gradient  -> potential() zero-extent, max|G-G0| <= tol_G
+//   (d) Potential -> gradient() zero-extent,  max|P-P0| <= tol_P
+//   with tol_X = max( f_X, 16 * DBL_EPSILON * max|X0| ): the gradient-off
+//   kernels may round the potential differently by an ulp
 //   (e) one owned particle's charges doubled on every rank that owns any,
 //       Gradient -> max|G-G0| > f_G, so (c)'s comparison is not vacuous
 //
-// Maxima are reduced over ranks.
+// Maxima are reduced over ranks. On Kokkos::Serial f_P = f_G = 0 and the
+// Gradient result is bitwise equal to G0.
 // ---------------------------------------------------------------------------
 template <class View>
 auto cts_host_copy( const View& v )
@@ -1283,6 +1287,18 @@ double cts_global_max_abs_diff( const HostA& a, const HostB& b )
     const double* pb = b.data();
     for ( std::size_t i = 0; i < a.size(); i++ )
         m = std::max( m, std::abs( pa[i] - pb[i] ) );
+    double g = 0.0;
+    MPI_Allreduce( &m, &g, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
+    return g;
+}
+
+template <class HostA>
+double cts_global_max_abs( const HostA& a )
+{
+    double m = 0.0;
+    const double* pa = a.data();
+    for ( std::size_t i = 0; i < a.size(); i++ )
+        m = std::max( m, std::abs( pa[i] ) );
     double g = 0.0;
     MPI_Allreduce( &m, &g, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
     return g;
@@ -1371,6 +1387,9 @@ void testSolveOutputsSelectWork()
         cts_global_max_abs_diff( cts_host_copy( solver.potential() ), p0 );
     const double f_g =
         cts_global_max_abs_diff( cts_host_copy( solver.gradient() ), g0 );
+    const double ulp_scale = 16.0 * std::numeric_limits<double>::epsilon();
+    const double tol_p = std::max( f_p, ulp_scale * cts_global_max_abs( p0 ) );
+    const double tol_g = std::max( f_g, ulp_scale * cts_global_max_abs( g0 ) );
 
     // (c)
     solve( SolveOutputs::Gradient );
@@ -1408,15 +1427,15 @@ void testSolveOutputsSelectWork()
     if ( rank == 0 )
         std::printf( "[ct-solve] nprocs=%d solve_outputs f_P=%.17g f_G=%.17g "
                      "grad_only_dG=%.17g pot_only_dP=%.17g "
-                     "perturbed_dG=%.17g\n",
-                     nprocs, f_p, f_g, d_g, d_p, d_g_e );
+                     "perturbed_dG=%.17g tol_P=%.17g tol_G=%.17g\n",
+                     nprocs, f_p, f_g, d_g, d_p, d_g_e, tol_p, tol_g );
 
-    EXPECT_LE( d_g, f_g ) << "np=" << nprocs
-                          << " Gradient changed the gradient beyond the "
-                             "PotentialAndGradient run-to-run floor";
-    EXPECT_LE( d_p, f_p ) << "np=" << nprocs
-                          << " Potential changed the potential beyond the "
-                             "PotentialAndGradient run-to-run floor";
+    EXPECT_LE( d_g, tol_g ) << "np=" << nprocs
+                            << " Gradient changed the gradient beyond "
+                               "max(run-to-run floor, 16 eps max|G0|)";
+    EXPECT_LE( d_p, tol_p ) << "np=" << nprocs
+                            << " Potential changed the potential beyond "
+                               "max(run-to-run floor, 16 eps max|P0|)";
     EXPECT_GT( d_g_e, f_g ) << "np=" << nprocs
                             << " doubling a charge did not move the gradient "
                                "past the floor: the comparison is vacuous";
@@ -1424,6 +1443,9 @@ void testSolveOutputsSelectWork()
     {
         EXPECT_EQ( f_g, 0.0 ) << "np=" << nprocs;
         EXPECT_EQ( f_p, 0.0 ) << "np=" << nprocs;
+        EXPECT_EQ( d_g, 0.0 )
+            << "np=" << nprocs
+            << " on Serial the Gradient result must equal G0 bitwise";
     }
 }
 

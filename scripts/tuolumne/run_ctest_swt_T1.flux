@@ -57,6 +57,8 @@ echo "command: ctest --output-on-failure -R '${REGEX_HIP}'"
 echo "=================="
 
 cd ${CANOPY_BUILD}
+JOBID=$(flux getattr jobid 2>/dev/null)
+JOBID=${JOBID:-${FLUX_JOB_ID:-nojobid}}
 # Each phase's full test output is kept beside this log, and its per-case
 # results for the cases T1 gates on are echoed here.
 show_cases() {
@@ -64,12 +66,12 @@ show_cases() {
 }
 ctest --output-on-failure -R "${REGEX_SERIAL}"
 rc_serial=$?
-cp Testing/Temporary/LastTest.log swt_T1_serial.${FLUX_JOB_ID}.LastTest.log
-show_cases swt_T1_serial.${FLUX_JOB_ID}.LastTest.log
+cp Testing/Temporary/LastTest.log swt_T1_serial.${JOBID}.LastTest.log
+show_cases swt_T1_serial.${JOBID}.LastTest.log
 ctest --output-on-failure -R "${REGEX_HIP}"
 rc_hip=$?
-cp Testing/Temporary/LastTest.log swt_T1_hip.${FLUX_JOB_ID}.LastTest.log
-show_cases swt_T1_hip.${FLUX_JOB_ID}.LastTest.log
+cp Testing/Temporary/LastTest.log swt_T1_hip.${JOBID}.LastTest.log
+show_cases swt_T1_hip.${JOBID}.LastTest.log
 echo "rc_serial=${rc_serial} rc_hip=${rc_hip}"
 if [ ${rc_serial} -ne 0 ] || [ ${rc_hip} -ne 0 ]; then
     exit 1
