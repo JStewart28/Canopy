@@ -459,7 +459,7 @@ Rules (Conventions repeats them as checkable rows):
   `docs/design.md:43-49` describes constraint 0 as particle work.
 - `maintain_replay` (`examples/06_maintain_replay/maintain_replay.cpp`, built
   only in a profiling build) parses options with `getopt_long`: the option
-  enum (`:447-468`), `long_opts` (`:469-496`), the switch (`:499-562`); an
+  enum (`:449-468`), `long_opts` (`:469-496`), the switch (`:499-562`); an
   unknown enum value sets `bad`, which prints the usage (`:384-419`) and
   returns 1 (`:563-569`). `REPLAY_CONFIG` is printed at `:594-623`. `measure`
   (`:216-266`) prints per call a `CANOPY_TIMER <ctx> key=<k> min_s max_s mean_s`
@@ -696,14 +696,14 @@ on `clustered = false` is within `AutoMaintain`'s bounds: worst case
 is empty. `build-t2.log` and `build-t2-unclustered.log` hold only the four
 existing HIP `-Wpass-failed` occupancy notes, all in Kokkos headers.
 
-### T3 — Replay option, job script, comparison script, smoke — **NOT STARTED**
+### T3 — Replay option, job script, comparison script, smoke — **DONE**
 
 **Depends on:** T2.
 
 **Fill in:**
 
 - `examples/06_maintain_replay/maintain_replay.cpp`: `OPT_PARTITION_WEIGHT`
-  after `OPT_EMPTY_PAIRS` in the option enum (`:447-468`); `{ "partition-weight", required_argument, … }`
+  after `OPT_EMPTY_PAIRS` in the option enum (`:449-468`); `{ "partition-weight", required_argument, … }`
   after `"empty-leaf-pairs"` (`:482`); its `case`: `count` →
   `PartitionWeight::ParticleCount`, `near-field` → `NearFieldWork`, any other
   value prints the Conventions line on rank 0's stderr and sets `bad`;
@@ -711,9 +711,12 @@ existing HIP `-Wpass-failed` occupancy notes, all in Kokkos headers.
   `REPLAY_CONFIG` (`:594-623`); a usage line after `--empty-leaf-pairs`
   (`:401-402`).
 - `README.md`: `[--partition-weight count|near-field (count)]` in the
-  `maintain_replay` synopsis after `--empty-leaf-pairs` (`:401`), and one
-  sentence after `:410` saying what it selects; a sentence naming
-  `scripts/tuolumne/near_field_balance/` after the job-script list (`:425-427`).
+  `maintain_replay` synopsis after `--empty-leaf-pairs` (`:403`), and one
+  sentence in the paragraph that begins "`--bbox-tol` sets all six
+  bounding-box tolerances" (`:412`) saying what it selects; a sentence naming
+  `scripts/tuolumne/near_field_balance/` after the job-script list (`:421-429`);
+  the `MaintenanceReport` table's `rank_imbalance` row (`:194`) names the
+  active `partition_weight` (T2 review nit 1).
 - `scripts/tuolumne/near_field_balance/stage_nfb.sh <build_dir> <stage_dir>`:
   copies `examples/06_maintain_replay/maintain_replay` into `<stage>/bin/`
   and writes `COMMIT`, `DIRTY`, `build_config.txt` and `MD5`, as
@@ -789,6 +792,21 @@ line); `scripts/tuolumne/opt_profile/stage_opt_profile.sh`,
 - `compare_weight.py N/runs/t3_smoke` exits 0 and prints an `ex` np 4 row with
   both weights' $E^{*}$, $S$, $P$ and $B$; on `N/runs/t3_theta` it exits 1
   naming `theta`. Both outputs are quoted in the log.
+
+**Met.** `make -j 32 maintain_replay` recompiled `maintain_replay.cpp`
+(`build-tuolumne/build-t3.log`, no warning). Smoke job `f3qxiUwZCkFH`
+(`N/stage/jobs/run_nfb_replay.n1.pdebug-15m.flux`, byte-identical to the
+committed script; stage `N/stage_t3` at `9ac0492`, md5 `fef663c0…`, matching
+`MD5`) printed `### launch ex_count_np04_a rc=0 done=1`,
+`### launch ex_near_np04_a rc=0 done=1` and `### launch ex_bogus_np04_a rc=1 done=0`.
+The two `REPLAY_CONFIG` lines carry `partition_weight=count` and
+`partition_weight=near-field`. The bogus log has the
+`unknown value 'bogus' (count|near-field)` line and no `REPLAY_CONFIG`.
+`compare_weight.py N/runs/t3_smoke` exits 0 with the `ex` np 4 row
+($E^{*}$ 0.7166/0.7766 s, $S$ 0.618/0.801 s, $P$ 1.965/1.996, $B$ 12/12,
+count/near) and `VERDICT INCOMPLETE missing …`. On `N/runs/t3_theta` it
+exits 1 naming `theta`. The four copies in `N/stage/jobs/` differ from the
+committed script only in their directive lines, and `bash -n` passes on each.
 
 ### T4 — Replay runs at np 4–64 and the verdict — **NOT STARTED**
 

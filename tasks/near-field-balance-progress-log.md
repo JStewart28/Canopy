@@ -404,3 +404,175 @@ Checks made by reading:
 
 **Affects:** T3. T3 already edits `README.md`, so it can fold in nit 1 (the
 `rank_imbalance` row at `README.md:194`).
+
+## T3
+
+**Commits:** `abb7c6b` (`[NFB-T3]`: `maintain_replay --partition-weight`,
+`REPLAY_CONFIG partition_weight=`, README), `9ac0492` (`[NFB-T3] scripts`:
+`stage_nfb.sh`, `run_nfb_replay.flux`, `compare_weight.py`), `3b9a373`
+(`[NFB-T3] scripts`: `compare_weight.py` sets `sys.dont_write_bytecode`, so
+importing `opt_profile` leaves no `__pycache__/` in `scripts/tuolumne/opt_profile/`).
+The binary was built from the tree at `9ac0492`. `3b9a373` touches only
+`compare_weight.py`.
+
+**Jobs:**
+
+- `f3qxiUwZCkFH`: the exit-criterion run. Script copy
+  `N/stage/jobs/run_nfb_replay.n1.pdebug-15m.flux`, with arguments
+  `N/stage_t3 N/runs/t3_smoke 4 ex count,near-field,bogus a`, where `N` =
+  `/p/lustre5/stewartj/Canopy/opt_near-field-balance`. Stage `N/stage_t3`:
+  `COMMIT` `9ac049202e7ac37dfeaf6854bc5949aedd964351`, `DIRTY` empty,
+  binary md5 `fef663c0a8dd21459e2ae8f1cce30420`, which equals `MD5`.
+  Job log `N/logs/canopy-nfb-replay.f3qxiUwZCkFH.log`. Run directory
+  `N/runs/t3_smoke/` holds `ex_count_np04_a.log` and `ex_near_np04_a.log`.
+  The bogus launch log was moved to `N/runs/t3_smoke_bogus/ex_bogus_np04_a.log`.
+  `N/runs/t3_theta/` is the edited copy. Submitted 14:31:55 and started
+  14:33:29 (1.6 min queue wait). It ran 1.1 min, and flux shows it as
+  FAILED with exit 1. That exit is by design, from `### nfb status=1`,
+  because the bogus launch has `done=0`.
+  Directions: `### launch ex_count_np04_a rc=0 done=1` and
+  `### launch ex_near_np04_a rc=0 done=1` (pass);
+  `### launch ex_bogus_np04_a rc=1 done=0` (failure direction).
+
+**Decisions:**
+
+- **T2 review nit 1 is folded in** (set by the prompt). The `README.md:194` `MaintenanceReport`
+  `rank_imbalance` row now names the active `partition_weight`. It uses the
+  wording of the `rebalance_imbalance_tolerance` row: particle count under
+  `ParticleCount`, and the owned leaves' near-field pair work under
+  `NearFieldWork`. This row was added to T3's README **Fill in**.
+- **`compare_weight.py` on a partial run set** (set by the prompt). It exits 0.
+  Clauses that need a missing weight print `n/a`. The void check prints `n/a`
+  when no `count` arm at np ≥ 16 is present. The final line is
+  `VERDICT INCOMPLETE missing <arm list>`.
+- **Submission goes through `"$TASKLOOP_SUBMIT"`** (set by the prompt), with
+  script arguments after `--`. The script's usage comment gives the
+  `flux batch` form.
+- Implementation choices made within **Fill in**:
+  - In `compare_weight.py`, the spread over reps is (max − min) / mean,
+    which equals $|x_a - x_b| / \bar{x}$ for two reps. A clause is marked
+    `CLOSE` only when both arms have exactly two reps. With one rep there is
+    no spread. With more reps (the `c`, `d` repeat) the noise rule makes
+    the judgement final.
+  - The verdict is checked in this order: INCOMPLETE, then VOID, then
+    NEEDS-REPEAT, then KEEP/REJECT.
+  - $B$ counts only `REPLAY ` lines, not `REPLAY_SETUP`.
+  - The script also exits 1, naming the file and the field, when a tag
+    disagrees with its `REPLAY_CONFIG` (`maintain_policy`, `np`), or when
+    `partition_weight` is absent or not `count`/`near-field`.
+  - `run_nfb_replay.flux` validates its arguments. It exits 2 on a wrong
+    argument count, a non-numeric `<np>` or an unknown policy. When the
+    staged binary's md5 differs from `MD5`, it prints `### nfb status=1`
+    and exits before any launch.
+  - The bad-value line goes to stderr before `bad` is set, so the usage
+    follows it in the launch log.
+- Cosmetic design-doc corrections: the option enum anchor is `:449-468`, in
+  Current state and in T3 **Fill in**. The README anchors are `:403`,
+  `:412` and `:421-429`.
+- The exec bit is not set on `stage_nfb.sh` or `compare_weight.py`: the
+  loop's guard refused `chmod`. Run them as `bash stage_nfb.sh …` and
+  `python3 compare_weight.py …`.
+
+**Step 3 (copies):** `diff scripts/tuolumne/near_field_balance/run_nfb_replay.flux <copy>`:
+
+```
+### run_nfb_replay.n1.pdebug-15m.flux
+diff rc=0
+bash -n ok
+### run_nfb_replay.n4.pdebug-20m.flux
+3c3
+< # flux: --nodes=1
+---
+> # flux: --nodes=4
+5c5
+< # flux: --time-limit=15m
+---
+> # flux: --time-limit=20m
+diff rc=1
+bash -n ok
+### run_nfb_replay.n8.pbatch-20m.flux
+3c3
+< # flux: --nodes=1
+---
+> # flux: --nodes=8
+5,6c5,6
+< # flux: --time-limit=15m
+< # flux: -q pdebug
+---
+> # flux: --time-limit=20m
+> # flux: -q pbatch
+diff rc=1
+bash -n ok
+### run_nfb_replay.n16.pbatch-30m.flux
+3c3
+< # flux: --nodes=1
+---
+> # flux: --nodes=16
+5,6c5,6
+< # flux: --time-limit=15m
+< # flux: -q pdebug
+---
+> # flux: --time-limit=30m
+> # flux: -q pbatch
+diff rc=1
+bash -n ok
+```
+
+**Build:** `make -j 32 maintain_replay` in `build-tuolumne/` under the
+spack env, with output in `build-tuolumne/build-t3.log`. The edit made the
+object stale, so `maintain_replay.cpp.o` was recompiled from source.
+`grep -ci warning build-t3.log` gives 0. An earlier attempt was killed by my
+own 95 s `timeout` wrapper, not by a compile error. The rerun was detached
+and finished with `make rc=0`.
+
+**Smoke-run evidence:**
+
+- `ex_bogus_np04_a.log` holds the 8 `libz.so.1: no version information`
+  loader notes, then
+  `maintain_replay: --partition-weight: unknown value 'bogus' (count|near-field)`,
+  then the usage, which includes the new `--partition-weight count|near-field`
+  line. `grep -c REPLAY_CONFIG` gives 0.
+- `compare_weight.py N/runs/t3_smoke` (rc=0):
+
+```
+== ex np 4
+      weight       reps       E*_s      s(E*)        E_s        S_s          P       s(P)    P_inter    P_ghost          B   repart_s      cpb_s  imbalance
+       count          1     0.7166        n/a     0.7135     0.6184     1.9645        n/a     1.9821     1.2410         12     0.0276     0.2017     0.0240
+  near-field          1     0.7766        n/a     0.7726     0.8005     1.9956        n/a     2.0111     1.2355         12     0.0577     0.2037     0.0639
+  clause E*_near <= 1.02 E*_count: 0.7766 / 0.7166 = 1.0837 FAIL
+void check: n/a (no count arm at np >= 16)
+VERDICT INCOMPLETE missing ex_count_np16,ex_near_np16,ex_count_np32,ex_near_np32,ex_count_np64,ex_near_np64,adm_count_np16,adm_near_np16,adm_count_np64,adm_near_np64
+```
+
+- `compare_weight.py N/runs/t3_theta` (rc=1). The `near` log's
+  `REPLAY_CONFIG` has `theta=0.4` and the `count` log's has `theta=0.3`:
+
+```
+compare_weight: /p/lustre5/stewartj/Canopy/opt_near-field-balance/runs/t3_theta/ex_near_np04_a.log: REPLAY_CONFIG field theta=0.4 differs from /p/lustre5/stewartj/Canopy/opt_near-field-balance/runs/t3_theta/ex_count_np04_a.log (theta=0.3)
+```
+
+**Measured** (np 4, `ex`, one rep each, so these are an early look only and
+not T4's figures):
+
+- `REPLAY_MEDIAN state=solve key=p2p_total` max/mean: `count`
+  0.3576 / 0.1821 ($P$ 1.964), and `near-field` 0.3626 / 0.1817 ($P$ 1.996).
+  $P_{\text{inter}}$ is 1.98 and 2.01. At np 4 the work weight did not lower
+  the slowest rank's P2P time. The `REPLAY ... imbalance=` under `near-field`
+  (the pair-work imbalance the partition targeted) averages 0.064. So pair
+  work is balanced to about 6 %, while the P2P inter kernel's max/mean stays
+  about 2. That is R1's signature (or a kernel time that does not track
+  pair count), seen at np 4 already. Both arms took 12 × `Rebalance`/`KeysChanged`
+  with identical `keys_changed`.
+- $S$ (R7): `count` 0.618 s and `near-field` 0.801 s, a ratio of 1.30.
+  That is below the 2× threshold, so nothing is recorded in `Optimizations.md`.
+- Maintain `drv_call_wall` median max: `count` 0.286 s and `near-field`
+  0.341 s (+54 ms). `repartition` is 0.028 s versus 0.058 s. Solve
+  `drv_call_wall` median max is 0.427 s versus 0.430 s. The near-field $E^{*}$
+  is 8 % above count at np 4 (one rep), which would fail the np 4
+  $\le 1.02$ clause.
+
+**Affects:** T4. It runs `N/stage/jobs/*` and `compare_weight.py` as
+committed here. It should stage `N/stage` from a tree whose
+`git diff 9ac0492..HEAD -- src examples` is empty. The np 4 smoke shows no
+$P$ improvement under `near-field` while the work imbalance is about 0.06.
+If T4 sees the same at np ≥ 16, R1 or R4 (Known risks) is the likely reason.
