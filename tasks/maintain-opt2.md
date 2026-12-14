@@ -180,7 +180,7 @@ void set_m2l_list_storage( M2LListStorage s );
 Callers of `M2LPlan::interaction_lists`, all moved to
 `m2l_interaction_lists()` by T2 (found with
 `grep -rn interaction_lists src tests examples`; Beatnik has none):
-- `src/Canopy_CommunicationPlan.hpp:692`, `:767`, `:1079-1080`, `:1393`, `:1529`
+- `src/Canopy_CommunicationPlan.hpp:692`, `:767`, `:1079-1080`, `:1393`, `:1532`
   (internal; they write the member);
 - `src/Canopy_DownwardSweep.hpp:2027`;
 - `examples/06_maintain_replay/maintain_replay.cpp:684`;
@@ -364,7 +364,7 @@ commits, newest first. `[T1-timers]` is kept whatever the verdicts.
   `impl::for_each_target_group` and fill the public maps; the M2L finalizer
   then calls `sort_interaction_lists`, and the P2P finalizer sorts each list
   with `std::sort` as it fills it. `m2l_emissions()` throws unless the last
-  build was indexed (`_m2l_emits_valid`, `:363`, set at `:1669`).
+  build was indexed (`_m2l_emits_valid`, `:363`, set at `:1687`).
 - `DownwardSweep::build_interaction_list_device` reads `m2l_emissions()` on an
   indexed plan and the lists only for their size sum (`:2070`); on a
   hash-driven plan it flattens the lists (`:2085-2098`).
@@ -473,7 +473,19 @@ within 2 % of `maint_sweep_setup`, and the five finalizer sub-keys within 2 %
 of their parents, in both configs, which shows the scopes cover their parents
 and nothing else. A scope placed outside its parent fails the last check.
 
-### T2 — O1: the `Solver`'s indexed plan keeps emissions only — **NOT STARTED**
+### T2 — O1: the `Solver`'s indexed plan keeps emissions only — **DONE**
+**Met.** Gate job `f3qxKKuphx1M` (tag `o1`, `both`; HEAD `6dd04c3`, clean
+`src tests examples`) exits `COMPLETED` rc 0 with `rc_serial=0 rc_hip=0`:
+SERIAL np 1–6 of `CommunicationPlan|DownwardSweep|FarFieldContract|LaplaceSolve`
+24/24 passed, HIP np 1–4 of `DownwardSweep|LaplaceSolve` 8/8 passed.
+`emissionsOnlyKeepsTransfers` is `OK` at every SERIAL rank count,
+`emissionsOnlyListMatches` at every SERIAL and HIP rank count, and
+`LaplaceSolve.bitForBitArtifacts` at SERIAL np 1–2 (it skips elsewhere, as
+before). The `.interaction_lists` grep over `src tests examples` is empty.
+`maintain_replay` builds (`make-t2.log`, rc 0). Step 5 job `f3qxVVVKCYwH`
+(throw removed, uncommitted) fails only at `tstCommunicationPlan.hpp:801`,
+the `EXPECT_THROW`, on both ranks; the source was restored and the rebuilt
+binary's md5 equals the gate's (log, `## T2`).
 **Depends on:** T1
 **Fill in:** `src/Canopy_CommunicationPlan.hpp`: `enum class M2LListStorage`,
 `set_m2l_list_storage`, the private `_m2l_lists` and `_m2l_list_storage` and

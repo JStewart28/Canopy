@@ -104,3 +104,39 @@ Diff: the nine constants sit beside their parents in `src/Canopy_Profiling.hpp`;
 1. [nit] `tasks/maintain-opt2.md` T1 **Met.** — states np04 `median_mean_s` coverage as M2L 100.0 % / P2P 100.0 % (the log says 99.99 % / 99.98 %, from per-call ratios); the sums of the `summary.csv` medians give 99.6 % / 99.9 %. Both bases are within 2 %, so the criterion holds; recorded, no change.
 
 **Affects:** none
+
+## T2
+
+**Commits:** `6dd04c3` `[O1]` (plan, `DownwardSweep` stage 1, `Solver`, `maintain_replay`, tests, `README.md:63`); `[docs]` commit that follows this section (design doc **DONE** and two stale line numbers, this log, `scripts/tuolumne/run_mo2_t2_failure.flux`).
+**Jobs:**
+- Gate `f3qxKKuphx1M`, `scripts/tuolumne/run_ctest_maintain_opt2.flux o1 'CommunicationPlan|DownwardSweep|FarFieldContract|LaplaceSolve' both`, log `build-tuolumne/canopy-ctest-mo2.f3qxKKuphx1M.log`: **pass**. Flux `COMPLETED` rc 0 (queued 13:41:08, ran 13:56:36–14:01:30). `rc_serial=0 rc_hip=0`, SERIAL 24/24, HIP 8/8. Provenance: HEAD `6dd04c38fe7158d40c4f89056d1ee2d2d08c128a`, `git status --porcelain -- src tests examples` empty. The copied ctest logs are `build-tuolumne/ctest-mo2-o1-serial.nojob.LastTest.log` and `build-tuolumne/ctest-mo2-o1-hip.nojob.LastTest.log`: inside a job the wrapper submits, `FLUX_JOB_ID` is unset, so the gate script echoes `jobid: nojob` and names its copies `.nojob.` instead of `.<jobid>.`. The next gate run will overwrite them under the same name.
+- Step 5 `f3qxVVVKCYwH`, `scripts/tuolumne/run_mo2_t2_failure.flux`, log `build-tuolumne/canopy-mo2-t2-failure.f3qxVVVKCYwH.log`: **fails at `EXPECT_THROW`**. Flux `FAILED` rc 1. The provenance shows the uncommitted edit, which removes the throw from `m2l_interaction_lists()`. The only `Failure` lines are `tstCommunicationPlan.hpp:801` (`EXPECT_THROW( lean.m2l_interaction_lists(), std::logic_error )`, "Actual: it throws nothing"), once per rank at np 2. Binary md5 `06e777bfd9672344dc68dc604380f50c`. The source was then restored (`git checkout -- src/Canopy_CommunicationPlan.hpp`) and `Canopy_Test_CommunicationPlan_MPI_SERIAL` rebuilt (`make-t2-step5.log`, `make-t2-restore.log`, both rc 0). The md5 was `df8fcf3d…` before the edit, `06e777bf…` with it, and `df8fcf3d…` after the restore, the same as the gate's binary.
+
+Binaries the gate ran, all in `build-tuolumne/` and built from `6dd04c3`:
+
+| Binary | Timestamp | md5 |
+|---|---|---|
+| `tests/Canopy_Test_CommunicationPlan_MPI_SERIAL` | 2026-12-14 13:28:23 (rebuilt 14:04:59, same md5) | `df8fcf3dff20c18bcf9bc8710228d42d` |
+| `tests/Canopy_Test_DownwardSweep_MPI_SERIAL` | 2026-12-14 13:30:13 | `35d363be428f7298fa09bb362136b070` |
+| `tests/Canopy_Test_FarFieldContract_MPI_SERIAL` | 2026-12-14 13:31:37 | `a86686d13227494961e33966b2134052` |
+| `tests/Canopy_Test_LaplaceSolve_MPI_SERIAL` | 2026-12-14 13:33:12 | `64f9379c2d42a311b0d93a2cf5080657` |
+| `tests/Canopy_Test_DownwardSweep_MPI_HIP` | 2026-12-14 13:36:15 | `2b1b9645b8e210e16d5d781fec8abee5` |
+| `tests/Canopy_Test_LaplaceSolve_MPI_HIP` | 2026-12-14 13:38:51 | `76a9a3e4107b511fe83985631763d2bd` |
+| `examples/06_maintain_replay/maintain_replay` (not run) | 2026-12-14 13:40:55 | `8aaf8363eba1175522f23919e92cf190` |
+
+Build: `make -j 32 Canopy_Test_CommunicationPlan_MPI_SERIAL Canopy_Test_DownwardSweep_MPI_SERIAL Canopy_Test_FarFieldContract_MPI_SERIAL Canopy_Test_LaplaceSolve_MPI_SERIAL Canopy_Test_DownwardSweep_MPI_HIP Canopy_Test_LaplaceSolve_MPI_HIP maintain_replay`, log `build-tuolumne/make-t2.log`, rc 0. The log has no warning other than the HIP `-Wpass-failed` occupancy notes. Step 5 rebuilt only `Canopy_Test_CommunicationPlan_MPI_SERIAL`, twice.
+
+Decisions:
+- **Name of the storage query:** `M2LListStorage built_m2l_list_storage() const`, beside the setter `set_m2l_list_storage` and the getter `m2l_list_storage()` of the next build. `build()` sets `_built_m2l_list_storage` at its start, after the `EmissionsOnly` check. `m2l_interaction_lists()` throws when it is not `Materialized`. `DownwardSweep` stage 1 reads the query; it does not catch the exception.
+- **`build()` check first:** the `EmissionsOnly`-without-indexed `std::logic_error` is the first statement of `build()`, so a refused build changes no member. The test asserts `valid()` stays false after it.
+- **Stage 1 shape:** on an indexed plan, `n_list_pairs = m2l_emissions().size()`. On a hash-driven plan, it is the sum over `m2l_interaction_lists()`, which that branch needs anyway to flatten the lists. The emissions-vs-lists consistency check runs inside the `ilist_s1_collect_entries` scope, only on a `Materialized` indexed plan. Its error message is unchanged.
+- **`finalize_m2l_plan_indexed`:** both scopes, `commplan_m2l_group` and `commplan_m2l_sort`, are kept and wrap an `if ( materialize )`. Under `Materialized` it executes exactly the statements it did before, inside the same scopes. `src/Canopy_Profiling.hpp` is untouched, including its `:143` comment (`git diff 0abe343 -- src/Canopy_Profiling.hpp` empty).
+- `Optimizations.md` and the rest of `README.md` are V1's to edit. T2 changed only the `indexed_comm_plan` row.
+- **Comments:** every comment listed in Approach O1 now names `m2l_interaction_lists()`. The two `tstFarFieldContract.hpp` comments that cited `CommunicationPlan.hpp:96, :219` for the public field now cite the accessor without line numbers. Comments that say `sort_interaction_lists()` or `build_all_interaction_lists` stay as they are.
+- **`emissionsOnlyListMatches`:** it builds a second `DownwardSweep` from an `EmissionsOnly` plan on the `CachingFixture` tree and compares it with the fixture's `Materialized` plan through `countInteractionListDiffs`. It covers both classifies, under the default cap and under a count cap of half the keys. Both bases, `LaplaceKernel` and `CartesianTaylorBasis` (softening 1e-3), are tested as `csrMatchesPlan` does. Under the count cap the np 1 output shows `fallback=505` pairs, so the fallback table is exercised.
+- **Step 5 ordering:** the temporary edit and its rebuild were made after the gate finished, not just after it was submitted. The gate sat in `SCHED` for 15 minutes, and a rebuild while it was waiting would have replaced the `CommunicationPlan` binary it was about to run.
+- **Conventions:** over `git diff origin/develop...HEAD -- src`, the `KOKKOS_CLASS_LAMBDA|[=]|this->`, `MPI_` and `KOKKOS_ENABLE_|MPI_COMM_WORLD` greps are empty. The history grep's only hit is a context line of the README diff (the `tree_balance_max_level_delta` row, where "refused to" matches `used to`), not an added line. Removes: the `M2LPlan::interaction_lists` field and every `.interaction_lists` expression are gone. The remaining list-size sum (`DownwardSweep.hpp:2076`) runs only on the hash-driven branch.
+
+No `Solver`-driven test threw from `m2l_interaction_lists()` (R2 did not surface). `LaplaceSolve` passed at SERIAL np 1–6 and HIP np 1–4 with the `Solver` on `EmissionsOnly`. The skips in the logs are what these stems already skip: `bitForBitArtifacts` outside SERIAL np 1–2, `FarFieldContract.levelReachesTheKey`, and `LaplaceSolve.crossRankAgreement` at np 1.
+
+**Affects:** V1: O1 targets `commplan_finalize_m2l` (baseline 356.2 / 140.6 ms at `rep_exact_np01` / `np04`) and through it `comm_plan_build` and `drv_call_wall`. Under the `Solver`, `commplan_m2l_group` and `commplan_m2l_sort` keep their keys but time only an untaken branch (expect ≈ 0 ms, still present, so `compare` reports no `ERROR`). `commplan_m2l_xfer` should stay ≈ 0.0035 / 0.52 ms. `ilist_s1_collect_entries` loses the host size sum. The gate script copies its `LastTest.log` files as `.nojob.` under the loop's wrapper (V1 reading gate output should look there).
