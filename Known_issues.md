@@ -135,3 +135,18 @@ rc 139 after `### CANOPY_SCALING done` and leaves one `*.core` file per rank
 in the run directory, while its 1- and 4-rank configs exit cleanly. The
 suite's baseline job f3pyUehLtCaK (commit `5c0363b`) shows it, so it predates
 the opt-ilist-build work (`tasks/opt-ilist-build-progress-log.md`, T1).
+
+## `maintain_replay` at np 64 with `HIP_ENABLE_DEFERRED_LOADING=0` intermittently corrupts the heap in its first `setup`
+
+Observed once in task T2 of `tasks/multinode-comm-scaling.md` (log, `## T2`).
+In scale-suite job `f3qwTC68KD1q`, the config `rep_exact_np64_hl` (16 nodes,
+`env HIP_ENABLE_DEFERRED_LOADING=0 maintain_replay --label exact_np64 <dense>`,
+stage commit `627f09f`) aborted with rc 134 and no done marker. It printed
+`REPLAY_CONFIG` and no timer. Two ranks reported `double free or corruption
+(!prev)` and one `corrupted size vs. prev_size`, and the rest aborted in
+`MPI_Barrier(MPI_COMM_WORLD)` with `PTLTE_NOT_FOUND`. The same launch in the
+retry job `f3qxAuRVT3VH` completed, and the launch without the variable has
+always completed, so the failure is intermittent and seen only with the
+variable set. Both jobs ran the same binaries, and no earlier run set the
+variable, so whether it predates this work is unknown. Untriaged: no core file was examined. A failing
+`_hl` launch is judged by its done marker, as any launch is.

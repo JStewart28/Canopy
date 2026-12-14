@@ -210,16 +210,17 @@ total over a run falls.
   - Threads and not ranks: each rank needs most of the key set, and a
     column-set Allgather of `Nt × Ns` doubles per key (`:3155-3156`) would move
     more than the build costs.
-- **T5: cold communication.** Coarse here. T2's split names the component and
-  the fix.
-- **T6: steady repartition.** Coarse here. T2 splits `repartition` into
-  `partition_graph`, `partition_parmetis` and the rest (migration and
-  ownership refresh). The candidates already recorded in `README.md`, "Future
-  Optimizations", are confirmed or discarded by that split:
-  - NBX peer discovery replacing the `MPI_Alltoall` of counts in
-    `migrate_particles` (`src/Canopy_TreePartitioner.hpp:947`;
-    `README.md:523-541`);
-  - partition cost on small per-rank trees (`README.md:650-664`).
+- **T5: cold communication** is not taken. T2's split puts the cold excess
+  in H1 skew and the M2M Allreduce's first call, with nothing from H2, H5 or
+  H6 near the threshold. The numbers are in T5.
+- **T6: serial METIS partition for small per-rank graphs.** T2 splits
+  `repartition` into `partition_graph`, `partition_parmetis` and the rest
+  (migration and ownership refresh). At np 64, `partition_parmetis` alone
+  grows, from 10.3 to 101.9 ms. Below a vertices-per-rank threshold
+  (default 512), rank 0 partitions the replicated graph with
+  `METIS_PartGraphKway`, and the parts reach every rank through the existing
+  `MPI_Allgatherv`. NBX peer discovery (`README.md:538-556`) targets the
+  migration remainder, which stays flat at 9–11 ms, so it is not taken.
 
 ### Relation to Beatnik's canopy_profiling Phase S
 
@@ -244,8 +245,8 @@ library. Builds here are the minimum that verifies each task.
 | T2 | none (runs T1's stage) | 0 |
 | T3 | `Canopy_Test_CommunicationPlan_MPI_SERIAL` | 1 |
 | T4 | `Canopy_Test_CartesianTaylor_SERIAL` | 1 |
-| T5 | set by T2, at most the stems whose source it changes, SERIAL + HIP | ≤ 6 |
-| T6 | set by T2: `Canopy_Test_TreePartitioner_MPI_{SERIAL,HIP}` for NBX | ≤ 2 (+2 if `LaplaceSolve` references move) |
+| T5 | none (NOT TAKEN) | 0 |
+| T6 | `Canopy_Test_TreePartitioner_MPI_{SERIAL,HIP} Canopy_Test_LaplaceSolve_MPI_{SERIAL,HIP}` | 4 |
 | V0 | `scaling_breakdown_ct maintain_replay Canopy_Test_MultiSolve_MPI_{SERIAL,HIP}` | 4 |
 | V2 | none | 0 |
 
@@ -286,7 +287,7 @@ Rules (the Conventions table repeats them as checkable rows):
 | Existing timer keys keep their names and scopes. Only T1 adds keys (the six `*_wait` keys); T3–T6 add none. | `opt_profile.py compare` marks a key missing from either run `ERROR`. | `git diff <T1 commit> -- src/Canopy_Profiling.hpp` is empty |
 | `comm_wait` is placed only where every rank of that component's `_comm` arrives on every call: function entry, or a block every rank enters (the M2M Allreduce block is entered on all ranks because the shared-cell list is replicated). It is never placed inside a branch on rank-local data. | A barrier some rank skips deadlocks the job. | by reading; T1 lists each site's reachability argument in the log |
 | The wait switch, like `set_reporting`, must be set identically on every rank. It is a no-op without `CANOPY_ENABLE_PROFILING`, and with it off no barrier is called. | Collective precondition; profiling must not change production. | by reading `comm_wait` |
-| Results unchanged. T3's plan lists equal the hash-driven build's. T4's columns are bitwise equal to a serial per-key `m2l_operator_block` loop. T5/T6 either keep results bitwise or are judged by the test T2 names for them. | Every change here is cost-only unless T2 says otherwise. | `testIndexedMatchesLegacy*`; T4's bitwise case |
+| Results unchanged. T3's plan lists equal the hash-driven build's. T4's columns are bitwise equal to a serial per-key `m2l_operator_block` loop. T6 changes the partition at np ≥ 2 on small graphs: it is judged by `TreePartitioner`, by `LaplaceSolve`'s `crossRankAgreement` and `matchesDirectSum`, and by the regenerated np 2 `bitForBitArtifacts` records. | Every change here is cost-only except T6's partition. | `testIndexedMatchesLegacy*`; T4's bitwise case; T6's Gate |
 | Host-parallel loops use `Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>` with a `[&]` lambda; each iteration writes only its own column; no shared scratch outside the lambda. | Precedent (`src/Canopy_CommunicationPlan.hpp:1083-1087`); a hoisted `op[]` buffer is a race. | by reading; T4's bitwise case at 8 threads |
 | Device kernels (T5/T6 only): `KOKKOS_LAMBDA` capturing local copies; no `this`, `[=]` or `KOKKOS_CLASS_LAMBDA`; functions called in kernels are `KOKKOS_INLINE_FUNCTION`. | A captured `this` is a host pointer on the GPU. | `git diff origin/develop...HEAD -- src \| grep -nE 'KOKKOS_CLASS_LAMBDA\|\[=\]\|this->'` empty |
 | Every View names its memory space and is labelled. Host reads of device data follow a fence or `deep_copy`. Each new timer scope ends with a fence or host copy. No View construction per call outside a capacity check. | Timers do not fence on their own; no hot-path allocation. | by reading |
@@ -312,6 +313,10 @@ Rules (the Conventions table repeats them as checkable rows):
   the send buffers.** The compact index keeps the first-emission order, so
   every plan list is bitwise the same. A dedupe pass would reorder sends and
   need the lists re-sorted.
+- **T6 regenerates committed reference data.** The serial METIS partition
+  changes the np 2 partition of `LaplaceSolve`'s 600-particle problem, so the
+  two np 2 records of `tests/data/laplace_solve_P6.txt` are regenerated in
+  T6. The np 1 record does not change.
 - **S4 is parallelized inside the basis, not in `DownwardSweep`.** The single
   call per missing set exists so a basis can share work across keys
   (`src/Canopy_DownwardSweep.hpp:3230-3233`). How to split the loop is
@@ -320,12 +325,15 @@ Rules (the Conventions table repeats them as checkable rows):
 ## Current state
 
 - The clone exists on `opt/multinode-comm-scaling`. `D` exists and holds
-  `stage_T1/` (T1's staged drivers, T2's input), `smoke_T1/` and `logs/`.
+  `stage_T1/` (T1's staged drivers), `smoke_T1/`, `logs/`, `runs_T2/` (the
+  metric baseline every later `compare` names, with `summary.csv`) and
+  `runs_T2_retry/` (T2's complete 13-launch run, the source of the `_hl`
+  numbers).
 - `Canopy::Profiling::set_comm_wait_split` and the six `*_wait` keys exist
   (`src/Canopy_Profiling.hpp:73-115`); `scaling_breakdown -S` records
   `resetup`/`recold`, `-W` and `maintain_replay --comm-wait-split` turn the
   split on. `opt_profile.py summary` names `first_solve` and `<state>_w0`.
-  `run_scale_profile.flux` exists and is not yet run. `stage_opt_profile.sh`
+  `run_scale_profile.flux` exists and has run twice (T2). `stage_opt_profile.sh`
   takes an optional driver list.
 - `CartesianTaylorBasis::build_m2l_operators` is a serial loop
   (`src/Canopy_CartesianTaylorBasis.hpp:1209-1245`). The caller times it as
@@ -447,15 +455,16 @@ reproduces every row of the old one and only adds the new states. The
 `figures/CLAUDE.md` states edit is not done (the loop may not edit a
 `CLAUDE.md`); its text is in the log, T1.
 
-### T2 — Scale measurement at np 16–64 and the attribution — **NOT STARTED**
+### T2 — Scale measurement at np 16–64 and the attribution — **DONE**
 **Depends on:** T1
 **Fill in:** this document's T5 and T6 (through `design-doc-writer`); the log.
 **Removes:** nothing
 **Reference:** Approach, "Hypotheses the measurement separates"; T1's scale
 suite.
 **Do:**
-1. `flux batch $S/run_scale_profile.flux $D/stage_T1 $D/runs_T2`.
-   - 15 launches on 16 nodes.
+1. Submit `$S/run_scale_profile.flux $D/stage_T1 $D/runs_T2` through the loop's
+   job wrapper (`"$TASKLOOP_SUBMIT" --purpose … <script> -- <args>`).
+   - 13 launches on 16 nodes.
    - Expected 8–12 min: the suite job `f3qLZq5fkxWT` took 25 s for `ct_np16`
      and 17 s for `rep_exact_np04`; `-S` adds about a third, plus 10–20 s of
      launch overhead each.
@@ -472,7 +481,7 @@ suite.
    - **process-once** = `cold_w0` − `cold` (`ct`);
    - **per-Solver** = `cold` − `warmA` (`ct`);
    - **per-setup** = `recold` − `warmA` (`ct`);
-   - for the `_sc` and `_hl` variants: the cold excess, and the launch's wall
+   - for the `_hl` variant: the cold excess, and the launch's wall
      from the suite log (`### <cfg> done … <s>s`).
 4. Record, per np, at state `maintain` of `rep_exact`:
    - `commplan_dtt_traversal` and `comm_plan_build`, and the mark bytes
@@ -492,13 +501,28 @@ suite.
    targets) through `design-doc-writer`. Each kept fix gets a target metric in
    `opt_profile.py` form against `$D/runs_T2`.
 **Exit criterion:**
-- The job log ends `### suite status=0`, with 15 done markers and a
+- The job log ends `### suite status=0`, with 13 done markers and a
   provenance commit equal to `$D/stage_T1/COMMIT`.
 - The log carries the step 3 and step 4 tables at np 16, 32 and 64.
 - T5 and T6 each are fine-grained tasks with a metric, or are marked
   **NOT TAKEN** with the numbers that decided it.
 - Failure direction: the reproduction check of step 2 is recorded with its
   numbers. If it failed, the task stopped there, and T5/T6 are unchanged.
+
+**Met.** Job `f3qxAuRVT3VH` (`$D/runs_T2_retry`) ends `### suite status=0`
+with 13 done markers. Its provenance commit `627f09f…` equals
+`$D/stage_T1/COMMIT`, and the binary md5s match T1. The first job,
+`f3qwTC68KD1q` (`$D/runs_T2`), ran 12 of 13 launches to their markers;
+`rep_exact_np64_hl` died there with heap corruption in its first `setup`
+(log, T2). `$D/runs_T2` is the metric baseline: every metric config in it is
+complete, and the retry agrees with it within noise on every metric key. The
+reproduction check passes in both runs. Cold `p2p_ghost_comm` on `rep_exact`
+`first_solve` grows ×6.5 (34.6 → 223.7 ms) and ×7.5 (27.6 → 206.0 ms) from
+np 16 to 64. The log, `## T2`, has the step 3 table (five comm keys × np 16,
+32, 64, plus the `_hl` variant) and the step 4 table (`maintain` at np 16, 32,
+64). T5 is NOT TAKEN with the numbers that decided it. T6 is a fine-grained
+task with the metric `rep_exact_np64:maintain:repartition` against
+`$D/runs_T2`.
 
 ### T3 — Send marks over owned cells — **NOT STARTED**
 **Depends on:** T1
@@ -574,49 +598,117 @@ per-key guards move to the serial pre-pass and are not duplicated.
   shows as an inequality at concurrency 8, not at 1. So the run at 8 is the
   one that can fail, and it is the one the criterion requires.
 
-### T5 — Cold communication fix — **NOT STARTED (defined by T2)**
+### T5 — Cold communication fix — **NOT TAKEN**
 **Depends on:** T2
-**Fill in:** set by T2.
-**Removes:** set by T2.
-**Reference:** T2's tables; `src/Canopy_RegisteredBufferPool.hpp`.
-**Candidates, by the hypothesis T2 confirms:**
-- **H2:** set `MPICH_OFI_STARTUP_CONNECT=1` in Canopy's job scripts. Taken
-  only if, at np 64, the launch wall plus the cold excess falls. This is a
-  launch-environment change and builds nothing. The same setting for Beatnik's
-  `scripts/tuolumne/runtime_env.sh` is a hand-over section (V2).
-- **H5:** have `Solver` reserve its exchange pools from the plan sizes at the
-  end of `setup`, and keep the M2M and M2L shared-locals Allreduce buffers as
-  grow-only members instead of fresh Views (`src/Canopy_UpwardSweep.hpp:612-630`).
-  Taken only if `recold` − `warmA` (H6) shows the cost recurs per setup, since
-  a once-per-`Solver` cost is otherwise only moved.
-- **H6:** whatever per-setup work T2's `recold` names beyond the comm plan
-  that steady maintenance already rebuilds.
+**Fill in:** nothing.
+**Removes:** nothing.
+**Reference:** log, `## T2`, the step 3 table.
 
-H1 needs no fix here: T4 removes the S4 part, and the rest is the cold
-kernel's, which T2 attributes. H3 and H4 have no fix in scope.
-**Additional information needed:** which component T2 measures largest, and
-whether it recurs per setup. T2 answers both.
-**Exit criterion:** set by T2. It names the Gate stems that cover the files
-changed and a target metric against `$D/runs_T2`.
+No cold-comm component that H2, H5 or H6 explains exceeds 10 % of the np 64
+cold solve's `drv_call_wall`, which is 1264.9 ms (`rep_exact_np64`
+`first_solve`; threshold 126.5 ms). In T2's `$D/runs_T2`, slowest-rank
+medians:
+- **H5 (per-Solver, `ct` `cold` − `warmA`):** at most 9.6 ms (`m2l_comm`,
+  np 16).
+- **H6 (per-setup, `ct` `recold` − `warmA`):** at most 2.3 ms.
 
-### T6 — Steady repartition at np 64 — **NOT STARTED (defined by T2)**
-**Depends on:** T2
-**Fill in:** set by T2; for NBX, `migrate_particles`
-(`src/Canopy_TreePartitioner.hpp:927-960`).
-**Removes:** for NBX, the `MPI_Alltoall` of counts and `README.md`'s
-"Nonblocking-consensus peer discovery in particle migration" entry
-(`:523-541`). For a small-tree serial partition, its `README.md` entry
-(`:650-664`).
-**Reference:** `README.md:523-541`, `:650-664`.
-**Additional information needed:** which sub-phase grows (T2 step 4), and
-whether `repartition_wait` shows that the growth is skew. A small-tree serial
-METIS partition changes the partition, and with it the committed np 2
-references of `LaplaceSolve.bitForBitArtifacts` (`README.md:658-660`).
-Regenerating them is a decision for the user, raised in T2 before T6 is
-written that way.
-**Exit criterion:** set by T2. For NBX it is the `TreePartitioner` stem at
-SERIAL np 1–6 and HIP np 1–4, plus the target metric
-`rep_exact_np32,rep_exact_np64:maintain:repartition` against `$D/runs_T2`.
+  The second sample, `$D/runs_T2_retry`, gives at most 10.3 and 5.1 ms.
+- **H2 (off-node peers):** with the wait split on, the cold transfers are
+  at or near steady. At np 16 / 32 / 64, `p2p_ghost_comm` moves
+  7.3 / 8.0 / 10.1 ms against 4.9 / 5.1 / 9.0 ms steady. `m2l_comm`,
+  `m2l_allreduce` and `l2l_comm` move 0.9–6.8 ms.
+
+The cold excess is H1 plus one first-call cost:
+- **H1.** The `_wait` keys sum to 1033.9 / 426.0 / 614.6 ms per cold
+  evaluation. They absorb the cold S4 build (excess 148.8 ms at np 64, which
+  T4 targets) and the cold M2L kernel (excess 168.8 ms at np 64; 442.7 and
+  470.8 ms at np 16 and 32).
+- **The M2M Allreduce's first call:** 271 / 144 / 216 ms in the transfer
+  itself, not growing with np, and with no per-Solver or per-setup part (H3
+  is the candidate).
+
+H3 and H4 have no fix in scope. With `HIP_ENABLE_DEFERRED_LOADING=0`
+(`rep_exact_np64_hl` in `$D/runs_T2_retry`), the cold M2L kernel excess is
+138.8 against 154.2 ms, and the cold wall does not fall. The H2 launch-environment candidate
+(`MPICH_OFI_STARTUP_CONNECT=1`) has neither a signal nor a documented
+variable (log, T1), so hand-over row B6 does not apply.
+
+### T6 — Serial METIS partition for small per-rank graphs — **NOT STARTED**
+**Depends on:** T2; T3 (it creates the Gate script `scripts/tuolumne/run_ctest_mncs.flux`)
+**Fill in:**
+- `src/Canopy_TreePartitioner.hpp`:
+  - a member `int _serial_partition_vertices_per_rank = 512;` and a public
+    `void set_serial_partition_vertices_per_rank( int v )` beside the
+    accessors (`:156-160`). `v` is a vertex count per rank, `v >= 0`, and 0
+    disables the serial path. Throw `std::invalid_argument` for `v < 0`.
+  - `partition_cells` (`:415-720`) and its comment (`:276-287`).
+- `tests/tstTreePartitioner.hpp`: a new
+  `TEST( TreePartitioner, testSerialPartitionPath )` after
+  `testRefreshKeepsPartition` (`:1158`).
+- `tests/data/laplace_solve_P6.txt`: the two np 2 records, regenerated.
+- `docs/design.md`, "Load Balancing" (`:13-`): one paragraph on the serial
+  path and its threshold.
+**Removes:** the np 2 records `(2,0)` and `(2,1)` of
+`tests/data/laplace_solve_P6.txt`, which the regenerated ones replace.
+`README.md`'s "Partition cost on small trees" entry (`:665-681`) stays until
+V0 keeps T6; V2 deletes it then.
+**Reference:** T2's step 4 table (log, `## T2`): at np 64,
+`partition_parmetis` carries 91.6 ms of `repartition`'s 93.3 ms growth from
+np 32. The graph is about 23.1k non-shared vertices at every np, so about 360
+per rank at np 64 and about 720 at np 32. The METIS 5.1.0 library is already
+linked beside ParMETIS 4.0.3 (`libmetis.so` on every target's link line), and
+`<parmetis.h>` includes `<metis.h>`.
+**Do:**
+1. In `partition_cells`, compute
+   `serial = _comm_size > 1 && _serial_partition_vertices_per_rank > 0 && n < static_cast<long long>( _serial_partition_vertices_per_rank ) * _comm_size`
+   right after the vertex-count check (`:494-501`). `n` agrees on every rank,
+   so every rank takes the same branch.
+2. Serial: rank 0 supplies every vertex. Set `supplier[m] = 0` for all `m`
+   (`:509-522`) before `vtxdist` is built, so rank 0's rows are the whole
+   graph in global IDs 0…n−1 and other ranks have none. Graph building is
+   otherwise unchanged.
+3. Inside the existing `TIMER_PARTITION_PARMETIS` scope (`:611-680`),
+   serial: rank 0 calls `METIS_PartGraphKway` on `xadj`/`adjncy`/`vwgt`/`adjwgt`
+   with `ncon`, `nparts = _comm_size`, the same `tpwgts` and `ubvec`, and
+   `METIS_OPTION_SEED = 15`, `METIS_OPTION_NUMBERING = 0`. It covers both
+   `partition` and `repartition`, because METIS has no adaptive mode. The
+   status check reuses `pm_failed`, with the message naming
+   `METIS_PartGraphKway`. Skip `MPI_Comm_split` in the serial branch. The
+   existing `MPI_Allgatherv` (`:677-679`), with every count 0 except rank 0's,
+   delivers the parts to every rank. The part-range check and `result` stay
+   as they are. Timer keys are unchanged (Conventions).
+4. The test builds a tree of at least a few hundred cells. It calls
+   `partition_cells` with the threshold set to 0 (ParMETIS) and to `1 << 30`
+   (serial), for `adaptive` false and true. In each case it asserts that
+   every non-shared cell has a part in `[0, nprocs)`, that the map's hash
+   agrees across ranks (`MPI_Allreduce` min = max), and, at np ≥ 2, that more
+   than one rank receives cells. A negative threshold throws
+   `std::invalid_argument`.
+5. Commit `[T6]`.
+   `make -j 32 Canopy_Test_TreePartitioner_MPI_SERIAL Canopy_Test_TreePartitioner_MPI_HIP Canopy_Test_LaplaceSolve_MPI_SERIAL Canopy_Test_LaplaceSolve_MPI_HIP`.
+6. Before regenerating, run Gate
+   `t6pre '^Canopy_Test_LaplaceSolve_MPI_SERIAL_np_[12]$' -`. This is the
+   failure direction: `bitForBitArtifacts` at np 2 fails against the old np 2
+   records, and np 1 passes.
+7. Regenerate as `tests/tstLaplaceSolve.hpp:56-66` describes: run the SERIAL
+   test at np 1 and 2 with `CANOPY_LAPLACE_SOLVE_REGENERATE=<dir>` through
+   the Gate's extra-command slot, and concatenate the parts into
+   `tests/data/laplace_solve_P6.txt` under its header. Commit `[T6]`.
+**Exit criterion:**
+- Gate
+  `t6 '^Canopy_Test_(TreePartitioner|LaplaceSolve)_MPI_SERIAL_np_[1-6]$' '^Canopy_Test_(TreePartitioner|LaplaceSolve)_MPI_HIP_np_[1-4]$'`
+  passes at the final T6 commit.
+- `git diff <T6 code commit>^ -- tests/data/laplace_solve_P6.txt` changes
+  only the np 2 records. The np 1 record is byte-identical, since np 1 does
+  not take the serial path.
+- The build log has no new warning.
+- Failure direction: the `t6pre` Gate shows `bitForBitArtifacts` failing at
+  np 2 against the old references. That shows the np 2 solve took the serial
+  path.
+- Target metric for V0:
+  `--metric 'rep_exact_np64:maintain:repartition'` against `$D/runs_T2`
+  (117.67 ms there). `repartition` includes migration, so the larger moves a
+  non-adaptive partition may cause count against the metric.
 
 ### V0 — Re-measure on the branch, judge each fix, integration check — **NOT STARTED**
 **Depends on:** T3, T4, T5, T6 (each DONE or NOT TAKEN)
@@ -635,7 +727,7 @@ acceptance rule".
    - T3: `--metric 'rep_exact_np16,rep_exact_np32,rep_exact_np64:maintain:commplan_dtt_traversal'`;
    - T4: `--metric 'rep_exact_np16,rep_exact_np32,rep_exact_np64:first_solve:ilist_s4_op_table_build'`
      and `--metric 'ct_np16,ct_np32,ct_np64:cold:ilist_s4_op_table_build'`;
-   - the T5 and T6 metrics T2 defined.
+   - T6: `--metric 'rep_exact_np64:maintain:repartition'` (T5 is NOT TAKEN).
 5. Apply the acceptance rule. A comm-dominated metric within 5 points of 0 %
    gets a second suite run before its verdict. Revert each rejected fix, and
    rerun only the Gate stems of the code it reverted. If anything was
@@ -806,3 +898,15 @@ it and the previous barrier, not to the comm key it precedes.
 rc 139 after their markers (`Known_issues.md`). **Presents as:** rc 139
 everywhere. **Distinguishing:** the done marker. A launch without it failed,
 whatever its rc.
+
+**R8 — The serial partition moves more cells per rebalance.** METIS has no
+adaptive mode. A serial repartition therefore starts from scratch, where
+`ParMETIS_V3_AdaptiveRepart` starts from the current owners, and can migrate
+far more particles. **Presents as:** V0's
+`rep_exact_np64:maintain:repartition` falls less than `partition_parmetis`
+does, or rises, while `partition_parmetis` falls. Steady `comm_plan_build` or
+`drv_call_wall` at `maintain` may rise too. **Distinguishing:** the remainder
+(`repartition` − `partition_graph` − `partition_parmetis`) against T2's 11.2
+ms at np 64. **Action:** V0 judges by the metric as written. A REJECT records
+the remainder's growth in the log, for a later design to weigh METIS's
+`METIS_PartGraphKway` with a migration-aware refinement.

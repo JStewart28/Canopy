@@ -240,3 +240,198 @@ driver's `rep_id` (warm-ups are numbered `-(warmups-1) … 0`).
 
 **Affects:** T2: the suite has 13 launches, so step 1's count and the exit
 criterion's "15 done markers" read 13.
+
+## T2
+
+**Commits:** the `[docs]` commit that marks T2 DONE (design doc and this
+section). T2 changes no code.
+**Jobs:** both run `scripts/tuolumne/opt_profile/run_scale_profile.flux` on
+the system queue (pbatch, 16 nodes; the loop's 1-node allocation could not
+hold them), from the stage `$D/stage_T1`. Job logs are in
+`/p/lustre5/stewartj/Canopy/opt_multinode_comm_scaling/logs/canopy-scale-profile.<jobid>.log`.
+Both record provenance commit `627f09f245ca16fea8b94600e9e40a09d9a8c836`
+(equal to `$D/stage_T1/COMMIT`), uncommitted empty, and md5s
+`maintain_replay` `c096db46…` and `scaling_breakdown_ct` `39a4b5c6…`, both
+matching T1.
+- `f3qwTC68KD1q` → `$D/runs_T2/` (launch logs, `summary.csv`). 12 of 13
+  launches reached their done markers, `rep_exact_np64_hl` failed, and the
+  job ends `### suite status=1`. Queue about 80 min, run 325 s. **This
+  directory is the metric baseline** that every later `compare` names: all
+  12 metric configs are complete in it, and the step 3/4 tables below are
+  from it. Keep it where it is.
+- `f3qxAuRVT3VH` → `$D/runs_T2_retry/` (launch logs, `summary.csv`). All 13
+  done markers, and the job ends `### suite status=0`. This job meets the
+  exit criterion. It is the source of the `_hl` numbers and a second sample
+  of every other figure. Queue 26 min, run 5.6 min.
+
+**Decisions (settled before this session):** the suite has no `_sc` variant
+(T1), so H2 is read from the np 16 → 64 growth of the cold excess with
+off-node peers alone. No build: T2 runs `$D/stage_T1` as is. T5 and T6 keep
+their IDs; splitting, adding or reordering tasks needs the user.
+
+**User decisions (this session):**
+- **Failed `_hl` launch:** resubmit the unchanged suite once, and stop T2 if
+  `_hl` failed again. The retry went into `$D/runs_T2_retry` so that
+  `$D/runs_T2` stays as it is. It passed.
+- **T6:** written as the small-tree serial METIS partition. The committed
+  np 2 references of `LaplaceSolve.bitForBitArtifacts` are regenerated as
+  part of T6, and the build budget gains the two `LaplaceSolve` targets.
+
+**Session decisions:**
+- **The metric baseline stays `$D/runs_T2`,** not the retry. Every metric
+  config is complete there. T5/T6/V0 already name it. The retry agrees
+  within run-to-run noise on everything a metric reads: steady
+  `repartition` at np 64 is 117.7 vs 118.8 ms, `partition_parmetis` 101.9
+  vs 102.4, and cold `ilist_s4_op_table_build` 186.4 vs 184.6.
+- **T6 shape:** a public setter `set_serial_partition_vertices_per_rank`
+  (default 512, 0 disables) lets the new test force either path. Below the
+  threshold, rank 0 supplies every vertex, so the existing graph build and
+  `MPI_Allgatherv` serve unchanged. T6 also depends on T3, which creates
+  the Gate script. At 512, only np 64 of the replay takes the serial path
+  (about 360 vertices per rank, against about 720 at np 32).
+- **T6 risk R8 added:** METIS has no adaptive mode, so a serial
+  repartition may migrate more. The metric `repartition` includes
+  migration, so this counts against it.
+
+**Doc corrections (cosmetic):** T2 step 1 and the exit criterion read 13
+launches / 13 done markers (12 in the np loop plus `rep_exact_np64_hl`); step
+3's last bullet reads "for the `_hl` variant"; step 1's submission goes
+through the loop's job wrapper. The Approach "Fixes" T5/T6 entries, the
+"Results unchanged" Conventions row, a deviation bullet (T6 regenerates
+reference data), V0 step 4's T6 metric and the Build budget's T5/T6 rows
+follow the T5/T6 rewrite. The README "Partition cost on small trees" entry is
+at `README.md:665-681` (the np 2 references sentence at `:676-677`); NBX's is
+at `:538-556`.
+
+**The `_hl` failure in the first run (not reproduced).** In `f3qwTC68KD1q`,
+`rep_exact_np64_hl` (`env HIP_ENABLE_DEFERRED_LOADING=0 maintain_replay …`)
+exited rc 134 with no done marker. Its log (`$D/runs_T2/rep_exact_np64_hl.log`)
+has `REPLAY_CONFIG` and no `CANOPY_TIMER` line: it died in the first `setup`.
+Two ranks print `double free or corruption (!prev)` and one `corrupted size
+vs. prev_size`. Ranks 52 and 60 then abort in `MPI_Barrier(MPI_COMM_WORLD)`
+with `OFI poll failed … PTLTE_NOT_FOUND`, because a peer had died. Flux:
+`task rank 9 on host tuolumne1289 exited (Aborted)` at 37.9 s. The identical
+launch in `f3qxAuRVT3VH` completed. So the failure is intermittent; it was
+seen only with the variable set. It is recorded in `Known_issues.md`.
+
+**Reproduction check (step 2): passes.** `rep_exact_np{16,32,64}`
+`first_solve`, ms per evaluation, slowest rank: `p2p_ghost_comm` 34.6 /
+449.6 / 223.7 (×6.5 from np 16 to 64, peak at np 32); `l2l_comm` 451.3 /
+456.2 / 301.0 (×0.67). The bubble's figures are 6.6 → 157.3 and 15.0 → 120.1.
+`p2p_ghost_comm` passes the ≥ 3× rule; `l2l_comm` is already large at np 16
+here. Each figure is one sample per process (R2).
+
+**Step 3 table** (ms, `median_max_s`). excess = `rep_exact` `first_solve` −
+`solve`; skew = `rep_exact_*_wt` `first_solve` `<key>_wait`; wt xfer = the
+`_wt` run's split transfer at `first_solve` (attribution only); process-once
+= `ct` `cold_w0` − `cold`; per-Solver = `cold` − `warmA`; per-setup =
+`recold` − `warmA`.
+
+| np | key | excess | skew | wt xfer | process-once | per-Solver | per-setup |
+|---|---|---|---|---|---|---|---|
+| 16 | `m2m_allreduce` | 378.8 | 5.0 | 271.0 | 7.8 | −3.4 | −6.7 |
+| 16 | `m2l_comm` | 55.8 | 56.3 | 4.8 | −2.2 | 9.6 | 1.8 |
+| 16 | `m2l_allreduce` | 414.7 | 413.0 | 0.9 | 8.1 | −15.0 | −17.4 |
+| 16 | `l2l_comm` | 448.2 | 559.3 | 1.7 | 2.5 | −2.1 | −2.1 |
+| 16 | `p2p_ghost_comm` | 29.7 | 0.3 | 7.3 | 2.1 | −0.1 | −2.7 |
+| 32 | `m2m_allreduce` | 265.1 | 3.4 | 143.7 | 8.2 | 0.6 | 0.2 |
+| 32 | `m2l_comm` | 67.6 | 70.8 | 5.2 | −1.1 | 6.3 | 2.3 |
+| 32 | `m2l_allreduce` | 410.9 | 110.5 | 1.4 | 11.2 | −5.1 | −3.7 |
+| 32 | `l2l_comm` | 453.2 | 241.0 | 1.4 | 8.1 | 0.1 | 1.7 |
+| 32 | `p2p_ghost_comm` | 444.5 | 0.3 | 8.0 | 8.8 | 1.5 | 1.6 |
+| 64 | `m2m_allreduce` | 212.7 | 7.1 | 216.3 | 15.3 | −0.8 | −2.3 |
+| 64 | `m2l_comm` | 14.3 | 64.1 | 6.8 | −0.8 | 6.6 | 1.2 |
+| 64 | `m2l_allreduce` | 109.1 | 122.8 | 1.4 | 13.1 | −9.4 | −3.2 |
+| 64 | `l2l_comm` | 298.4 | 420.2 | 1.5 | 1.9 | −0.0 | −0.1 |
+| 64 | `p2p_ghost_comm` | 214.8 | 0.4 | 10.1 | 1.7 | 1.3 | 0.1 |
+
+`_hl` variant (from `$D/runs_T2_retry`, against that run's
+`rep_exact_np64`; one sample each): the cold excess of `m2l_kernel` is
+138.8 vs 154.2 ms, `ilist_s4_op_table_build` 148.4 vs 145.7, and
+`drv_call_wall` at `first_solve` 1047.6 vs 978.9. The comm keys are within
+the cold run-to-run spread (`l2l_comm` 253.9 vs 217.0, `p2p_ghost_comm`
+239.3 vs 197.1). The launch walls are 20 s and 20 s
+(`### rep_exact_np64_hl done rc=139 20s`, `### rep_exact_np64 done rc=139
+20s`). So lazy code-object loading (H4) is at most about 15 ms of the cold M2L
+kernel's excess, and turning it off does not lower the total.
+
+Reading (R6: per evaluation, the `_wait` keys sum to 1033.9 / 426.0 /
+614.6 ms at np 16 / 32 / 64):
+- `m2l_comm`, `m2l_allreduce` and `l2l_comm`: the excess is wait (H1). Once
+  peers are synchronized, each cold transfer is at or below its steady
+  value. The cold work before those barriers carries the skew: at np 64,
+  `ilist_s4_op_table_build` excess 148.8 ms and `m2l_kernel` excess 168.8 ms
+  (442.7 and 470.8 ms at np 16 and 32).
+- `p2p_ghost_comm`: its own wait is 0.3 ms, but with the earlier barriers
+  in place its transfer is 7.3 / 8.0 / 10.1 ms against 4.9 / 5.1 / 9.0 ms
+  steady. So the unsplit excess is skew from upstream (R6), and the
+  off-node-peer growth H2 would predict is at most about 1–3 ms.
+- `m2m_allreduce`: the excess is in the call (wait ≤ 7 ms; split transfer
+  271 / 144 / 216 ms). It does not grow with np, so it is not H2. `ct`
+  shows no per-Solver or per-setup part. It is a first-call cost (H3 is the
+  candidate), as T1's np 4 smoke found.
+- `ct` does not reproduce the replay's cold magnitudes. `ct` `cold_w0`
+  `drv_call_wall` is 137.5 / 106.4 / 96.2 ms, and its cold S4 is about 15 ms,
+  against the replay's `first_solve` walls of 2008.8 / 2223.4 / 1264.9 ms and
+  cold S4 of 275.4 / 228.0 / 186.4 ms. The per-Solver and per-setup columns
+  are therefore upper bounds from a lighter cold path, and all of them are
+  ≤ 9.6 ms.
+
+**Step 4 table** (`rep_exact` `maintain`, ms, n = 12 levels; cells is the
+median of the records' `cells=`, identical at every np; marks = `2 × cells ×
+np` bytes).
+
+| np | cells | marks (B) | `commplan_dtt_traversal` | `comm_plan_build` | `repartition` | `partition_graph` | `partition_parmetis` | remainder | `repartition_wait` (`_wt`) |
+|---|---|---|---|---|---|---|---|---|---|
+| 16 | 23,632 | 756,224 | 13.06 | 119.76 | 25.06 | 5.25 | 9.36 | 10.45 | 1.59 |
+| 32 | 23,632 | 1,512,448 | 8.16 | 106.04 | 24.34 | 4.90 | 10.27 | 9.17 | 1.44 |
+| 64 | 23,632 | 3,024,896 | 5.11 | 99.18 | 117.67 | 4.63 | 101.88 | 11.16 | 2.01 |
+
+From np 32 to 64, `repartition` grows by 93.3 ms, and `partition_parmetis`
+carries 91.6 ms of it. The remainder (migration and ownership refresh,
+including the `MPI_Alltoall` of counts NBX targets) is flat at 9–11 ms, and
+`repartition_wait` is ≤ 2 ms, so the growth is not skew. At np 64 the
+partition has about 370 cells per rank.
+
+**T5 (step 5): NOT TAKEN by the step's rule.** 10 % of the np 64 cold solve's
+`drv_call_wall` is 126.5 ms. Of the components H2, H5 or H6 can explain, the
+largest is per-Solver `m2l_comm` at 9.6 ms (np 16). Per-setup is ≤ 2.3 ms.
+The cold-transfer growth an H2 reading allows is ≤ 3 ms for
+`p2p_ghost_comm` and nothing for the others. The cold excess is H1 (waits:
+skew from cold S4, which T4 targets, and from the cold M2L kernel) plus the
+M2M Allreduce's first-call cost.
+
+**Second sample (`$D/runs_T2_retry`).** The retry repeats every reading
+above. Reproduction: `p2p_ghost_comm` `first_solve` 27.6 / 443.1 / 206.0 ms
+(×7.5). The `_wait` sums are 982.5 / 481.3 / 585.0 ms. Per-Solver is at most
+10.3 ms and per-setup at most 5.1 ms. Steady `repartition` is 24.2 / 25.3 /
+118.8 ms and `partition_parmetis` 8.7 / 10.6 / 102.4 ms. One figure moves a
+lot: the M2M Allreduce's first call, 434.9 / 483.5 / 414.3 ms at
+`first_solve` against 380.5 / 267.2 / 215.2 ms in `runs_T2`. That variation
+also moves the np 64 cold `drv_call_wall` (1441.8 against 1264.9 ms). A
+first-call cost is one sample per process, so this is R2's warning in
+practice: no metric should rest on a cold M2M Allreduce figure.
+
+**T6 (step 6):** `partition_parmetis` carries the growth. Of the
+candidates, NBX targets the remainder, which does not grow, so NBX is not
+taken. The small-tree serial METIS partition targets `partition_parmetis`,
+and T6 is written that way (user decision above). Its target metric is
+`rep_exact_np64:maintain:repartition` against `$D/runs_T2` (117.67 ms). Its
+Gate is `TreePartitioner` and `LaplaceSolve` at SERIAL np 1–6 and HIP np 1–4,
+with a pre-regeneration Gate where `bitForBitArtifacts` at np 2 must fail.
+Optimization noted for `Optimizations.md` (V2 writes it): the M2M
+Allreduce's first call (215–484 ms cold at np 16–64, 1.7–2.5 ms steady) is
+the largest single cold cost no task targets.
+
+**Affects:**
+- T5: NOT TAKEN, with the numbers in its entry. It has no metric.
+- T6: rewritten as the serial METIS partition. Depends on T2 and T3; 4
+  targets; metric `rep_exact_np64:maintain:repartition` against
+  `$D/runs_T2`; regenerates the np 2 `LaplaceSolve` records.
+- V0: step 4's metrics are T3's, T4's and T6's
+  (`rep_exact_np64:maintain:repartition`), against `$D/runs_T2`. T5 counts
+  as NOT TAKEN for V0's dependency.
+- V2: B6 does not apply (no H2 fix). B1's cold half is settled only by T4
+  kept plus T2's attribution to H1/H3/H4. B5's NBX bullet takes "not taken"
+  with the step 4 numbers. The M2M Allreduce first-call cost goes into
+  `Optimizations.md`.
