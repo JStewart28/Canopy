@@ -176,3 +176,57 @@ after a `ParticleCount` setup is likely to do. It is recorded in
 - T3/T4: `[Canopy diag] partition` carries `c0_adaptive`/`c0_kway` and a
   `method=AdaptiveRepart->PartKway` value, but replay runs print no diag
   lines.
+
+## T1 review
+
+**Verdict:** Passed
+**Reviewed:** `77e0061^..c364a41` (code through `095e77c`; `c364a41` is
+`docs/design.md` only; `tasks/` commits excluded)
+**Evidence:** implementing session's job `f3qwnVuBHpZ5`, output read, no
+verification job. Script `scripts/tuolumne/run_ctest_near_field_balance.flux t1 'CommunicationPlan|TreePartitioner' serial`;
+job log `build-tuolumne/canopy-ctest-nfb.f3qwnVuBHpZ5.log`, LastTest
+`build-tuolumne/ctest-nfb-t1-serial.f3qwnVuBHpZ5.LastTest.log`. Flux:
+COMPLETED, return code 0, queue wait 30.6 min (submit 12:33:31, start
+13:04:10), run time 1.8 min. Provenance: the job echoes `git HEAD: 095e77c`
+with clean `git status -- src tests`, and binary md5s
+`65c908ab…` (CommunicationPlan) and `7bce970b…` (TreePartitioner), which
+match the binaries in `build-tuolumne/tests/` now.
+`git diff 095e77c..HEAD -- src tests examples CMakeLists.txt cmake` is empty,
+so nothing was recompiled. Pass direction: 12/12 ctest entries pass,
+`rc_serial=0 rc_hip=skipped`, and 42 `[ OK ]` lines for `p2pLeafWork` and
+`nearFieldWorkBalance` (2 tests × 21 rank instances). `[nfb]` count/near:
+np 2 1.3636/1.0283, np 3 1.7618/1.0498, np 4 1.5717/1.0494, np 5
+1.8267/1.0499, np 6 2.1861/1.0300, fallback 0. All count values are ≥ 1.20
+and all near values ≤ 1.10. Failure direction: the one-short `leaf_work`
+`EXPECT_TRUE( threw )` plus the `MPI_Barrier` sit in `nearFieldWorkBalance`,
+which passes at np 1–6. The unbuilt-plan `std::logic_error` sits in
+`p2pLeafWork`, which passes at np 1–6. `build-t1.log`, `build-t1-diag.log`
+and `build-t1-kway.log` have no warnings (`BUILD_EXIT 0`).
+`git grep 'H2 SCRATCH\|H2SCR' src` is empty.
+
+Checks made by reading:
+- `ParticleCount` path: the `solve( use_adaptive )` lambda makes the same
+  ParMETIS call with the same arguments, then the same `pm_failed`
+  `MPI_Allreduce` and parts `MPI_Allgatherv`, in the original order. The
+  graph section changes only the constraint-0 comment and the size flag in
+  `n_minmax`.
+- The weight `MPI_Allreduce`s run on every rank whenever `leaf_work` is
+  given at np > 1, before the `MPI_Comm_split`.
+- The AdaptiveRepart check compares against `_imbalance_tolerance`. That
+  member stores `1 + imbalance_tolerance` (`src/Canopy_TreePartitioner.hpp:159`),
+  so the threshold is right. The check reads only gathered (replicated)
+  data.
+- Under profiling, the diag `gather_w0` runs outside the `_rank == 0`
+  branch and is skipped only when `all_w0` is already filled.
+- Convention greps are empty: no `MPI_COMM_WORLD`, `KOKKOS_ENABLE_`,
+  `View<` or `parallel_` in `src`; no `…WithWork`/`…Weighted` names; no
+  history wording; no CMake change. No `idx_t` is assigned from an unscaled
+  work value.
+- Script candidates were all false positives: M3 hits are host
+  `std::vector`s, and S2 hits are prose comments.
+- Recorded departures are settled and not findings: the private
+  `_repartition`, the PartKway rerun (the user chose option A), the
+  `replication_depth = max_depth` fixture, and the `[nfb-fixture]` and
+  `[nfb-diag]` lines.
+
+**Affects:** none
