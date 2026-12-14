@@ -461,8 +461,17 @@ gradient stores are at `src/Canopy_P2P.hpp:1220-1236`.
    both modes.
 4. Add one `TEST` to each of `tstLaplaceSolve.hpp` and
    `tstCartesianTaylorSolve.hpp`, named `solveOutputsSelectWork`, on the
-   file's existing multi-rank fixture with `NComps = 3`. One tree, then in
-   order:
+   file's own particle set and configuration constants: `LS_NCOMPS = 1` in
+   LaplaceSolve (`tests/tstLaplaceSolve.hpp:137`), `CTS_NCOMPS = 3` in
+   CartesianTaylorSolve (`tests/tstCartesianTaylorSolve.hpp:150`). The
+   `NComps = 3` per-component loops are covered by the CartesianTaylorSolve
+   case; P2P's and L2P's guarded loops are basis-independent. Neither
+   fixture hands its callback the solver (`with_laplace_solve`,
+   `tests/tstLaplaceSolve.hpp:807-808`; `with_cartesian_taylor_solve`,
+   `tests/tstCartesianTaylorSolve.hpp:497-499`), so each case has its own
+   short body that sets up one solver, in the pattern of
+   `testReportingSwitch` (`tests/tstLaplaceSolve.hpp:2362-2380`). One tree,
+   then in order:
    - (a) `PotentialAndGradient` → copy `potential` P₀ and `gradient` G₀.
    - (b) `PotentialAndGradient` again → G₁, P₁. The floors are
      `f_G = max|G₁−G₀|` and `f_P = max|P₁−P₀|`.
