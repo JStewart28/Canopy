@@ -46,4 +46,44 @@ departed from the task's stated **Do** steps, and why — a task marked `**DONE*
 that was done differently than it was written is the quietest way for a design
 to stop describing the code.
 
-(No entries yet.)
+## S1
+
+**Commits:** `c23aedf` (`docs(tasks): mark solve-work-trim S1 done; cite fee4db3 for opt-ilist-build T2`, design doc only), then the commit that adds this section and `tasks/handover_solve-work-trim.md` (`docs(tasks): Beatnik hand-over B1 for solve-work-trim S1`). No Beatnik commits.
+
+No jobs: S1 builds and runs nothing.
+
+- **Do step 1, staleness check.** `grep -n "std::unordered_set<M2LKey"
+  src/Canopy_DownwardSweep.hpp` prints one line, `:2612`. Brace matching from
+  `if ( !_dense_key_classify )` at `:2351` closes the branch at `:2759`, so the
+  set is hash-map-path only. The dense path's count is at `:2968-2981`
+  (`_m2l_demanded_op_count = static_cast<int>( std::min( n_distinct_sz, demand_cap ) )`
+  under `TIMER_ILIST_S3_INSTRUMENTATION`). Both defaults read
+  `bool dense_key_classify = true;` (`src/Canopy_Solver.hpp:170`, Beatnik
+  `src/Beatnik_Params.hpp:532`). The entry is stale; B1 was written.
+- **Beatnik read at `035c18a`**, from
+  `git -C /g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik rev-parse --short HEAD`
+  (read-only; no other git command was run in the Beatnik clones). The entry
+  sits at `Optimizations.md:145-149` there, as the design cites.
+- **`0e34dc4` → `fee4db3`.** The design cited opt-ilist-build T2 as `0e34dc4`,
+  which does not resolve here: PR #26 was squash-merged as `fee4db3`
+  ("Opt/ilist build (#26)"), an ancestor of `develop` and `HEAD`. The design
+  (`:43`, `:377`, S1 Do step 3) now cites `fee4db3`, keeping `0e34dc4` only as
+  the pre-squash T2 commit. B1's **Applies when:** and **Evidence:** cite
+  `fee4db3`; `0e34dc4` appears only as the T2 commit named in
+  opt-ilist-build's log. The design's Current state line about the hand-over
+  file was updated to say it now exists.
+- **Decisions taken as given (from the prompt):** the header's **Canopy
+  commits:** reads "none yet (T1 not started)"; **Canopy branch:** reads
+  `opt/solve-work-trim`, not merged; **Sections:** lists B1 as advisory, since
+  no build breaks without it. B1's **Edit:** quotes the whole five-line bullet
+  verbatim, from "- **Profiling builds' demanded-key set costs 11–33 % of
+  stage 3.**" through "Observed in canopy_profiling O9 (`## O9`)."
+- **Implementation choices.** B1's **Verify:** adds a second grep confirming
+  the following "Canopy always computes the potential" entry survives, so an
+  over-deletion is caught. The hand-over grep counts 5 fields for 1 `## B`
+  section; the four header lines each match `^\*\*…:\*\*`.
+
+**Affects:** H1 updates the hand-over header lines S1 wrote (**Canopy
+commits:**, **Canopy branch:**, **Sections:**) and adds B2; B1's anchors are
+recorded at Beatnik `035c18a`, and H1 re-reads Beatnik HEAD and updates
+**Beatnik read at:** if it has moved.
