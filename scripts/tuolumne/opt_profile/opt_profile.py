@@ -19,10 +19,14 @@
 (<config>.log). A summary row is one (config, state, key):
 
   scaling_breakdown logs (lap_*, ct_*): the median over every measured call
-    of that state (warm-up reps excluded, every step of maintain/tsolve
-    pooled) of the across-rank mean (median_mean_s) and max (median_max_s).
+    of that state (every step of maintain/tsolve pooled) of the across-rank
+    mean (median_mean_s) and max (median_max_s). Measured reps give the
+    driver's states (setup, cold, warmA, resetup, recold, maintain, tsolve,
+    warmB); warm-up reps (rep id <= 0) give the same states suffixed _w0
+    (cold_w0 is the first cold solve in the process).
   maintain_replay logs (rep_*): the driver's own REPLAY_MEDIAN lines, the
-    median over the evaluated levels.
+    median over the evaluated levels, plus state first_solve: the single
+    solve after setup at the first level (n = 1).
 
 A metric SPEC is  CONFIGS:STATE:KEY[+KEY...]  where CONFIGS is a config name,
 a comma-separated list, or a glob (ct_*). The metric's value is the sum of the
@@ -48,17 +52,15 @@ KV = re.compile(r"(\w+)=(\S+)")
 
 
 def parse_scaling(path):
-    cfg = {}
     vals = {}
     with open(path, errors="replace") as f:
         for line in f:
-            if line.startswith("### CANOPY_SCALING config"):
-                cfg = dict(KV.findall(line))
-            elif line.startswith("CANOPY_TIMER "):
+            if line.startswith("CANOPY_TIMER "):
                 d = dict(KV.findall(line))
-                if int(d["rep"]) < int(cfg.get("warmups", 1)):
-                    continue
-                k = (d["state"], d["key"])
+                state = d["state"]
+                if int(d["rep"]) <= 0:
+                    state += "_w0"
+                k = (state, d["key"])
                 vals.setdefault(k, ([], []))
                 vals[k][0].append(float(d["mean_s"]))
                 vals[k][1].append(float(d["max_s"]))
@@ -68,9 +70,17 @@ def parse_scaling(path):
 
 def parse_replay(path):
     out = {}
+    first = None
     with open(path, errors="replace") as f:
         for line in f:
-            if line.startswith("REPLAY_MEDIAN "):
+            if line.startswith("REPLAY_CONFIG "):
+                first = dict(KV.findall(line)).get("first")
+            elif line.startswith("CANOPY_TIMER "):
+                d = dict(KV.findall(line))
+                if d["state"] == "solve" and d.get("level") == first:
+                    out[("first_solve", d["key"])] = (float(d["mean_s"]),
+                                                      float(d["max_s"]), 1)
+            elif line.startswith("REPLAY_MEDIAN "):
                 d = dict(KV.findall(line))
                 out[(d["state"], d["key"])] = (float(d["median_mean_s"]),
                                                float(d["median_max_s"]),

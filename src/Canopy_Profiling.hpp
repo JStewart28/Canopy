@@ -14,6 +14,8 @@
 
 #include "Canopy_Config.hpp"
 
+#include <mpi.h>
+
 // ---------------------------------------------------------------------------
 // Profiling level hierarchy
 //
@@ -66,6 +68,48 @@ inline void set_reporting( bool on ) { reporting_flag() = on; }
 inline bool reporting_enabled() { return false; }
 
 inline void set_reporting( bool ) {}
+#endif
+
+// ---------------------------------------------------------------------------
+// Run-time comm-wait split, default off. When on, comm_wait( comm, key )
+// times an MPI_Barrier on `comm` into `key`. Each call sits immediately
+// before a communication scope, outside it, so the scope's own key keeps
+// only the transfer and the wait key takes the time spent waiting for the
+// slowest rank. The barrier perturbs what follows it: for attribution runs
+// only.
+//
+// PRECONDITION: set identically on every rank, and every comm_wait call site
+// is reached by every rank of `comm` on every call. A mismatch deadlocks.
+//
+// Without CANOPY_ENABLE_PROFILING the functions and keys exist and do
+// nothing; with it and the switch off, no barrier is called.
+// ---------------------------------------------------------------------------
+static constexpr const char* TIMER_M2M_ALLREDUCE_WAIT  = "m2m_allreduce_wait";
+static constexpr const char* TIMER_M2L_COMM_WAIT       = "m2l_comm_wait";
+static constexpr const char* TIMER_M2L_ALLREDUCE_WAIT  = "m2l_allreduce_wait";
+static constexpr const char* TIMER_L2L_COMM_WAIT       = "l2l_comm_wait";
+static constexpr const char* TIMER_P2P_GHOST_COMM_WAIT = "p2p_ghost_comm_wait";
+static constexpr const char* TIMER_REPARTITION_WAIT    = "repartition_wait";
+
+#ifdef CANOPY_ENABLE_PROFILING
+inline bool& comm_wait_split_flag()
+{
+    static bool s_on = false;
+    return s_on;
+}
+
+inline bool comm_wait_split_enabled() { return comm_wait_split_flag(); }
+
+inline void set_comm_wait_split( bool on ) { comm_wait_split_flag() = on; }
+
+// Defined after accumulate().
+inline void comm_wait( MPI_Comm comm, const char* key );
+#else
+inline bool comm_wait_split_enabled() { return false; }
+
+inline void set_comm_wait_split( bool ) {}
+
+inline void comm_wait( MPI_Comm, const char* ) {}
 #endif
 
 } // namespace Profiling
@@ -235,6 +279,15 @@ inline void accumulate( const char* key, double elapsed )
 {
     timer_registry()[key] += elapsed;
     timer_totals()[key] += elapsed;
+}
+
+inline void comm_wait( MPI_Comm comm, const char* key )
+{
+    if ( !comm_wait_split_enabled() )
+        return;
+    const double t0 = MPI_Wtime();
+    MPI_Barrier( comm );
+    accumulate( key, MPI_Wtime() - t0 );
 }
 
 // ---------------------------------------------------------------------------

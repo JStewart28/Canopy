@@ -33,8 +33,10 @@
 //                         field away from softened pairs is not needed.
 //
 // Each repetition builds a fresh Solver and records, per call: setup, the
-// cold solve, the back-to-back warm solve (warmA), `steps` rounds of
-// integrate + auto_maintain (maintain) + solve (tsolve, the last is warmB).
+// cold solve, the back-to-back warm solve (warmA), with -S a second setup on
+// the same Solver (resetup) and the solve after it (recold), then `steps`
+// rounds of integrate + auto_maintain (maintain) + solve (tsolve, the last is
+// warmB). -W turns on Profiling::set_comm_wait_split for every call.
 // For every call the driver resets Profiling::timer_totals(), runs the call
 // between fences, and prints every key the profiling build accumulated as
 // min / max / mean across ranks. Rep 0 is a warm-up; by default it alone
@@ -282,6 +284,10 @@ static void print_usage( const char* prog )
         "  -e soft      softening; < 0 = Solver auto (default -1)\n"
         "  -q           quantize_root_half_width = true (default false)\n"
         "  -L mode      library tables: warmup | all | none (default warmup)\n"
+        "  -S           after warmA, setup again on the same Solver and solve\n"
+        "               (states resetup, recold)\n"
+        "  -W           comm-wait split: a timed barrier before each comm\n"
+        "               phase, into <key>_wait (attribution runs only)\n"
         "  -h           help\n",
         prog );
 }
@@ -301,9 +307,11 @@ int main( int argc, char* argv[] )
         int steps = 5, reps = 3, warmups = 1, max_depth = 12;
         double softening = -1.0;
         bool quantize = false;
+        bool resetup = false;
+        bool wait_split = false;
         std::string lib_mode = "warmup";
         int opt;
-        while ( ( opt = getopt( argc, argv, "N:l:s:r:w:d:e:qL:h" ) ) != -1 )
+        while ( ( opt = getopt( argc, argv, "N:l:s:r:w:d:e:qL:SWh" ) ) != -1 )
         {
             switch ( opt )
             {
@@ -316,6 +324,8 @@ int main( int argc, char* argv[] )
             case 'e': softening = std::atof( optarg ); break;
             case 'q': quantize = true; break;
             case 'L': lib_mode = optarg; break;
+            case 'S': resetup = true; break;
+            case 'W': wait_split = true; break;
             default:
                 if ( rank == 0 )
                     print_usage( argv[0] );
@@ -356,16 +366,18 @@ int main( int argc, char* argv[] )
                          "replication_depth=%d softening=%g "
                          "near_softening_factor=%g quantize_root=%d dt=%g "
                          "q_scale=%.9e steps=%d reps=%d warmups=%d "
-                         "lib_tables=%s exec_space=%s\n",
+                         "lib_tables=%s resetup=%d comm_wait_split=%d "
+                         "exec_space=%s\n",
                          label.c_str(), nprocs, n_total, BASIS_NAME, P_ORDER,
                          cfg.ncrit, cfg.max_depth, cfg.mac_theta,
                          cfg.replication_depth, cfg.softening,
                          cfg.near_softening_factor,
                          int( cfg.quantize_root_half_width ), dt, q_scale,
-                         steps, reps, warmups, lib_mode.c_str(),
-                         ExecutionSpace::name() );
+                         steps, reps, warmups, lib_mode.c_str(), int( resetup ),
+                         int( wait_split ), ExecutionSpace::name() );
             std::fflush( stdout );
         }
+        Canopy::Profiling::set_comm_wait_split( wait_split );
 
         // The fixture's generator, streamed so a rank keeps only its slice.
         const long long i_begin = rank * n_total / nprocs;
@@ -425,6 +437,17 @@ int main( int argc, char* argv[] )
             measure( comm, ctx, solver, solve );
             ctx.state = "warmA";
             measure( comm, ctx, solver, solve );
+            if ( resetup )
+            {
+                ctx.state = "resetup";
+                measure( comm, ctx, solver, [&]() {
+                    solver.template setup<Position, Charge>(
+                        particles, solver.num_local_particles() );
+                    return std::string( "none" );
+                } );
+                ctx.state = "recold";
+                measure( comm, ctx, solver, solve );
+            }
 
             for ( int step = 1; step <= steps; step++ )
             {

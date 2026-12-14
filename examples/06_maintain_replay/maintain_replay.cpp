@@ -47,7 +47,8 @@
 // The timer lines carry, per call, every key the profiling build
 // accumulated plus drv_call_wall (the whole call between fences), as min /
 // max / mean across ranks. The medians are over the auto_maintain + solve
-// evaluations (every level after the first).
+// evaluations (every level after the first). --comm-wait-split turns on
+// Profiling::set_comm_wait_split, which adds the <key>_wait keys.
 //
 // With --gradient-out-level L, after the solve at level L (outside the
 // measured calls) rank 0 gathers solver.gradient() by Row: N rows of
@@ -407,6 +408,8 @@ static void print_usage( const char* prog )
         "  --near-softening-factor F  (default 0)\n"
         "  --m2l-op-count-cap C       (default 262144)\n"
         "  --label L                  run label in the output (default run)\n"
+        "  --comm-wait-split          a timed barrier before each comm phase,\n"
+        "                             into <key>_wait (attribution runs only)\n"
         "  --gradient-out-level L     level whose gradient --gradient-out\n"
         "                             writes and --gradient-ref compares\n"
         "  --gradient-out FILE        write the gradient at that level, by "
@@ -443,6 +446,7 @@ int main( int argc, char* argv[] )
         bool have_grad_level = false;
         int grad_level = 0;
         std::string grad_out, grad_ref;
+        bool wait_split = false;
 
         enum
         {
@@ -465,6 +469,7 @@ int main( int argc, char* argv[] )
             OPT_GRAD_LEVEL,
             OPT_GRAD_OUT,
             OPT_GRAD_REF,
+            OPT_WAIT_SPLIT,
             OPT_HELP
         };
         static const option long_opts[] = {
@@ -492,6 +497,7 @@ int main( int argc, char* argv[] )
               OPT_GRAD_LEVEL },
             { "gradient-out", required_argument, nullptr, OPT_GRAD_OUT },
             { "gradient-ref", required_argument, nullptr, OPT_GRAD_REF },
+            { "comm-wait-split", no_argument, nullptr, OPT_WAIT_SPLIT },
             { "help", no_argument, nullptr, OPT_HELP },
             { nullptr, 0, nullptr, 0 } };
         int opt;
@@ -552,6 +558,7 @@ int main( int argc, char* argv[] )
                 break;
             case OPT_GRAD_OUT: grad_out = optarg; break;
             case OPT_GRAD_REF: grad_ref = optarg; break;
+            case OPT_WAIT_SPLIT: wait_split = true; break;
             case OPT_HELP: help = true; break;
             default: bad = true; break;
             }
@@ -602,7 +609,7 @@ int main( int argc, char* argv[] )
                 "replication_depth=%d "
                 "imbalance_tolerance=%g softening=%g "
                 "near_softening_factor=%g m2l_op_count_cap=%d "
-                "exec_space=%s\n",
+                "comm_wait_split=%d exec_space=%s\n",
                 label.c_str(), nprocs, n_total, levels.size(),
                 levels.front().first, levels.back().first, dir.c_str(),
                 P_ORDER, N_COMPS, cfg.ncrit, cfg.max_depth, cfg.mac_theta,
@@ -619,12 +626,13 @@ int main( int argc, char* argv[] )
                 cfg.replication_depth,
                 cfg.imbalance_tolerance, cfg.softening,
                 cfg.near_softening_factor, cfg.m2l_op_count_cap,
-                ExecutionSpace::name() );
+                int( wait_split ), ExecutionSpace::name() );
             std::fflush( stdout );
         }
 
         // The timer tables are collectives: switch them off on every rank.
         Canopy::Profiling::set_reporting( false );
+        Canopy::Profiling::set_comm_wait_split( wait_split );
 
         // First level: this rank's contiguous slice of rows.
         const long long i_begin = rank * n_total / nprocs;

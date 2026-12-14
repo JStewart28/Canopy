@@ -348,11 +348,25 @@ collectives, and a rank that skips one while the others print deadlocks. In a
 build without profiling both `set_reporting` and `reporting_enabled` exist and
 do nothing (`reporting_enabled()` returns `false`), so callers need no `#ifdef`.
 
+`Canopy::Profiling::set_comm_wait_split( bool )` (default off, read with
+`comm_wait_split_enabled()`) splits each communication phase's time into the
+wait for the slowest rank and the transfer. When it is on, a timed
+`MPI_Barrier` on the component's communicator runs just before the phase,
+outside its timer, into its own key: `m2m_allreduce_wait`, `m2l_comm_wait`,
+`m2l_allreduce_wait`, `l2l_comm_wait`, `p2p_ghost_comm_wait` and
+`repartition_wait`. The phase's own key then holds only the transfer. The
+barriers perturb what follows them, so the switch is for attribution runs, not
+for timing. Like `set_reporting`, it must be set identically on every rank. It
+exists and does nothing in a build without profiling, and with it off no
+barrier is called.
+
 [examples/05_scaling_breakdown](examples/05_scaling_breakdown/scaling_breakdown.cpp)
 (built only in a profiling build) is such a caller: it runs the `tstLaplaceSolve`
 configuration at scale and prints every `timer_totals()` key, min/max/mean over
 ranks, for setup, the cold solve, a back-to-back warm solve, and each
-`auto_maintain()` + solve of a short time loop. It builds two executables from
+`auto_maintain()` + solve of a short time loop. With `-S` a second `setup()`
+on the same `Solver` and the solve after it follow the warm solve, as states
+`resetup` and `recold`. It builds two executables from
 one source: `scaling_breakdown` (`LaplaceKernel`, P = 6) and
 `scaling_breakdown_ct` (`CartesianTaylorBasis`, p = 2, with
 `near_softening_factor = 0` because that basis expands the softened kernel).
@@ -360,10 +374,10 @@ one source: `scaling_breakdown` (`LaplaceKernel`, P = 6) and
 ```
 scaling_breakdown[_ct] -N n_total [-l label] [-s steps=5] [-r reps=3] [-w warmups=1]
                        [-d max_depth=12] [-e softening=-1 (auto)] [-q]
-                       [-L warmup|all|none]
+                       [-L warmup|all|none] [-S] [-W]
 ```
 
-`-q` sets `quantize_root_half_width`.
+`-q` sets `quantize_root_half_width`. `-W` turns on the comm-wait split.
 
 `-L` picks which repetitions also print the library's own tables (default: the
 warm-ups only). Job scripts and the log parser are in
@@ -402,12 +416,13 @@ maintain_replay [--ncrit 64] [--max-depth 10] [--mac-theta 0.3] [--bbox-tol 0.1]
                 [--replication-depth 3]
                 [--imbalance-tolerance 0.10] [--softening 0.04]
                 [--near-softening-factor 0] [--m2l-op-count-cap 262144]
-                [--label run]
+                [--label run] [--comm-wait-split]
                 [--gradient-out-level L [--gradient-out FILE]
                                         [--gradient-ref FILE]] <dir>
 ```
 
 `--bbox-tol` sets all six bounding-box tolerances. Tree balancing is off.
+`--comm-wait-split` turns on the comm-wait split.
 `--gradient-out-level L` names a level; after its solve, outside the timed
 calls, rank 0 gathers `gradient()` by row. `--gradient-out FILE` writes it to
 `FILE`: N rows, each the particle's 9 (component, dimension) entries as

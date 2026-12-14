@@ -3785,6 +3785,8 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
                                    KernelType>::coeff_view_type& multipoles,
         const CommunicationPlan<MemorySpace, ExecutionSpace>& comm_plan )
 {
+    Canopy::Profiling::comm_wait( _comm,
+                                  Canopy::Profiling::TIMER_M2L_COMM_WAIT );
     CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_M2L_COMM );
     // Pre-sweep bulk exchange: we send each of our cells whose multipole
     // is in another rank's interaction list, and receive remote source
@@ -4196,6 +4198,8 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
 
     MPI_Datatype mpi_scalar =
         ( sizeof( component_scalar_type ) == 8 ) ? MPI_DOUBLE : MPI_FLOAT;
+    Canopy::Profiling::comm_wait(
+        _comm, Canopy::Profiling::TIMER_M2L_ALLREDUCE_WAIT );
     {
         CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_M2L_ALLREDUCE );
         MPI_Allreduce(
@@ -4229,6 +4233,8 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
         int depth,
         const CommunicationPlan<MemorySpace, ExecutionSpace>& comm_plan )
 {
+    Canopy::Profiling::comm_wait( _comm,
+                                  Canopy::Profiling::TIMER_L2L_COMM_WAIT );
     CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_L2L_COMM );
     // L2L plan: parent-owner sends L to child-owner. The cell_key in
     // the L2L plan is the PARENT's key. We filter entries where the

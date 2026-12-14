@@ -788,6 +788,8 @@ template <class PositionSlice, class ChargeSlice>
 void P2P<MemorySpace, ExecutionSpace, KernelType>::gather_ghost_particles(
     const PositionSlice& positions, const ChargeSlice& charges )
 {
+    Canopy::Profiling::comm_wait(
+        _comm, Canopy::Profiling::TIMER_P2P_GHOST_COMM_WAIT );
     CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_P2P_GHOST_COMM );
     auto h_offsets = Kokkos::create_mirror_view_and_copy(
         Kokkos::HostSpace(), _leaf_particle_offsets );

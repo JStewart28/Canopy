@@ -1046,6 +1046,8 @@ class Solver
     template <int PositionIdx, class AoSoA>
     void _finish_topology_change( AoSoA& particles )
     {
+        Canopy::Profiling::comm_wait(
+            _comm, Canopy::Profiling::TIMER_REPARTITION_WAIT );
         { CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_REPARTITION );
           _partitioner.repartition( _builder, particles, _num_local ); }
         _num_local = _partitioner.num_local_particles();
@@ -1060,6 +1062,8 @@ class Solver
 
         // Refresh ownership against the FINAL tree using cached leaf
         // assignment. See bug 1 note in _full_setup.
+        Canopy::Profiling::comm_wait(
+            _comm, Canopy::Profiling::TIMER_REPARTITION_WAIT );
         { CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_REPARTITION );
           _partitioner.refresh_ownership_for_current_tree(
               _builder, particles ); }

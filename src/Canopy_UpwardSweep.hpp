@@ -644,6 +644,8 @@ void UpwardSweep<MemorySpace, ExecutionSpace, KernelType>::
             } );
         Kokkos::fence();
 
+        Canopy::Profiling::comm_wait(
+            _comm, Canopy::Profiling::TIMER_M2M_ALLREDUCE_WAIT );
         {
             CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_M2M_ALLREDUCE );
             MPI_Allreduce(

@@ -1,22 +1,31 @@
 #!/bin/bash
-# Copies the three profiling drivers out of a build tree into a stage
-# directory that run_opt_profile.flux reads, and records the commit they were
-# built from. Staging decouples a queued job from later rebuilds of the tree.
+# Copies the profiling drivers out of a build tree into a stage directory
+# that run_opt_profile.flux and run_scale_profile.flux read, and records the
+# commit they were built from. Staging decouples a queued job from later
+# rebuilds of the tree.
 #
-#   stage_opt_profile.sh <build_dir> <stage_dir>
+#   stage_opt_profile.sh <build_dir> <stage_dir> [driver ...]
 #
-# <build_dir> is a profiling build (Canopy_ENABLE_PROFILING=ON, level 2) in
-# which these targets are built:
+# The drivers are any of scaling_breakdown, scaling_breakdown_ct and
+# maintain_replay; with none named, all three are staged. <build_dir> is a
+# profiling build (Canopy_ENABLE_PROFILING=ON, level 2) in which the named
+# targets are built, e.g.
 #   make -j 32 scaling_breakdown scaling_breakdown_ct maintain_replay
 # The commit is read from the git checkout that holds <build_dir>; a dirty
 # src/ or examples/ is recorded too, so an uncommitted run is visible.
 set -euo pipefail
 build=$(cd "$1" && pwd)
 stage=$2
+shift 2
+drivers=( "$@" )
+[ ${#drivers[@]} -eq 0 ] && drivers=( scaling_breakdown scaling_breakdown_ct maintain_replay )
 mkdir -p "${stage}/bin"
-for exe in examples/05_scaling_breakdown/scaling_breakdown \
-           examples/05_scaling_breakdown/scaling_breakdown_ct \
-           examples/06_maintain_replay/maintain_replay; do
+for d in "${drivers[@]}"; do
+    case ${d} in
+        scaling_breakdown|scaling_breakdown_ct) exe=examples/05_scaling_breakdown/${d} ;;
+        maintain_replay) exe=examples/06_maintain_replay/${d} ;;
+        *) echo "unknown driver ${d}" >&2; exit 1 ;;
+    esac
     [ -x "${build}/${exe}" ] || { echo "missing ${build}/${exe}" >&2; exit 1; }
     cp -p "${build}/${exe}" "${stage}/bin/"
 done
@@ -31,6 +40,6 @@ elif [ -f "${src}/../COMMIT" ]; then
 else
     echo "cannot determine the commit of ${build}" >&2; exit 1
 fi
-echo "staged $(cat "${stage}/COMMIT") into ${stage}"
+echo "staged ${drivers[*]} at $(cat "${stage}/COMMIT") into ${stage}"
 [ -s "${stage}/DIRTY" ] && { echo "WARNING: uncommitted changes:"; cat "${stage}/DIRTY"; }
 exit 0

@@ -35,8 +35,16 @@ sessions.
 | `rep_adm_np01`, `rep_adm_np04` | `maintain_replay` | 1, 4 | same, `--maintain-policy admissible --complete-octants 1 --empty-leaf-pairs near-occupied` |
 
 The scaling drivers' problem and states (`setup`, `cold`, `warmA`, `warmB`,
-`maintain`, `tsolve`) are described in `figures/CLAUDE.md`; the replay
-driver's in `README.md` (Profiling). Replay states are `solve` and `maintain`.
+`maintain`, `tsolve`, and with `-S` `resetup` and `recold`) are described in
+`figures/CLAUDE.md`; the replay driver's in `README.md` (Profiling). Replay
+states are `solve` and `maintain`.
+
+`opt_profile.py summary` names two cold quantities as states of their own:
+
+- a scaling log's warm-up reps (rep id ≤ 0) as `<state>_w0`, e.g. `cold_w0`,
+  the first cold solve in the process; measured reps keep the plain names;
+- a replay log's solve at the first level, right after `setup`, as
+  `first_solve` (one call, `n` = 1).
 
 ## Running it on a branch
 
@@ -50,6 +58,10 @@ SHA=$(git rev-parse --short HEAD)
 scripts/tuolumne/opt_profile/stage_opt_profile.sh build-tuolumne $D/stage_$SHA
 flux batch scripts/tuolumne/opt_profile/run_opt_profile.flux $D/stage_$SHA $D/runs_$SHA
 ```
+
+`stage_opt_profile.sh` takes an optional driver list after its two
+arguments (`scaling_breakdown`, `scaling_breakdown_ct`, `maintain_replay`);
+with none it stages all three.
 
 Optional third and fourth arguments append flags to every scaling and every
 replay launch. A run meant to be compared with the baseline passes none,
@@ -95,3 +107,37 @@ its improvement.
   A metric that is mostly communication needs a second suite run on the
   branch before a KEEP or REJECT within 5 points of the threshold (0 %) is
   final.
+
+## Scale suite
+
+`run_scale_profile.flux` is the multi-node sibling of `run_opt_profile.flux`:
+the same arguments (`<stage_dir> <out_dir> [scaling args] [replay args]`), the
+same `launch` helper, environment, provenance block and done-marker rule. It
+runs on 16 nodes in `pbatch` (45 minutes), one APU per rank, and needs a stage
+holding `scaling_breakdown_ct` and `maintain_replay`:
+
+```bash
+make -j 32 scaling_breakdown_ct maintain_replay   # in build-tuolumne/
+D=/p/lustre5/stewartj/Canopy/opt_multinode_comm_scaling
+scripts/tuolumne/opt_profile/stage_opt_profile.sh build-tuolumne $D/stage_<tag> \
+    scaling_breakdown_ct maintain_replay
+flux batch scripts/tuolumne/opt_profile/run_scale_profile.flux $D/stage_<tag> $D/runs_<tag>
+```
+
+| Config | np | Driver and arguments | Env |
+|---|---|---|---|
+| `ct_np{16,32,64}` | 16, 32, 64 | `scaling_breakdown_ct -N 500000 -l strong -q -S -r 3 -w 1` | — |
+| `ct_np{16,32,64}_wt` | same | the same plus `-W` | — |
+| `rep_exact_np{16,32,64}` | same | `maintain_replay --label exact_np<n> <dense>` | — |
+| `rep_exact_np{16,32,64}_wt` | same | the same plus `--comm-wait-split` | — |
+| `rep_exact_np64_hl` | 64 | as `rep_exact_np64` | `HIP_ENABLE_DEFERRED_LOADING=0` |
+
+The `_wt` configs turn on the comm-wait split: a timed `MPI_Barrier` before
+each communication phase, into `m2m_allreduce_wait`, `m2l_comm_wait`,
+`m2l_allreduce_wait`, `l2l_comm_wait`, `p2p_ghost_comm_wait` and
+`repartition_wait`, so each phase's own key keeps only the transfer. The
+barrier perturbs what follows it: a `_wt` config is for attribution only and
+never supplies a metric. A wait key is charged at the first barrier after the
+slow work, so read the sum of the `_wait` keys per call, not each one alone.
+
+The job's own log goes to `$D/logs/`.
