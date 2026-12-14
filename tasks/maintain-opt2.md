@@ -1,6 +1,6 @@
 # Maintenance round 2: emission-only M2L plan, indexed P2P neighbour lists, cheaper sweep setups
 
-**Status:** IN PROGRESS
+**Status:** COMPLETE
 
 ## Problem
 
@@ -353,33 +353,33 @@ commits, newest first. `[T1-timers]` is kept whatever the verdicts.
 
 ## Current state
 
-- Nothing of this design exists. The work happens in the existing clone
-  `/g/g20/stewartj/research-bridges/canopy-dev/Canopy-maintain-opt2`, already on
-  branch `opt/maintain-opt2` off `develop`, build directory `build-tuolumne/`
-  configured by `run_cmake_tuolumne.sh` (RelWithDebInfo, HIP, profiling level
-  2). Suite output root: `/p/lustre5/stewartj/Canopy/opt_maintain-opt2/`. T1
-  creates all of them.
-- `CommunicationPlan` defaults to the indexed build (`_indexed_build = true`,
-  `CommunicationPlan.hpp:346`). Both indexed finalizers group with
-  `impl::for_each_target_group` and fill the public maps; the M2L finalizer
-  then calls `sort_interaction_lists`, and the P2P finalizer sorts each list
-  with `std::sort` as it fills it. `m2l_emissions()` throws unless the last
-  build was indexed (`_m2l_emits_valid`, `:363`, set at `:1687`).
-- `DownwardSweep::build_interaction_list_device` reads `m2l_emissions()` on an
-  indexed plan and the lists only for their size sum (`:2070`); on a
-  hash-driven plan it flattens the lists (`:2085-2098`).
-- `P2P::setup` hashes every cell key and resolves every neighbour through
-  `_ghost_leaf_key_to_idx` and that map in `build_neighbor_lists_device`,
-  uploading five fresh Views.
-- `_finish_topology_change` times the three setups together under
-  `maint_sweep_setup` (`Solver.hpp:1072-1081`); there is no finer split, and no
-  timer inside either indexed finalizer.
-- The `CommunicationPlan`, `DownwardSweep`, `P2P` and `LaplaceSolve` stems
-  passed at the end of optimizations1 (`## Sweep` of its log). Known
-  pre-existing issues (`Known_issues.md`): 16-rank scaling launches exit
-  `rc=139` after their done marker; HIP is not bit-reproducible run to run, so
-  bitwise checks are SERIAL only; `LaplaceSolve.bitForBitArtifacts` runs at
-  np 1–2 SERIAL only.
+- The work is on branch `opt/maintain-opt2` of the clone
+  `/g/g20/stewartj/research-bridges/canopy-dev/Canopy-maintain-opt2`. Its
+  build directory is `build-tuolumne/` (`run_cmake_tuolumne.sh`:
+  RelWithDebInfo, HIP, profiling level 2), and the suite output root is
+  `/p/lustre5/stewartj/Canopy/opt_maintain-opt2/` (`baseline/`,
+  `stage_d4b9ae6/`, `runs_d4b9ae6/`, `compare_d4b9ae6.csv`).
+- The nine timer keys of Measurement exist (`[T1-timers]` `0abe343`).
+  `commplan_m2l_group` and `commplan_m2l_sort` time only the `Materialized`
+  branch, so under the `Solver` they read ≈ 0.
+- **O1 is kept** (`6dd04c3`). `CommunicationPlan` has
+  `M2LListStorage { Materialized, EmissionsOnly }`, `set_m2l_list_storage`,
+  `m2l_list_storage()` and `built_m2l_list_storage()`. The lists live in the
+  private `_m2l_lists`, read through `m2l_interaction_lists()`, which throws
+  `std::logic_error` after an `EmissionsOnly` build. `build()` throws on
+  `EmissionsOnly` without the indexed build. The `Solver` sets
+  `EmissionsOnly` whenever `indexed_comm_plan` is on.
+  `DownwardSweep::build_interaction_list_device` stage 1 reads
+  `m2l_emissions()` on an indexed plan. It reads the lists only on a
+  hash-driven plan, or for the consistency check of a `Materialized` indexed
+  one.
+- **O2 is kept** (`a918351`). The indexed P2P finalizer keeps a key-sorted
+  CSR (`P2PNeighborCSR`, `p2p_neighbor_csr()`, `has_p2p_neighbor_csr()`)
+  beside the unchanged `P2PPlan::neighbor_lists`. `P2P::setup` walks the CSR
+  when the plan has one, and the map otherwise.
+- O3 (T4) is NOT TAKEN; the upward and downward setups are unchanged.
+- Verdicts, figures and the Beatnik edits are in `## V1` of the log and in
+  `tasks/handover_maintain-opt2.md`.
 
 ## Progress log
 
@@ -722,28 +722,38 @@ reverted anything, gate `v` passes; the Beatnik repository is unchanged
    V1 step 3 takes a second run within ±10 %. O1 is expected to remove most of
    `commplan_m2l_group + commplan_m2l_sort` (T1 measures them), far outside the
    noise; a small O1 improvement means the remaining `commplan_m2l_xfer`
-   dominates, which T1's split shows directly.
+   dominates, which T1's split shows directly. **Outcome:** both metrics
+   improved by 85–100 %, far outside the noise; no second run was needed
+   (`## V1`).
 2. **R2 — A hidden reader of the M2L lists on the `Solver`'s plan.** Presents
    as `std::logic_error` from `m2l_interaction_lists()` in a `Solver`-driven
    test or in Beatnik. That is the intended loud failure: find the reader, and
    either read `m2l_emissions()` there or make the reader's path set
    `Materialized`. Beatnik has no reader (checked by grep of
    `/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/src` and `/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/tests`).
+   **Outcome:** no `Solver`-driven test threw (`## T2`).
 3. **R3 — P2P target order changes the result.** Presents as
    `indexedPlanMatchesHashPlan` failing by a few ulps on SERIAL. If T3 step 1
    found a write shared between targets, this is reassociation and the test's
    tolerance is the fix; if it found none, a mismatch is a missed or extra
    neighbour, which also changes `matchesDirectSum`-level error. Distinguish
    by comparing the per-target neighbour counts of the two device lists.
+   **Outcome:** no P2P write is shared between targets, and
+   `indexedPlanMatchesHashPlan` holds with `==` on SERIAL and HIP (`## T3`).
 4. **R4 — Host threading differs between ctest and the suite.** ctest runs
    with the gate script's `OMP_NUM_THREADS=8`, the suite too
    (`run_opt_profile.flux:42`); any host `parallel_for` whose iterations
    allocate can still scale badly, as opt-exact-maintain O2 did at np 4.
    Presents as a sub-key improving at np 1 and regressing at np 4. Keep host
-   loops allocation-free inside parallel regions.
+   loops allocation-free inside parallel regions. **Outcome:** no such
+   pattern; the new host loops are serial. `commplan_finalize_p2p` rose
+   46 % / 60 % at np 1 / np 4 from O2's sort of source indices by
+   `cells[s].key`, an indirection on every comparison, not from threading;
+   it is listed in `Optimizations.md` (`## V1`).
 5. **R5 — Beatnik does not see the gain.** The replay is 483k particles on a
    sheet; Beatnik's icosphere levels 4–5 are 2.5k–10k vertices, where the
    per-call constant costs weigh more. Presents as a kept optimization with a
    small Beatnik `ff_maintain` change. Beatnik's re-measurement belongs to its
    own canopy_profiling tasks; V1 says so in the hand-over note's
-   progress-log text.
+   progress-log text. **Outcome:** stated in
+   `tasks/handover_maintain-opt2.md`; open on the Beatnik side.

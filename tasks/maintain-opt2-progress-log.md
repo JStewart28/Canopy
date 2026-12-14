@@ -274,3 +274,35 @@ Beatnik repository: before the task `git log -1` was `22d1e93948259c25c41326d298
 4. [follow-up] `tasks/maintain-opt2.md` "Current state" still describes the pre-design code ("Nothing of this design exists"). Updating it belongs to the Sweep.
 
 **Affects:** Sweep: every task is DONE or NOT TAKEN and reviewed. The sweep updates "Current state" (finding 4) and reviews `2d3cebe^..1e12bc4`.
+
+## Sweep
+
+**Verdict:** Passed
+**Reviewed:** `2d3cebe^..1e12bc4`. Code is in `0abe343` `[T1-timers]`, `6dd04c3` `[O1]` and `a918351` `[O2]`; the rest of the range is `[docs]`, `[V1]` and review commits. The sweep was made in the session that implemented and reviewed V1.
+**Evidence:** existing gate output, read; nothing was rebuilt or resubmitted (the user chose this over a fresh five-stem gate on HEAD).
+- Gate `f3qxmeF6GVG3` (`scripts/tuolumne/run_ctest_maintain_opt2.flux o2 'CommunicationPlan|P2P|LaplaceSolve' both`, log `build-tuolumne/canopy-ctest-mo2.f3qxmeF6GVG3.log`) ran HEAD `a918351`, the last code commit, with a clean porcelain. It passed SERIAL 18/18 and HIP 8/8 (`rc_serial=0 rc_hip=0`), with a 1.0 min queue wait and a 3.4 min run. Those five binaries in `build-tuolumne/tests/` still have the md5s it recorded (`167bdd78…`, `3bb6b1e1…`, `c2c92885…`, `0e79c069…`, `c47d0fd3…`).
+- Gate `f3qxKKuphx1M` (`… o1 'CommunicationPlan|DownwardSweep|FarFieldContract|LaplaceSolve' both`, log `build-tuolumne/canopy-ctest-mo2.f3qxKKuphx1M.log`) ran HEAD `6dd04c3` with a clean porcelain. It passed SERIAL 24/24 and HIP 8/8, with a 15.5 min queue wait and a 4.9 min run.
+- **Gap, accepted by the user:** `DownwardSweep` (SERIAL and HIP) and `FarFieldContract` (SERIAL) were last run on `6dd04c3`, not on `a918351`. `a918351` changes `src/Canopy_CommunicationPlan.hpp` (the P2P finalizer and the new CSR members) and `src/Canopy_P2P.hpp`. Neither stem reads the P2P plan or calls `P2P`. The M2L path both stems exercise is untouched by `a918351`, and `CommunicationPlan` (including `emissionsOnlyKeepsTransfers` and the indexed-versus-hash equality tests) passed on `a918351`. The tier is verified on the last code commit for three of five stems, and on the commit before it for the other two.
+- The profiling suite `f3qy3VEYuYVV` ran `d4b9ae6` (code equal to `a918351`) to completion (`## V1`, `## V1 review`).
+
+Mechanical pass: `review_checks.py --range 2d3cebe^..1e12bc4 --old-names interaction_lists` gave five K4 candidates, the test-fixture `deep_copy`/mirror calls in `tstP2P.hpp:845-884` dismissed in `## T3 review`, and one S2 candidate, a prose comment at `CommunicationPlan.hpp:281`, dismissed in `## T2 review`. Both were dismissed again. Over `git diff origin/develop...HEAD -- src`, the `KOKKOS_CLASS_LAMBDA|[=]|this->`, `MPI_` and `KOKKOS_ENABLE_|MPI_COMM_WORLD` greps on added lines are empty. The history-wording grep hits only `tasks/` log lines. `git diff 0abe343 -- src/Canopy_Profiling.hpp` is empty. No `tasks/maintain-opt2_*.md` prompt file remains.
+
+Cross-task staleness:
+- Every added symbol has a user outside its definition: `M2LListStorage`, `set_m2l_list_storage`, `built_m2l_list_storage`, `m2l_interaction_lists`, `P2PNeighborCSR`, `p2p_neighbor_csr`, `has_p2p_neighbor_csr`, `_m2l_lists`, `_p2p_csr`, the nine timer constants, and the four new tests.
+- The one exception is the getter `m2l_list_storage()` (`CommunicationPlan.hpp:248`), the read side of `set_m2l_list_storage`, named as a decision in `## T2`, like `indexed_build()` beside `set_indexed_build`. Nit 1.
+- Removes still hold: `git grep '\.interaction_lists' src tests examples` is empty, the unconditional stage-1 size sum is gone, and `Optimizations.md` has no "Drop the host sum" entry. T4 removed nothing (NOT TAKEN).
+
+Consistency:
+- Every task used commit prefixes as Ordering states.
+- Fail-loudly accessors throw `std::logic_error` uniformly (`m2l_emissions()`, `m2l_interaction_lists()`, `p2p_neighbor_csr()`, the `EmissionsOnly`-without-indexed `build()`), each with a failure-direction test or run.
+- Both T2 and T3 followed the timer-key rule.
+- Both consumers branch on the indexed plan in slightly different ways (follow-up 2).
+
+The doc: "Current state" still describes the code before the design, and the Known risks are not marked with their outcomes. Both are corrected through `design-doc-writer` together with the status COMPLETE.
+
+1. [nit] `src/Canopy_CommunicationPlan.hpp:248` — `m2l_list_storage()` has no caller in `src`, `tests` or `examples`. It is a symmetric getter recorded in `## T2`, so it is accepted.
+2. [follow-up] `src/Canopy_DownwardSweep.hpp:2068` — stage 1 chooses its branch from `indexed_build()`, the setting for the next build. `P2P::setup` instead branches on `has_p2p_neighbor_csr()`, what the last build holds (`## T3`). If the setting changes between a build and a sweep setup, stage 1 throws from `m2l_emissions()` or `m2l_interaction_lists()` rather than using what the plan holds. That fails loudly, and the choice predates this design (`origin/develop` `DownwardSweep.hpp:2081`). Branching on what the plan holds, as P2P does, would make the two consistent. Not charged to any task.
+3. [follow-up] `commplan_finalize_p2p` rose by 46 % / 60 % from O2's indirect key sort. It is recorded in `Optimizations.md` and in `## V1`.
+4. [follow-up] Beatnik's `p2pPairCountLocal` rebuilds a pair index from the key-hashed `neighbor_lists`. Once Beatnik reads `p2p_neighbor_csr()`, Canopy could drop that map (README "Rebuild the communication plan incrementally, or into flat arrays"). That is Beatnik-side work for its canopy_profiling tasks.
+
+**Affects:** none. The design is COMPLETE.
