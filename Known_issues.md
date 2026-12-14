@@ -151,25 +151,21 @@ variable set. Both jobs ran the same binaries, and no earlier run set the
 variable, so whether it predates this work is unknown. Untriaged: no core file was examined. A failing
 `_hl` launch is judged by its done marker, as any launch is.
 
-## `Canopy_Test_CartesianTaylor_SERIAL` run directly at 8 OpenMP threads segfaults before any test
+## A 2 MB static-TLS surplus leaves ROCr helper threads almost no stack
 
-Observed in task T4 of `tasks/multinode-comm-scaling.md` (log, `## T4`). On a
-tuolumne pdebug node, inside the Gate job `scripts/tuolumne/run_ctest_mncs.flux`
-(the binary run directly from the batch script, not through `flux run`, with
-the script's `OMP_PLACES=cores OMP_PROC_BIND=close OMP_WAIT_POLICY=PASSIVE`),
-`OMP_NUM_THREADS=8 ./tests/Canopy_Test_CartesianTaylor_SERIAL
---gtest_filter=<any> --kokkos-num-threads=8` exits rc 139 in most runs: 12 of
-15 with `index_map_bijection` and 15 of 15 with `m2l_operators_parallel_bitwise`
-(job `f3qxiGfRVj6P`), and 0 of 30 at 1 and 2 threads. With `stdbuf -oL` it
-prints nothing first, so it crashes before `RUN_ALL_TESTS` prints, i.e. in
-start-up (`Kokkos::initialize` or earlier), not in test code. Neither
-`OMP_PROC_BIND` (`close`, `spread`, `false`), `OMP_PLACES=threads`,
-`OMP_WAIT_POLICY=ACTIVE`, `OMP_STACKSIZE=1G`, `OMP_TOOL=disabled`,
-`HSA_XNACK=1`, `setarch -R` nor a single visible GPU avoids it (jobs
-`f3qxhTGTBR7u`, `f3qxjrxZWVbu`). Under `gdb -batch -ex run` it passed both
-times it was tried (`f3qxgnfeyxjq`, `f3qxhTGTBR7u`). No backtrace was taken.
-Under ctest the binary runs at `OMP_NUM_THREADS=1` and passes. The binary was
-built at the T4 commit `6bb48e7`; no pre-T4 non-MPI binary exists in
-`build-tuolumne/` to show whether the crash predates T4, but the crash
-precedes every test body, including tests that do not call T4's code.
-`scripts/tuolumne/t4_diag.sh` reproduces it as a Gate extra command.
+Found in task T4a of `tasks/multinode-comm-scaling.md` (log, `## T4a`).
+`GLIBC_TUNABLES=glibc.rtld.optional_static_tls=2000000`, the Cray static-TLS
+workaround in `systems/tuolumne/claude.md` and in most `scripts/tuolumne/*.flux`
+(including `opt_profile/run_scale_profile.flux` and `run_opt_profile.flux`),
+reserves 2 MB of static TLS in every thread, carved from that thread's stack.
+A ROCr `AsyncEventsLoop` thread's stack mapping is 2,256,896 bytes, so it keeps
+only a few KB. With 8 host threads, malloc creates more than 8 arenas, and
+the ninth arena's `get_nprocs` call on that thread overflows into the guard
+page: `Canopy_Test_CartesianTaylor_SERIAL` at `OMP_NUM_THREADS=8` failed 11 of
+15 start-ups (job `f3qxzkPWCe6b`). libsci_cray_mp's TLS block is 184,648 bytes,
+and at a surplus of 262144–1048576 no run failed. The Gate
+(`scripts/tuolumne/run_ctest_mncs.flux`) uses 524288. The other scripts and the
+system doc still use 2000000. Their launches have not crashed so far, but any
+binary that starts 8 or more host threads with the HIP backend can hit this.
+It is independent of Canopy's code: the faulting stack holds only libc, libstdc++
+and ROCr frames.

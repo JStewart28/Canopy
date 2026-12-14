@@ -244,6 +244,7 @@ library. Builds here are the minimum that verifies each task.
 | T1 | `scaling_breakdown_ct maintain_replay` | 2 |
 | T2 | none (runs T1's stage) | 0 |
 | T3 | `Canopy_Test_CommunicationPlan_MPI_SERIAL` | 1 |
+| T4a | none (the fix is the Gate's environment) | 0 |
 | T4 | `Canopy_Test_CartesianTaylor_SERIAL` | 1 |
 | T5 | none (NOT TAKEN) | 0 |
 | T6 | `Canopy_Test_TreePartitioner_MPI_{SERIAL,HIP} Canopy_Test_LaplaceSolve_MPI_{SERIAL,HIP}` | 4 |
@@ -341,13 +342,15 @@ Rules (the Conventions table repeats them as checkable rows):
   over `DefaultHostExecutionSpace` (commit `6bb48e7`, T4). Its bitwise test
   `cartesian_taylor.m2l_operators_parallel_bitwise` passes at host concurrency
   1 and 2.
-- `Canopy_Test_CartesianTaylor_SERIAL`, run directly at
-  `OMP_NUM_THREADS=8 --kokkos-num-threads=8` inside the Gate job, segfaults
-  in start-up, before any test prints, in most runs and for every test
-  filter. At 1 and 2 threads it does not. `Known_issues.md` and the log's
-  `## T4` hold the measurements; T4a owns the fix. The caller times it as
-  `ilist_s4_op_table_build` (`src/Canopy_DownwardSweep.hpp:3196-3197`) and
-  builds only the keys missing from the cache (`:3168-3243`).
+- The caller of `build_m2l_operators` times it as `ilist_s4_op_table_build`
+  (`src/Canopy_DownwardSweep.hpp:3196-3197`) and builds only the keys missing
+  from the cache (`:3168-3243`).
+- The Gate exports `GLIBC_TUNABLES=glibc.rtld.optional_static_tls=524288`.
+  glibc carves the static-TLS surplus from every thread's stack, and at the
+  system doc's 2000000 a ROCr `AsyncEventsLoop` thread overflows its stack in
+  start-up whenever 8 or more host threads are running. With 524288,
+  `Canopy_Test_CartesianTaylor_SERIAL` starts at 8 threads every time (T4a).
+  The other `scripts/tuolumne` scripts still use 2000000 (`Known_issues.md`).
 - `build_all_interaction_lists_indexed` assigns `_m2l_send_mark` and
   `_p2p_send_mark` at `_n_owned * _nprocs` on every build
   (`src/Canopy_CommunicationPlan.hpp:1420-1424`). They are indexed by
@@ -582,7 +585,7 @@ np 2–6. `build-tuolumne/build_T3.log` (one `make -j 32
 Canopy_Test_CommunicationPlan_MPI_SERIAL`, rc 0) has no warning. No send-mark
 index or assign remains over the full cell count.
 
-### T4a — 8-thread start-up segfault of the CartesianTaylor SERIAL binary — **NOT STARTED**
+### T4a — 8-thread start-up segfault of the CartesianTaylor SERIAL binary — **DONE**
 **Depends on:** T1
 **Fill in:** determined by step 1. Expected in the test harness
 (`cmake/test_harness/unit_test_main.cpp`, `cmake/test_harness/test_harness.cmake`),
@@ -614,6 +617,18 @@ available fixes for the user to choose between.
   repeated 15 times in the job, exits 0 every time. Before the fix it fails
   12 of 15 (`f3qxiGfRVj6P`), so the run can fail.
 - The `CartesianTaylor` stem still passes under ctest in the same job.
+
+**Met.** The cause is the Gate's static-TLS surplus. A core file from job
+`f3qxx5RC2sMR` shows the segfault in `get_nprocs` ← `arena_get2` ← `malloc` on
+a ROCr `AsyncEventsLoop` thread. In job `f3qxzkPWCe6b` the faulting `rsp` is in
+the guard page below that thread's 2,256,896-byte stack. The crash rate there
+is 11 of 15 at a surplus of 2000000 and 0 of 15 at each of 1048576, 524288 and
+262144. Fix commit `4f48f4b` sets the Gate's surplus to 524288; no compiled
+code changed and nothing was built. Exit-criterion Gate job `f3qy2QtKKN5M`
+(`t4a`, HEAD `4f48f4b`, binary md5 `1e827640…`, the T4 binary) shows 15 runs
+of the `index_map_bijection` command at 8 threads, rc 0 each. The
+`CartesianTaylor` stem passed under ctest (`rc_serial=0`, 1 of 1), with
+`rc_extra=0` and `### gate status=0`.
 
 ### T4 — S4 over host threads — **NOT STARTED** (held on T4a; code committed `6bb48e7`)
 **Depends on:** T1, T4a

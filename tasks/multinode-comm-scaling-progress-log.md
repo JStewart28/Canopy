@@ -687,3 +687,115 @@ computes `R` from `keys[j]` and `unit_w[keys[j].max_d]`, declares its own
   1- and 2-thread results show no race, so V0's two
   `ilist_s4_op_table_build` metrics are unaffected unless T4a changes the
   host-thread set-up that production runs use (R4).
+
+## T4a
+
+**Commits:** `4f48f4b` ([T4a]: the Gate's static-TLS surplus 2000000 → 524288);
+the [docs] commit of this section, the design doc, `Known_issues.md` and the
+removal of `scripts/tuolumne/t4_diag.sh`.
+**Build:** none. The fix is the Gate's environment only; the binary is T4's
+(`6bb48e7`, md5 `1e827640c12d61c364c939cad5c95abc`).
+**Jobs** (all `scripts/tuolumne/run_ctest_mncs.flux`, SERIAL regex
+`'^Canopy_Test_CartesianTaylor_SERIAL$'`, HIP `-`, pdebug; logs
+`/p/lustre5/stewartj/Canopy/opt_multinode_comm_scaling/logs/canopy-ctest-mncs.<jobid>.log`):
+- `f3qxx5RC2sMR` (`t4a-bt`, HEAD `c98a0bf`, extra `bash ../scripts/tuolumne/t4_diag.sh`
+  in its step-1 form, soft core limit raised): the backtrace. Run 1 passed and
+  run 2 dumped a core (687 MB, `/var/tmp`, deleted after reading). A gdb run
+  with `set disable-randomization off` crashed at the same frame.
+  `rc_serial=0`.
+- `f3qxzkPWCe6b` (`t4a-tls`, HEAD `c98a0bf`, extra: the same script with the
+  rate and stack-mapping form): `rsp` and mapping of the faulting thread; crash
+  rate per surplus (below). `rc_serial=0`.
+- `f3qy2QtKKN5M` (`t4a`, HEAD `4f48f4b`, the exit criterion): 15 runs of
+  `OMP_NUM_THREADS=8 ./tests/Canopy_Test_CartesianTaylor_SERIAL --gtest_filter=cartesian_taylor.index_map_bijection --kokkos-num-threads=8`,
+  `run 1 rc=0` … `run 15 rc=0`; ctest `Canopy_Test_CartesianTaylor_SERIAL`
+  Passed (`LastTest.log` copy
+  `build-tuolumne/ctest-mncs-t4a-serial.f3qy2QtKKN5M.LastTest.log`);
+  `rc_serial=0`, `rc_extra=0`, `### gate status=0`. The fix touches only
+  `scripts/`, which the Gate's `git status -- src tests` line does not cover;
+  the run's commit is HEAD `4f48f4b` as echoed.
+
+**Backtrace** (core, `f3qxx5RC2sMR`; faulting thread, LWP 123796):
+```
+#0 get_nprocs () libc.so.6
+#1 arena_get2.part () libc.so.6
+#2 tcache_init.part () libc.so.6
+#3 malloc () libc.so.6
+#4 operator new(unsigned long) () libstdc++.so.6
+#5 rocr::core::Runtime::AsyncEventsLoop(void*) () libhsa-runtime64.so.1 (ROCm 6.4.2)
+#6 rocr::os::ThreadTrampoline(void*) ()
+#7 start_thread () libpthread.so.0
+```
+The main thread was in `hsaKmtAllocMemoryAlign` under
+`hip::FatBinaryInfo::BuildProgram` ← `hip::Var::getStatDeviceVar`, which is
+HIP code-object loading in start-up. Seven threads were libomp workers parked
+in `__kmp_fork_barrier`, and one was another `AsyncEventsLoop` thread in
+`ioctl`.
+
+**Cause.** In `f3qxzkPWCe6b` the faulting `rsp` (`0x155521bd8600`) lies in a
+4096-byte mapping (the guard page) directly below a 2,256,896-byte mapping, the
+thread's stack. So this is a stack overflow. glibc places each thread's static
+TLS, surplus included, inside its stack block. `optional_static_tls=2000000`
+plus libsci_cray_mp's 184,648-byte TLS block (`readelf -lW`, PT_TLS memsz
+`0x2d148`) leave that ROCr thread a few KB. Why it needs 8 threads and is
+intermittent: malloc's `arena_get2` calls `get_nprocs` only once more than 8
+arenas exist (`arena_test` = 8 on 64-bit), which 8 OpenMP threads plus
+the runtime threads reach and 1–2 threads do not. `get_nprocs` allocas its
+8 KB read buffer only when its once-per-second cache is stale, and glibc's
+alloca cutoff counts the TLS-inflated stack block as stack. gdb's slower
+start-up usually lands within the cached second, which is why
+`gdb -batch -ex run` passed in T4.
+
+Crash rate at 8 threads, 15 runs each (`f3qxzkPWCe6b`):
+
+| `GLIBC_TUNABLES` | failed |
+|---|---|
+| `optional_static_tls=2000000` (Gate before the fix) | 11 / 15 |
+| `optional_static_tls=2000000:glibc.malloc.arena_max=8` | 0 / 15 |
+| `optional_static_tls=1048576` | 0 / 15 |
+| `optional_static_tls=524288` | 0 / 15 |
+| `optional_static_tls=262144` | 0 / 15 |
+
+Every run at the smaller surpluses loaded libsci (rc 0, no static-TLS error).
+
+**Fix.** The Gate exports `GLIBC_TUNABLES=glibc.rtld.optional_static_tls=524288`.
+That is 2.8× libsci's TLS block, so the loader workaround still holds, and it
+returns about 1.5 MB to every thread's stack. `glibc.malloc.arena_max=8` was
+rejected: it only avoids the one `get_nprocs` call and leaves the thread a few
+KB of stack. 262144 was rejected as leaving only 77 KB of TLS headroom.
+
+**Predates T4: yes.** No frame on any thread is Canopy code. The crash is in
+start-up (ROCr runtime thread, HIP code-object loading, before
+`RUN_ALL_TESTS`), and its trigger is the Gate's exported environment, which T3
+created. T4's code is never reached.
+
+**Decisions (settled before this session, user via the loop, log `## T4`):**
+the exit criterion stands as written (15 runs at 8 threads in one Gate job,
+every one rc 0). Lowering the thread count, running under gdb, retrying, or a
+partial pass rate is not a fix. Whether the crash predates T4 is decided from
+the backtrace's frames, not a pre-T4 build.
+
+**Decisions (this session):**
+- The fix stays within `scripts/tuolumne/run_ctest_mncs.flux`. The other
+  `scripts/tuolumne/*.flux` scripts and `systems/tuolumne/claude.md` (read-only
+  here) still set 2000000; `Known_issues.md` records the risk. Production
+  launches (`run_scale_profile.flux`, `run_opt_profile.flux`) are unchanged.
+- `t4_diag.sh` was trimmed to step 1 (core, then the gdb stack mapping and the
+  surplus sweep) and is removed now that the exit criterion has passed.
+- Design-doc cosmetics: a T4a row (0 targets) in the Build budget table; the
+  Current state bullet states the cause and the fix.
+- The multi-node rc 139 exit segfault (R7) was not examined; nothing in this
+  backtrace shows it shares the cause, so its entry is unchanged.
+
+**Optimizations:** none noticed.
+
+**Affects:**
+- T4: its Gate run at 8 threads is now expected to start. It runs under the
+  Gate's new `GLIBC_TUNABLES=glibc.rtld.optional_static_tls=524288`. The T4
+  binary (`6bb48e7`) needs no rebuild; the Gate environment changed, not the
+  code.
+- T6: every Gate run, the SERIAL and HIP ctest passes, now exports
+  `optional_static_tls=524288` instead of 2000000.
+- V0: its Gate runs get the same export. Production metric launches
+  (`run_scale_profile.flux`) keep 2000000, so the host-thread set-up those
+  runs use is unchanged and R4 is not affected.
