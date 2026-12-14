@@ -191,7 +191,7 @@ particle count per call.
 | `keys_changed` | Size of the symmetric difference of the cell-key sets before and after a fresh build, from `auto_maintain` under `ExactTopology` and from `migrate()`; −1 from paths that compare no key sets, including every `AdmissibleTopology` path |
 | `strays` | Particles that reached no leaf of the kept tree, from `auto_maintain` under `AdmissibleTopology` (except on `Rebuild`); −1 elsewhere (not computed) |
 | `max_leaf_count` | Largest leaf global particle count in the resulting tree |
-| `rank_imbalance` | Rank imbalance of the active `partition_weight`, after the call: max over ranks of local particle count ÷ mean − 1 under `ParticleCount`, max over ranks of the owned leaves' near-field pair work ÷ mean − 1 under `NearFieldWork` |
+| `rank_imbalance` | max over ranks of local particle count ÷ mean − 1, after the call |
 | `num_cells`, `num_leaves`, `num_empty_leaves` | Cell and leaf counts of the resulting tree; `num_empty_leaves` is 0 unless `complete_octants` is set |
 | `occupied_outside_live` | Occupied leaves outside the live set of the communication plan the call would reuse, from `migrate()` and `auto_maintain` when they check a plan for reuse; −1 when the call checked none. 0 under `EmptyLeafPairs::All` |
 | `num_pruned_leaves` | Leaves outside the live set of the communication plan in force after the call; 0 under `EmptyLeafPairs::All` |
@@ -401,7 +401,6 @@ maintain_replay [--ncrit 64] [--max-depth 10] [--mac-theta 0.3] [--bbox-tol 0.1]
                 [--max-leaf-occupancy-factor 2.0]
                 [--rebalance-imbalance-tolerance 0.10]
                 [--empty-leaf-pairs all|near-occupied (all)]
-                [--partition-weight count|near-field (count)]
                 [--replication-depth 3]
                 [--imbalance-tolerance 0.10] [--softening 0.04]
                 [--near-softening-factor 0] [--m2l-op-count-cap 262144]
@@ -411,12 +410,6 @@ maintain_replay [--ncrit 64] [--max-depth 10] [--mac-theta 0.3] [--bbox-tol 0.1]
 ```
 
 `--bbox-tol` sets all six bounding-box tolerances. Tree balancing is off.
-`--partition-weight` sets `partition_weight`: `count` is `ParticleCount` and
-`near-field` is `NearFieldWork`; any other value prints
-`maintain_replay: --partition-weight: unknown value '<v>' (count|near-field)`
-and exits 1. `REPLAY_CONFIG` records it as `partition_weight=count|near-field`,
-and under `near-field` the `imbalance=` field of the `REPLAY` lines is the
-near-field pair-work imbalance.
 `--gradient-out-level L` names a level; after its solve, outside the timed
 calls, rank 0 gathers `gradient()` by row. `--gradient-out FILE` writes it to
 `FILE`: N rows, each the particle's 9 (component, dimension) entries as
@@ -433,9 +426,6 @@ runs the default and the admissible configuration at np 1 and 4 with the
 level-2013 gradient comparison, and
 [scripts/tuolumne/run_maintain_replay_t6_np16.flux](scripts/tuolumne/run_maintain_replay_t6_np16.flux)
 the admissible one at np 16 on 4 nodes.
-[scripts/tuolumne/near_field_balance/](scripts/tuolumne/near_field_balance/)
-stages the driver (`stage_nfb.sh`), runs it under both partition weights
-(`run_nfb_replay.flux`) and compares the weights (`compare_weight.py`).
 
 [scripts/tuolumne/opt_profile/](scripts/tuolumne/opt_profile/README.md) runs
 both drivers as one fixed suite and compares a run with the stored baseline;
