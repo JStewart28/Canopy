@@ -125,8 +125,8 @@ void expectSamePlan( const Plan& x, const Plan& y )
     EXPECT_EQ( x.l2l_plan().shared_cells, y.l2l_plan().shared_cells );
     EXPECT_EQ( x.l2l_plan().max_depth, y.l2l_plan().max_depth );
 
-    const auto& xl = x.m2l_plan().interaction_lists;
-    const auto& yl = y.m2l_plan().interaction_lists;
+    const auto& xl = x.m2l_interaction_lists();
+    const auto& yl = y.m2l_interaction_lists();
     EXPECT_EQ( xl.size(), yl.size() ) << "m2l target count";
     for ( const auto& [t, sources] : xl )
     {
@@ -361,7 +361,7 @@ void testM2LInteractionLists( int num_particles_per_rank, int ncrit,
         is_leaf_map[c.key] = c.is_leaf;
     }
 
-    const auto& ilists = plan.m2l_plan().interaction_lists;
+    const auto& ilists = plan.m2l_interaction_lists();
 
     for ( const auto& [target_key, sources] : ilists )
     {
@@ -692,7 +692,7 @@ void testIndexedMatchesLegacy( int num_particles_per_rank, int ncrit,
     ASSERT_FALSE( legacy.indexed_build() );
 
     // The fixture must exercise every part of the plan being compared.
-    EXPECT_GT( legacy.m2l_plan().interaction_lists.size(), 0u );
+    EXPECT_GT( legacy.m2l_interaction_lists().size(), 0u );
     EXPECT_GT( legacy.p2p_plan().neighbor_lists.size(), 0u );
     int nprocs;
     MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
@@ -713,6 +713,176 @@ void testIndexedMatchesLegacy( int num_particles_per_rank, int ncrit,
                    partitioner.cell_owner_map(),
                    partitioner.replication_depth() );
     expectSamePlan( legacy, indexed );
+}
+
+//---------------------------------------------------------------------------//
+/**
+ * The indexed plan's P2P CSR holds exactly P2PPlan::neighbor_lists: its
+ * targets with a non-empty group are the map's keys, and each group, mapped
+ * to keys, is its target's list in order. The CSR has cells.size() + 1
+ * offsets, and p2p_neighbor_csr() throws std::logic_error on a hash-driven
+ * plan.
+ */
+void testP2PCsrMatchesNeighborLists( int num_particles_per_rank, int ncrit,
+                                     int max_depth, double tolerance,
+                                     int replication_depth )
+{
+    using namespace CommunicationPlanTest;
+
+    int rank;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+
+    AoSoA_t particles( "particles", num_particles_per_rank );
+    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
+        MPI_COMM_WORLD, ncrit, max_depth, std::array<double, 6>{tolerance, tolerance, tolerance, tolerance, tolerance, tolerance}, tolerance );
+    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
+        MPI_COMM_WORLD, replication_depth );
+
+    generate_test_particles( particles, num_particles_per_rank, rank );
+    auto positions = Cabana::slice<Position>( particles );
+    builder.build( positions, num_particles_per_rank );
+    partitioner.partition( builder, particles, num_particles_per_rank );
+
+    const auto& cells = builder.cells();
+    CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> plan( MPI_COMM_WORLD );
+    plan.build( cells, partitioner.ownership(), partitioner.cell_owner_map(),
+                partitioner.replication_depth() );
+    ASSERT_TRUE( plan.has_p2p_neighbor_csr() );
+
+    const auto& lists = plan.p2p_plan().neighbor_lists;
+    const auto& csr = plan.p2p_neighbor_csr();
+    ASSERT_EQ( csr.offsets.size(), cells.size() + 1 );
+    EXPECT_EQ( csr.offsets.front(), 0 );
+    EXPECT_EQ( static_cast<std::size_t>( csr.offsets.back() ),
+               csr.sources.size() );
+    EXPECT_GT( lists.size(), 0u );
+
+    std::size_t n_targets = 0;
+    for ( std::size_t t = 0; t < cells.size(); ++t )
+    {
+        const int first = csr.offsets[t];
+        const int last = csr.offsets[t + 1];
+        ASSERT_LE( first, last );
+        if ( first == last )
+            continue;
+        ++n_targets;
+        auto it = lists.find( cells[t].key );
+        ASSERT_NE( it, lists.end() )
+            << "CSR target " << t << " is not a neighbor_lists key";
+        std::vector<MortonKey> keys;
+        for ( int n = first; n < last; ++n )
+        {
+            const int s = csr.sources[n];
+            ASSERT_GE( s, 0 );
+            ASSERT_LT( static_cast<std::size_t>( s ), cells.size() );
+            keys.push_back( cells[s].key );
+        }
+        EXPECT_EQ( keys, it->second ) << "CSR target " << t;
+    }
+    EXPECT_EQ( n_targets, lists.size() );
+
+    CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> hashed( MPI_COMM_WORLD );
+    hashed.set_indexed_build( false );
+    hashed.build( cells, partitioner.ownership(),
+                  partitioner.cell_owner_map(),
+                  partitioner.replication_depth() );
+    EXPECT_FALSE( hashed.has_p2p_neighbor_csr() );
+    EXPECT_THROW( hashed.p2p_neighbor_csr(), std::logic_error );
+}
+
+//---------------------------------------------------------------------------//
+/**
+ * M2LListStorage::EmissionsOnly changes what the plan keeps, not what it
+ * sends. On one tree, a Materialized and an EmissionsOnly indexed plan have
+ * equal m2l_emissions(), M2L receives and sends, element for element; the
+ * Materialized plan's lists are exactly its emissions grouped by target and
+ * sorted by source key; m2l_interaction_lists() on the EmissionsOnly plan
+ * throws std::logic_error; and build() throws std::logic_error for
+ * EmissionsOnly without the indexed build, before it touches the plan.
+ */
+void testEmissionsOnlyKeepsTransfers( int num_particles_per_rank, int ncrit,
+                                      int max_depth, double tolerance,
+                                      int replication_depth )
+{
+    using namespace CommunicationPlanTest;
+
+    int rank;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+
+    AoSoA_t particles( "particles", num_particles_per_rank );
+    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
+        MPI_COMM_WORLD, ncrit, max_depth, std::array<double, 6>{tolerance, tolerance, tolerance, tolerance, tolerance, tolerance}, tolerance );
+    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
+        MPI_COMM_WORLD, replication_depth );
+
+    generate_test_particles( particles, num_particles_per_rank, rank );
+    auto positions = Cabana::slice<Position>( particles );
+    builder.build( positions, num_particles_per_rank );
+    partitioner.partition( builder, particles, num_particles_per_rank );
+    const auto& cells = builder.cells();
+
+    using Plan = CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE>;
+    auto make = [&]( M2LListStorage storage )
+    {
+        Plan p( MPI_COMM_WORLD );
+        p.set_indexed_build( true );
+        p.set_m2l_list_storage( storage );
+        p.build( cells, partitioner.ownership(), partitioner.cell_owner_map(),
+                 partitioner.replication_depth() );
+        return p;
+    };
+    Plan full = make( M2LListStorage::Materialized );
+    Plan lean = make( M2LListStorage::EmissionsOnly );
+    ASSERT_EQ( full.built_m2l_list_storage(), M2LListStorage::Materialized );
+    ASSERT_EQ( lean.built_m2l_list_storage(), M2LListStorage::EmissionsOnly );
+
+    const auto& emits = full.m2l_emissions();
+    EXPECT_GT( emits.size(), 0u );
+    EXPECT_EQ( emits, lean.m2l_emissions() );
+
+    auto same_transfers = []( const std::vector<CellTransfer>& a,
+                              const std::vector<CellTransfer>& b,
+                              const char* what )
+    {
+        ASSERT_EQ( a.size(), b.size() ) << what;
+        for ( std::size_t i = 0; i < a.size(); i++ )
+        {
+            EXPECT_EQ( a[i].cell_key, b[i].cell_key ) << what << " [" << i << "]";
+            EXPECT_EQ( a[i].remote_rank, b[i].remote_rank )
+                << what << " [" << i << "]";
+        }
+    };
+    same_transfers( full.m2l_plan().receives, lean.m2l_plan().receives,
+                    "m2l receives" );
+    same_transfers( full.m2l_plan().sends, lean.m2l_plan().sends,
+                    "m2l sends" );
+
+    // The emissions grouped by target, each group sorted by source key.
+    std::unordered_map<MortonKey, std::vector<std::pair<MortonKey, int>>>
+        grouped;
+    for ( const auto& [t, s] : emits )
+        grouped[cells[t].key].push_back( { cells[s].key, s } );
+    for ( auto& kv : grouped )
+        std::sort( kv.second.begin(), kv.second.end() );
+    const auto& lists = full.m2l_interaction_lists();
+    EXPECT_EQ( lists.size(), grouped.size() ) << "m2l target count";
+    for ( const auto& [t, sources] : grouped )
+    {
+        auto it = lists.find( t );
+        ASSERT_TRUE( it != lists.end() ) << "m2l target " << t << " missing";
+        EXPECT_EQ( it->second, sources ) << "m2l list of " << t;
+    }
+
+    EXPECT_THROW( lean.m2l_interaction_lists(), std::logic_error );
+
+    Plan hashed( MPI_COMM_WORLD );
+    hashed.set_indexed_build( false );
+    hashed.set_m2l_list_storage( M2LListStorage::EmissionsOnly );
+    EXPECT_THROW( hashed.build( cells, partitioner.ownership(),
+                                partitioner.cell_owner_map(),
+                                partitioner.replication_depth() ),
+                  std::logic_error );
+    EXPECT_FALSE( hashed.valid() );
 }
 
 //---------------------------------------------------------------------------//
@@ -820,7 +990,7 @@ gather_pairs( const Plan& plan, int which )
     std::vector<unsigned long long> local;
     if ( which == 0 )
     {
-        for ( const auto& [t, sources] : plan.m2l_plan().interaction_lists )
+        for ( const auto& [t, sources] : plan.m2l_interaction_lists() )
             for ( const auto& s : sources )
             {
                 local.push_back( t );
@@ -1064,7 +1234,7 @@ void testLiveSetIndexedMatchesLegacy()
     ASSERT_FALSE( legacy.indexed_build() );
     ASSERT_TRUE( indexed.indexed_build() );
     EXPECT_GT( legacy.num_pruned_leaves(), 0 );
-    EXPECT_GT( legacy.m2l_plan().interaction_lists.size(), 0u );
+    EXPECT_GT( legacy.m2l_interaction_lists().size(), 0u );
     EXPECT_GT( legacy.p2p_plan().neighbor_lists.size(), 0u );
     if ( nprocs > 1 )
     {
@@ -1232,6 +1402,16 @@ TEST( CommunicationPlan, testIndexedMatchesLegacyDeep )
 TEST( CommunicationPlan, testIndexedMatchesLegacyBasic )
 {
     testIndexedMatchesLegacy( 10000, 128, 15, 0.1, 3, 0.5, 0.0 );
+}
+
+TEST( CommunicationPlan, p2pCsrMatchesNeighborLists )
+{
+    testP2PCsrMatchesNeighborLists( 10000, 128, 15, 0.1, 3 );
+}
+
+TEST( CommunicationPlan, emissionsOnlyKeepsTransfers )
+{
+    testEmissionsOnlyKeepsTransfers( 10000, 128, 15, 0.1, 3 );
 }
 
 TEST( CommunicationPlan, liveSetHalo ) { testLiveSetHalo(); }

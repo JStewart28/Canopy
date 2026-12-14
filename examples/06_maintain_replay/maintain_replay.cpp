@@ -680,9 +680,13 @@ int main( int argc, char* argv[] )
                 0, 0, solver.downward().total_fallback_pair_count(),
                 solver.downward().m2l_n_fallback_pairs_range_guard(),
                 solver.downward().m2l_n_fallback_pairs_count_cap() };
-            for ( const auto& kv :
-                  solver.comm_plan().m2l_plan().interaction_lists )
-                pairs[0] += static_cast<long long>( kv.second.size() );
+            if ( solver.comm_plan().indexed_build() )
+                pairs[0] = static_cast<long long>(
+                    solver.comm_plan().m2l_emissions().size() );
+            else
+                for ( const auto& kv :
+                      solver.comm_plan().m2l_interaction_lists() )
+                    pairs[0] += static_cast<long long>( kv.second.size() );
             for ( const auto& kv : solver.comm_plan().p2p_plan().neighbor_lists )
                 pairs[1] += static_cast<long long>( kv.second.size() );
             long long g_pairs[5] = { 0, 0, 0, 0, 0 };

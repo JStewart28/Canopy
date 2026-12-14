@@ -2023,9 +2023,6 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
     if ( !_interaction_list_dirty )
         return;
 
-    const auto& m2l = comm_plan.m2l_plan();
-    const auto& ilists = m2l.interaction_lists;
-
     // Scratch growth: reallocate only when a build needs more than the
     // extent, to max( n, 2 * extent ).
     auto grow_view = []( auto& view, const std::size_t n, const char* label )
@@ -2066,27 +2063,29 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
     const int num_cells = static_cast<int>( _device_cells.extent( 0 ) );
     const std::size_t num_cells_sz = static_cast<std::size_t>( num_cells );
     const auto cells = _device_cells;
+    // An indexed plan hands its emissions over as they are; a hash-driven
+    // plan's lists are flattened on the host in S1.
+    const bool indexed_plan = comm_plan.indexed_build();
+    const std::vector<std::pair<int, int>>* plan_pairs =
+        indexed_plan ? &comm_plan.m2l_emissions() : &_s1_flat_pairs;
     std::size_t n_list_pairs = 0;
-    for ( const auto& kv : ilists )
-        n_list_pairs += kv.second.size();
+    if ( indexed_plan )
+        n_list_pairs = plan_pairs->size();
+    else
+        for ( const auto& kv : comm_plan.m2l_interaction_lists() )
+            n_list_pairs += kv.second.size();
     const int total_pairs_count = static_cast<int>( n_list_pairs );
 
-    // S1: the pairs as (target, source) cell indices, uploaded. An indexed
-    // plan hands its emissions over as they are; any other plan's lists are
-    // flattened on the host.
+    // S1: the pairs as (target, source) cell indices, uploaded.
     {
     CANOPY_SCOPED_TIMER_DETAILED(
         Canopy::Profiling::TIMER_ILIST_S1_COLLECT_ENTRIES );
-    const std::vector<std::pair<int, int>>* plan_pairs = &_s1_flat_pairs;
-    if ( comm_plan.indexed_build() )
-    {
-        plan_pairs = &comm_plan.m2l_emissions();
-    }
-    else
+    if ( !indexed_plan )
     {
         _s1_flat_pairs.clear();
         _s1_flat_pairs.reserve( n_list_pairs );
-        for ( const auto& [target_key, sources] : ilists )
+        for ( const auto& [target_key, sources] :
+              comm_plan.m2l_interaction_lists() )
         {
             const auto it = _key_to_cell_idx->find( target_key );
             if ( it == _key_to_cell_idx->end() )
@@ -2097,10 +2096,18 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
                 _s1_flat_pairs.emplace_back( it->second, source.second );
         }
     }
-    if ( plan_pairs->size() != n_list_pairs )
-        throw std::logic_error(
-            "Canopy::DownwardSweep: the communication plan's M2L pair count "
-            "differs from the sum of its interaction-list sizes" );
+    else if ( comm_plan.built_m2l_list_storage() ==
+              M2LListStorage::Materialized )
+    {
+        // A Materialized indexed plan holds both; they must agree.
+        std::size_t n_in_lists = 0;
+        for ( const auto& kv : comm_plan.m2l_interaction_lists() )
+            n_in_lists += kv.second.size();
+        if ( n_in_lists != n_list_pairs )
+            throw std::logic_error(
+                "Canopy::DownwardSweep: the communication plan's M2L pair "
+                "count differs from the sum of its interaction-list sizes" );
+    }
     grow_view( _s1_pairs, n_list_pairs, "ilist_s1_pairs" );
     if ( n_list_pairs > 0 )
     {

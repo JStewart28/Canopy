@@ -87,16 +87,6 @@ struct VerticalPlan
 
 struct M2LPlan
 {
-    // The full interaction list for each cell this rank owns or shares.
-    // Key: target cell that this rank will compute M2L for.
-    // Value: list of (source cell key, source cell index in cells vector).
-    // Carrying the index alongside the key lets the downstream consumer
-    // (DownwardSweep::build_interaction_list_device) skip a hash lookup
-    // per source pair — there are tens of millions of source entries at
-    // production sizes.
-    std::unordered_map<MortonKey, std::vector<std::pair<MortonKey, int>>>
-        interaction_lists;
-
     // Cross-rank transfers: source cells this rank needs from others
     std::vector<CellTransfer> receives;
 
@@ -114,6 +104,18 @@ struct M2LPlan
 // The plan stores which neighbor leaves are remote (for building a
 // Cabana::Halo) and the neighbor list for each local leaf.
 // ============================================================================
+
+// P2P neighbour lists of an indexed build as a CSR over the `cells` passed to
+// build() (host memory, owned by the CommunicationPlan). Target t's sources
+// are sources[offsets[t], offsets[t + 1]), cell indices into `cells`, sorted
+// by key, so they are P2PPlan::neighbor_lists of cells[t].key in order (self
+// included). offsets has cells.size() + 1 entries; a target that is not an
+// owned leaf has an empty group.
+struct P2PNeighborCSR
+{
+    std::vector<int> offsets;
+    std::vector<int> sources;
+};
 
 struct P2PPlan
 {
@@ -148,6 +150,19 @@ enum class EmptyLeafPairs
 {
     All,
     NearOccupied
+};
+
+// ============================================================================
+// M2LListStorage — whether build() materializes the per-target M2L
+// interaction lists (m2l_interaction_lists()).
+//
+//   Materialized   The lists and, on an indexed build, m2l_emissions().
+//   EmissionsOnly  m2l_emissions() only; valid with the indexed build only.
+// ============================================================================
+enum class M2LListStorage
+{
+    Materialized,
+    EmissionsOnly
 };
 
 // ============================================================================
@@ -226,6 +241,17 @@ class CommunicationPlan
     void set_empty_leaf_pairs( EmptyLeafPairs mode ) { _empty_leaf_pairs = mode; }
     EmptyLeafPairs empty_leaf_pairs() const { return _empty_leaf_pairs; }
 
+    // Whether the next build() materializes the M2L interaction lists; see
+    // M2LListStorage. build() throws std::logic_error for EmissionsOnly
+    // unless the indexed build is on.
+    void set_m2l_list_storage( M2LListStorage s ) { _m2l_list_storage = s; }
+    M2LListStorage m2l_list_storage() const { return _m2l_list_storage; }
+    // The storage the last build() used.
+    M2LListStorage built_m2l_list_storage() const
+    {
+        return _built_m2l_list_storage;
+    }
+
     // -----------------------------------------------------------------------
     // build()
     //
@@ -251,10 +277,25 @@ class CommunicationPlan
     const P2PPlan& p2p_plan() const { return _p2p_plan; }
     bool valid() const { return _valid; }
 
+    // The M2L interaction list of each target cell this rank computes M2L
+    // for (its owned cells, and on rank 0 the shared ones): target key to
+    // (source key, source index into the `cells` of the last build()),
+    // sorted by source key. Throws std::logic_error when the last build()
+    // used M2LListStorage::EmissionsOnly.
+    const std::unordered_map<MortonKey, std::vector<std::pair<MortonKey, int>>>&
+    m2l_interaction_lists() const
+    {
+        if ( _built_m2l_list_storage != M2LListStorage::Materialized )
+            throw std::logic_error(
+                "Canopy::CommunicationPlan::m2l_interaction_lists: the last "
+                "build() kept the M2L emissions only" );
+        return _m2l_lists;
+    }
+
     // The M2L pairs of the last build() as (target, source) indices into its
     // `cells`, in traversal order: each pair once, on its compute rank only
     // (rank 0 for a shared target), exactly the pairs of
-    // m2l_plan().interaction_lists. Throws std::logic_error unless the last
+    // m2l_interaction_lists(). Throws std::logic_error unless the last
     // build() was indexed (set_indexed_build).
     const std::vector<std::pair<int, int>>& m2l_emissions() const
     {
@@ -264,6 +305,21 @@ class CommunicationPlan
                 "was not indexed" );
         return _m2l_emits;
     }
+
+    // The P2P neighbour lists of the last build() as a CSR of cell indices
+    // (P2PNeighborCSR). Throws std::logic_error unless the last build() was
+    // indexed (set_indexed_build).
+    const P2PNeighborCSR& p2p_neighbor_csr() const
+    {
+        if ( !_m2l_emits_valid )
+            throw std::logic_error(
+                "Canopy::CommunicationPlan::p2p_neighbor_csr: the last build() "
+                "was not indexed" );
+        return _p2p_csr;
+    }
+
+    // Whether p2p_neighbor_csr() is valid: the last build() was indexed.
+    bool has_p2p_neighbor_csr() const { return _m2l_emits_valid; }
 
     // Live set of the last build(), indexed like its `cells`: 1 for a cell
     // the traversal visits (EmptyLeafPairs). Every entry is 1 under All.
@@ -304,6 +360,11 @@ class CommunicationPlan
     VerticalPlan _l2l_plan;
     M2LPlan _m2l_plan;
     P2PPlan _p2p_plan;
+    // m2l_interaction_lists(); empty after an EmissionsOnly build.
+    std::unordered_map<MortonKey, std::vector<std::pair<MortonKey, int>>>
+        _m2l_lists;
+    M2LListStorage _m2l_list_storage = M2LListStorage::Materialized;
+    M2LListStorage _built_m2l_list_storage = M2LListStorage::Materialized;
 
     // MAC theta used by the dual-tree traversal. See constructor.
     double _theta;
@@ -358,12 +419,13 @@ class CommunicationPlan
     // Emission buffers for the indexed DTT, consumed by the indexed
     // finalizers. Kept as members so their capacity survives across builds.
     std::vector<std::pair<int, int>> _m2l_emits;           // (target, source)
-    // Whether the last build() was indexed and so filled _m2l_emits; the
-    // hash-driven build leaves _m2l_emits as it was.
+    // Whether the last build() was indexed and so filled _m2l_emits and
+    // _p2p_csr; the hash-driven build leaves both as they were.
     bool _m2l_emits_valid = false;
     std::vector<std::pair<MortonKey, int>> _m2l_recv_buf;  // (source, rank)
     std::vector<std::pair<MortonKey, int>> _m2l_send_buf;  // (source, rank)
     std::vector<std::pair<int, int>> _p2p_emits;           // (target, source)
+    P2PNeighborCSR _p2p_csr; // p2p_neighbor_csr(), from _p2p_emits
     std::vector<MortonKey> _p2p_ghost_buf;
     std::vector<std::pair<MortonKey, int>> _p2p_send_buf;  // (target, rank)
 
@@ -486,7 +548,7 @@ class CommunicationPlan
     // lookup of the current build mode (_cell_map or _key_to_idx).
     void compute_live_set( const std::vector<CellInfo>& cells );
 
-    // Single dual-tree traversal that fills _m2l_plan.interaction_lists,
+    // Single dual-tree traversal that fills m2l_interaction_lists(),
     // _p2p_plan.neighbor_lists, and the scratch send/receive/ghost sets.
     void build_all_interaction_lists( const std::vector<CellInfo>& cells );
 
@@ -679,7 +741,7 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::emit_m2l_pair(
     // pick the rank that actually computes it: the target's owner for
     // non-shared targets, or rank 0 for shared targets (matching the
     // shared-target filter in DownwardSweep::build_interaction_list_device).
-    // Populate interaction_lists[t] only on that rank, and route the
+    // Populate m2l_interaction_lists()[t] only on that rank, and route the
     // receive/send for s's multipole to/from the same rank.
     //
     // Shared sources are replicated on every rank after the M2M allreduce,
@@ -689,7 +751,7 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::emit_m2l_pair(
         const int compute_rank = ( ot == OWNER_SHARED ) ? 0 : ot;
         if ( compute_rank == _rank )
         {
-            _m2l_plan.interaction_lists[t].push_back( { s, s_idx } );
+            _m2l_lists[t].push_back( { s, s_idx } );
             if ( os != OWNER_SHARED && os != _rank )
                 _m2l_receives_set.insert( { s, os } );
         }
@@ -764,7 +826,7 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::
     build_all_interaction_lists( const std::vector<CellInfo>& cells )
 {
     (void)cells;
-    _m2l_plan.interaction_lists.clear();
+    _m2l_lists.clear();
     _p2p_plan.neighbor_lists.clear();
     _m2l_receives_set.clear();
     _m2l_sends_set.clear();
@@ -1008,8 +1070,8 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::build_vertical_plans(
 // --------------------------------------------------------------------------
 // finalize_m2l_plan / finalize_p2p_plan
 //
-// The DTT pass populates interaction_lists / neighbor_lists and the scratch
-// receive/send/ghost sets directly. These finalizers transcribe the scratch
+// The DTT pass populates m2l_interaction_lists() / neighbor_lists and the
+// scratch receive/send/ghost sets directly. These finalizers transcribe the scratch
 // sets into the public CellTransfer vectors and drop scratch storage.
 //
 // Each interaction list is sorted before being exposed so that downstream
@@ -1076,8 +1138,8 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::sort_interaction_lists()
     // enabled, else Serial) can sort lists concurrently.
     {
         std::vector<std::vector<std::pair<MortonKey, int>>*> list_ptrs;
-        list_ptrs.reserve( _m2l_plan.interaction_lists.size() );
-        for ( auto& kv : _m2l_plan.interaction_lists )
+        list_ptrs.reserve( _m2l_lists.size() );
+        for ( auto& kv : _m2l_lists )
             list_ptrs.push_back( &kv.second );
         const int n_lists = static_cast<int>( list_ptrs.size() );
         Kokkos::parallel_for(
@@ -1390,7 +1452,7 @@ template <class MemorySpace, class ExecutionSpace>
 void CommunicationPlan<MemorySpace, ExecutionSpace>::
     build_all_interaction_lists_indexed( const std::vector<CellInfo>& cells )
 {
-    _m2l_plan.interaction_lists.clear();
+    _m2l_lists.clear();
     _p2p_plan.neighbor_lists.clear();
     _m2l_emits.clear();
     _m2l_recv_buf.clear();
@@ -1521,26 +1583,46 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::finalize_m2l_plan_indexed(
     _m2l_plan.sends.clear();
     _m2l_plan.receives.clear();
 
-    std::vector<int> offsets, payload;
-    impl::for_each_target_group(
-        _m2l_emits, static_cast<int>( cells.size() ), offsets, payload,
-        [&]( int t, const int* first, const int* last )
+    // Under EmissionsOnly the lists stay empty and the two scopes below time
+    // nothing.
+    const bool materialize =
+        _m2l_list_storage == M2LListStorage::Materialized;
+    {
+        CANOPY_SCOPED_TIMER_DETAILED(
+            Canopy::Profiling::TIMER_COMMPLAN_M2L_GROUP );
+        if ( materialize )
         {
-            auto& list = _m2l_plan.interaction_lists[cells[t].key];
-            list.reserve( list.size() + ( last - first ) );
-            for ( const int* s = first; s != last; ++s )
-                list.push_back( { cells[*s].key, *s } );
-        } );
-    sort_interaction_lists();
-
-    impl::sort_unique( _m2l_recv_buf );
-    impl::sort_unique( _m2l_send_buf );
-    _m2l_plan.receives.reserve( _m2l_recv_buf.size() );
-    for ( const auto& [key, from_rank] : _m2l_recv_buf )
-        _m2l_plan.receives.push_back( { key, from_rank } );
-    _m2l_plan.sends.reserve( _m2l_send_buf.size() );
-    for ( const auto& [key, to_rank] : _m2l_send_buf )
-        _m2l_plan.sends.push_back( { key, to_rank } );
+            std::vector<int> offsets, payload;
+            impl::for_each_target_group(
+                _m2l_emits, static_cast<int>( cells.size() ), offsets,
+                payload,
+                [&]( int t, const int* first, const int* last )
+                {
+                    auto& list = _m2l_lists[cells[t].key];
+                    list.reserve( list.size() + ( last - first ) );
+                    for ( const int* s = first; s != last; ++s )
+                        list.push_back( { cells[*s].key, *s } );
+                } );
+        }
+    }
+    {
+        CANOPY_SCOPED_TIMER_DETAILED(
+            Canopy::Profiling::TIMER_COMMPLAN_M2L_SORT );
+        if ( materialize )
+            sort_interaction_lists();
+    }
+    {
+        CANOPY_SCOPED_TIMER_DETAILED(
+            Canopy::Profiling::TIMER_COMMPLAN_M2L_XFER );
+        impl::sort_unique( _m2l_recv_buf );
+        impl::sort_unique( _m2l_send_buf );
+        _m2l_plan.receives.reserve( _m2l_recv_buf.size() );
+        for ( const auto& [key, from_rank] : _m2l_recv_buf )
+            _m2l_plan.receives.push_back( { key, from_rank } );
+        _m2l_plan.sends.reserve( _m2l_send_buf.size() );
+        for ( const auto& [key, to_rank] : _m2l_send_buf )
+            _m2l_plan.sends.push_back( { key, to_rank } );
+    }
 }
 
 template <class MemorySpace, class ExecutionSpace>
@@ -1551,30 +1633,40 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::finalize_p2p_plan_indexed(
     _p2p_plan.ghost_leaf_owners.clear();
     _p2p_plan.send_leaves.clear();
 
-    std::vector<int> offsets, payload;
-    impl::for_each_target_group(
-        _p2p_emits, static_cast<int>( cells.size() ), offsets, payload,
-        [&]( int t, const int* first, const int* last )
-        {
-            auto& list = _p2p_plan.neighbor_lists[cells[t].key];
-            list.reserve( list.size() + ( last - first ) );
-            for ( const int* s = first; s != last; ++s )
-                list.push_back( cells[*s].key );
-            std::sort( list.begin(), list.end() );
-        } );
-
-    impl::sort_unique( _p2p_ghost_buf );
-    impl::sort_unique( _p2p_send_buf );
-    _p2p_plan.ghost_leaf_keys.reserve( _p2p_ghost_buf.size() );
-    _p2p_plan.ghost_leaf_owners.reserve( _p2p_ghost_buf.size() );
-    for ( MortonKey gk : _p2p_ghost_buf )
     {
-        _p2p_plan.ghost_leaf_keys.push_back( gk );
-        _p2p_plan.ghost_leaf_owners.push_back( owner_of( gk ) );
+        CANOPY_SCOPED_TIMER_DETAILED(
+            Canopy::Profiling::TIMER_COMMPLAN_P2P_LISTS );
+        // The traversal names each key by one cell index, so each group
+        // sorted by source key gives its target's list in order.
+        impl::for_each_target_group(
+            _p2p_emits, static_cast<int>( cells.size() ), _p2p_csr.offsets,
+            _p2p_csr.sources,
+            [&]( int t, int* first, int* last )
+            {
+                std::sort( first, last, [&]( int a, int b )
+                           { return cells[a].key < cells[b].key; } );
+                auto& list = _p2p_plan.neighbor_lists[cells[t].key];
+                list.reserve( list.size() + ( last - first ) );
+                for ( const int* s = first; s != last; ++s )
+                    list.push_back( cells[*s].key );
+            } );
     }
-    _p2p_plan.send_leaves.reserve( _p2p_send_buf.size() );
-    for ( const auto& [k, r] : _p2p_send_buf )
-        _p2p_plan.send_leaves.push_back( { k, r } );
+    {
+        CANOPY_SCOPED_TIMER_DETAILED(
+            Canopy::Profiling::TIMER_COMMPLAN_P2P_XFER );
+        impl::sort_unique( _p2p_ghost_buf );
+        impl::sort_unique( _p2p_send_buf );
+        _p2p_plan.ghost_leaf_keys.reserve( _p2p_ghost_buf.size() );
+        _p2p_plan.ghost_leaf_owners.reserve( _p2p_ghost_buf.size() );
+        for ( MortonKey gk : _p2p_ghost_buf )
+        {
+            _p2p_plan.ghost_leaf_keys.push_back( gk );
+            _p2p_plan.ghost_leaf_owners.push_back( owner_of( gk ) );
+        }
+        _p2p_plan.send_leaves.reserve( _p2p_send_buf.size() );
+        for ( const auto& [k, r] : _p2p_send_buf )
+            _p2p_plan.send_leaves.push_back( { k, r } );
+    }
 }
 
 // --------------------------------------------------------------------------
@@ -1587,10 +1679,19 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::build(
     const std::unordered_map<MortonKey, int>& cell_owner_map,
     int replication_depth )
 {
+    // The hash-driven traversal fills the lists as it goes and records no
+    // emissions to keep.
+    if ( _m2l_list_storage == M2LListStorage::EmissionsOnly &&
+         !_indexed_build )
+        throw std::logic_error(
+            "Canopy::CommunicationPlan::build: M2LListStorage::EmissionsOnly "
+            "needs the indexed build" );
+
     _owner_map = &cell_owner_map;
     _replication_depth = replication_depth;
     _cells_base = cells.data();
     _m2l_emits_valid = false;
+    _built_m2l_list_storage = _m2l_list_storage;
 
     {
         CANOPY_SCOPED_TIMER_DETAILED(

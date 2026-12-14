@@ -60,7 +60,7 @@ Canopy::Solver<...> solver( MPI_Comm comm, const Canopy::FmmConfig& cfg );
 | `m2l_op_table_byte_budget` | Per-rank memory budget, in bytes, for the hashed M2L operator table. Pairs beyond the cap it implies fall back to the per-pair M2L translation | `2 GB` |
 | `quantize_root_half_width` | Round the root cell's half-width up to the next power of two at every tree build, keeping its centre. A rebuild whose bounding box drifts within one octave then keeps the M2L operator cache of a level-keyed basis (`CartesianTaylorBasis`) instead of rebuilding it. Moves the cell set for every basis: the root cell is up to 2x wider than the bounding box, which can add one level at the top of the tree. | `false` |
 | `device_op_table_assembly` | Assemble each tree's M2L operator table on the device: the operator cache keeps a device copy, only newly built columns are uploaded, and the table is gathered by column index. Off copies every column into a host mirror and uploads the whole table at every interaction-list build. The table is bit-identical either way, so this selects cost only. On a host backend "on" gathers straight from the host cache. | `true` |
-| `indexed_comm_plan` | Build the communication plan through per-cell index arrays (children, owner, subtree relevance) instead of a hash lookup at every step of its dual-tree traversal, and group the traversal's emissions once afterwards, de-duplicating the sends, receives and ghosts, instead of inserting each into a `std::set`. The plan is identical either way, so this selects cost only. When it is on, the interaction-list build also reads the plan's M2L pairs (`CommunicationPlan::m2l_emissions()`) directly instead of flattening its interaction lists on the host. The plan is rebuilt at every rebalance, which `auto_maintain` under `ExactTopology` chooses whenever any cell key changed. | `true` |
+| `indexed_comm_plan` | Build the communication plan through per-cell index arrays (children, owner, subtree relevance) instead of a hash lookup at every step of its dual-tree traversal, and group the traversal's emissions once afterwards, de-duplicating the sends, receives and ghosts, instead of inserting each into a `std::set`. The plan is identical either way, so this selects cost only. When it is on, the `Solver`'s plan keeps only its M2L pairs (`CommunicationPlan::m2l_emissions()`, set by `set_m2l_list_storage( M2LListStorage::EmissionsOnly )`), which the interaction-list build reads directly; it does not build the per-target interaction lists, and `m2l_interaction_lists()` on it throws `std::logic_error`. When it is off, the plan keeps the interaction lists and the interaction-list build flattens them on the host. The plan is rebuilt at every rebalance, which `auto_maintain` under `ExactTopology` chooses whenever any cell key changed. | `true` |
 | `dense_key_classify` | De-duplicate the interaction list's canonical M2L keys (stage 3 of `build_interaction_list_device`) through one dense table with a slot per key the range guards admit, claimed by each pair in first-occurrence order, instead of a `std::unordered_map` per host thread merged afterwards. The table lives in the sweep's memory space and the classify runs in its execution space; on a host backend that is the sweep's host execution space. Both admit keys in the same order, so the operator columns, every pair's `op_idx` and the fallback pairs are identical either way; this selects cost only. The table has $(L \cdot D) \cdot 65^3$ four-byte slots, where $L$ is `max_depth + 1` if the basis keeps the level (`key_needs_level`) and 1 otherwise, and $D$ is $2 \cdot$ `m2l_key_dd_max` $+ 1$ if it keeps `dd` and 1 otherwise: 3.0 M slots for `CartesianTaylorBasis` at `max_depth` 10, 3.6 M for `LaplaceKernel`. | `true` |
 | `tree_balance_max_level_delta` | Balance the tree at the end of every tree build: refine any leaf more than this many levels shallower than a leaf it touches (by a face, an edge or a corner), to a fixed point. In levels, `>= 1`; `1` is the 2:1 balance, and a value below `1` throws. Refinement creates only occupied children, so every cell stays occupied, unless `complete_octants` is set; balancing then keeps complete octants, and every leaf it refines gets all eight children, an empty one as a leaf with zero particles. Moves the cell set for every basis, at a cost in cells that depends on the distribution (1.10-1.28x on the two-scale test fixture at `1`). Off by default because it does not pay there: at `1` it also raises the M2L pairs refused to the per-pair fallback 1.6-3.5x (362-556 more per run), each about 12x a table pair's cost on SERIAL and 52-109x on HIP. `TreeBuilder::update()` does not balance. | `TREE_BALANCE_OFF` (off) |
 | `complete_octants` | Emit all eight children of every split cell at every tree build. An empty child is a leaf with zero particles, and is never split further. A particle that moves anywhere inside the root box then still lands in an existing leaf. Empty leaves have zero multipoles, so they change no field value; they only add M2L and P2P pairs (1.75x the leaves on the recorded deforming-sheet trajectory); `empty_leaf_pairs` drops most of those pairs. Required by `maintain_policy = AdmissibleTopology` and by `empty_leaf_pairs = NearOccupied`. | `false` |
@@ -784,16 +784,26 @@ once per `setup()`, `rebuild()` or escape. Building the mirrors on the first
 
 Under `ExactTopology` any change of cell keys rebuilds the communication plan
 in full, on the host, on every rank (`CommunicationPlan::build`, called from
-`Solver::_finish_topology_change`). It is the largest term of
-`auto_maintain`: on the same trajectory `comm_plan_build` is 483 / 150 / 42 /
-24 / 14 ms per evaluation at np 1 / 4 / 16 / 32 / 64, of 653 ms for the whole
-call at np 1. Its largest part is `commplan_finalize_m2l` (256 ms at np 1),
-which pushes each target's sources into a
-`std::unordered_map<MortonKey, std::vector<…>>` and sorts every list; the
-dual-tree traversal is 126 ms and `commplan_finalize_p2p` 97 ms. Options:
-emit flat index arrays in place of the key-hashed lists, build in parallel or
-on the device, or update the plan for only the cells whose keys changed.
-`AdmissibleTopology` avoids the build on a kept tree, but is off by default.
+`Solver::_finish_topology_change`). It is the largest term of the
+maintenance call: on the 483k-particle deforming-sheet replay
+(`rep_exact_np01` / `np04`, `maintain`, slowest rank's median)
+`comm_plan_build` is 242.1 / 71.2 ms of a 309.3 / 133.7 ms call. The
+`Solver`'s indexed plan keeps only the M2L emissions
+(`M2LListStorage::EmissionsOnly`), so `commplan_finalize_m2l` is 0.005 /
+0.50 ms against 356.2 / 140.6 ms for a plan that materializes and sorts the
+per-target lists, an improvement of 99.9 % (flux job `f3qy3VEYuYVV` against
+baseline `f3qwQR98PP7m`, `tasks/maintain-opt2.md` O1). What remains is the
+dual-tree traversal (`commplan_dtt_traversal`, 91.7 / 30.2 ms) and
+`commplan_finalize_p2p` (147.3 / 37.0 ms), which sorts each target's sources
+by key through an index indirection and fills the key-hashed
+`P2PPlan::neighbor_lists` that Beatnik (`p2pPairCountLocal`) and
+`maintain_replay` read beside the index CSR that `P2P::setup` walks. Options:
+sort the P2P groups on a contiguous key array, drop the map once its readers
+use the CSR, or build in parallel or on the device. Updating the plan for
+only the cells whose keys changed is not pursued: every `Rebalance`
+repartitions, and `ParMETIS_V3_AdaptiveRepart` can move cell ownership
+anywhere in the tree. `AdmissibleTopology` avoids the build on a kept tree,
+but is off by default.
 A presorted, parallel finalize of the indexed plan (task O2 of
 `tasks/opt-exact-maintain.md`) lowers `comm_plan_build` of the replay's
 maintenance, summed over np 1 and 4, from 759.8 to 697.5 ms (+8.2 %), but

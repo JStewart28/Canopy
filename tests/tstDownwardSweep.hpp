@@ -790,7 +790,7 @@ void testL2PApproximatesDirectSumMultiRank( int num_sources, int num_targets,
  * In Greengard's adaptive FMM, for every cell C the interaction list (List 2)
  * consists of children of C's parent's neighbors that are not neighbors of C
  * itself. Two consequences must hold for any pair of cells (A, B) that this
- * rank can observe in `m2l_plan().interaction_lists`:
+ * rank can observe in `m2l_interaction_lists()`:
  *
  *   (a) **Same-depth symmetry.** If A and B are at the same depth, then
  *       B is in A's interaction list iff A is in B's interaction list.
@@ -844,7 +844,7 @@ void testM2LListInvariants( int num_particles, int ncrit, int max_depth,
     comm_plan.build( builder.cells(), partitioner.ownership(),
                      partitioner.cell_owner_map(), replication_depth );
 
-    const auto& ilists = comm_plan.m2l_plan().interaction_lists;
+    const auto& ilists = comm_plan.m2l_interaction_lists();
     const auto& p2p_lists = comm_plan.p2p_plan().neighbor_lists;
 
     // Build a depth lookup from the cell list.
@@ -2068,7 +2068,7 @@ HostInteractionList expectedInteractionList( const Fixture& fix )
     };
     std::vector<Target> targets;
     for ( const auto& [t_key, sources] :
-          fix.comm_plan.m2l_plan().interaction_lists )
+          fix.comm_plan.m2l_interaction_lists() )
     {
         const auto it = key_to_idx.find( t_key );
         if ( it == key_to_idx.end() )
@@ -2246,7 +2246,7 @@ void testCsrMatchesPlan( double softening, const char* basis )
         ASSERT_TRUE( fix.comm_plan.indexed_build() );
         const std::size_t n_emissions = fix.comm_plan.m2l_emissions().size();
         std::size_t n_list_pairs = 0;
-        for ( const auto& kv : fix.comm_plan.m2l_plan().interaction_lists )
+        for ( const auto& kv : fix.comm_plan.m2l_interaction_lists() )
             n_list_pairs += kv.second.size();
         EXPECT_EQ( n_emissions, n_list_pairs );
 
@@ -2326,6 +2326,93 @@ TEST( DownwardSweepCaching, csrMatchesPlan )
         0.0, "LaplaceKernel" );
     // The softening of the denseKeyClassifyCartesianTaylor test.
     DownwardSweepTest::testCsrMatchesPlan<
+        TEST_MEMSPACE, TEST_EXECSPACE, CartesianTaylorBasis<double, 3>>(
+        1.0e-3, "CartesianTaylorBasis" );
+}
+
+//---------------------------------------------------------------------------//
+
+namespace DownwardSweepTest
+{
+// The device interaction list built from an M2LListStorage::EmissionsOnly
+// plan equals, array for array (CSR, every op_idx, the fallback table), the
+// one built from the fixture's Materialized plan of the same cells and owner
+// map, under both classifies, with the default operator cap and with a
+// count cap that sends pairs to the fallback.
+template <class TEST_MS, class TEST_ES, class KernelT>
+void testEmissionsOnlyListMatches( double softening, const char* basis )
+{
+    CachingFixture<TEST_MS, TEST_ES, KernelT> fix( softening );
+    auto& sweep = fix.downward;
+    int rank = 0;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    ASSERT_TRUE( fix.comm_plan.indexed_build() );
+    ASSERT_EQ( fix.comm_plan.built_m2l_list_storage(),
+               M2LListStorage::Materialized );
+
+    CommunicationPlan<TEST_MS, TEST_ES> lean_plan( MPI_COMM_WORLD,
+                                                   get_test_mac_theta() );
+    lean_plan.set_m2l_list_storage( M2LListStorage::EmissionsOnly );
+    lean_plan.build( fix.builder.cells(), fix.partitioner.ownership(),
+                     fix.partitioner.cell_owner_map(), fix.replication_depth );
+    ASSERT_EQ( lean_plan.built_m2l_list_storage(),
+               M2LListStorage::EmissionsOnly );
+
+    DownwardSweep<TEST_MS, TEST_ES, KernelT> lean_sweep( MPI_COMM_WORLD );
+    if ( softening > 0.0 )
+    {
+        M2LKernelParams kernel_params;
+        kernel_params.softening = softening;
+        lean_sweep.set_m2l_kernel_params( kernel_params );
+    }
+    lean_sweep.set_root_half_width( fix.builder.root_half_width() );
+    lean_sweep.setup( fix.upward, fix.num_local, TopologyChange::Changed );
+
+    auto build_and_compare = [&]( bool dense, const char* cap )
+    {
+        const std::string stage = std::string( basis ) + ", " +
+                                  ( dense ? "dense" : "hash-map" ) +
+                                  " classify, " + cap +
+                                  ", Materialized vs EmissionsOnly plan";
+        sweep.set_dense_key_classify( dense );
+        sweep.invalidate_interaction_list();
+        sweep.build_interaction_list_device( fix.comm_plan );
+        lean_sweep.set_dense_key_classify( dense );
+        lean_sweep.invalidate_interaction_list();
+        lean_sweep.build_interaction_list_device( lean_plan );
+        const auto full_list = hostInteractionList( sweep );
+        const auto lean_list = hostInteractionList( lean_sweep );
+        EXPECT_EQ(
+            countInteractionListDiffs( full_list, lean_list, stage, true ),
+            0 );
+        std::printf( "[emissions-only-list] rank %d %s: ns_pairs=%zu "
+                     "sh_pairs=%zu fallback=%zu\n",
+                     rank, stage.c_str(), lean_list.ns_sources.size(),
+                     lean_list.sh_sources.size(),
+                     lean_list.fallback_targets.size() );
+        std::fflush( stdout );
+    };
+
+    build_and_compare( true, "default cap" );
+    build_and_compare( false, "default cap" );
+
+    const int n_keys = sweep.m2l_n_unique_ops();
+    ASSERT_GT( n_keys, 0 );
+    const int small_cap = std::max( 1, n_keys / 2 );
+    sweep.set_m2l_op_count_cap( small_cap );
+    lean_sweep.set_m2l_op_count_cap( small_cap );
+    build_and_compare( true, "count cap" );
+    EXPECT_GT( lean_sweep.total_fallback_pair_count(), 0 );
+    build_and_compare( false, "count cap" );
+}
+} // namespace DownwardSweepTest
+
+TEST( DownwardSweepCaching, emissionsOnlyListMatches )
+{
+    DownwardSweepTest::testEmissionsOnlyListMatches<
+        TEST_MEMSPACE, TEST_EXECSPACE, DownwardSweepTest::Kernel>(
+        0.0, "LaplaceKernel" );
+    DownwardSweepTest::testEmissionsOnlyListMatches<
         TEST_MEMSPACE, TEST_EXECSPACE, CartesianTaylorBasis<double, 3>>(
         1.0e-3, "CartesianTaylorBasis" );
 }
