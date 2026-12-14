@@ -48,8 +48,11 @@ to stop describing the code.
 
 **Commits:** `77e0061` (gate script), `96cfa46` (`p2p_leaf_work`, weights,
 diag), `bb89405` (tests), `e4933ce` (gate script jobid fix), `1d21387`
-(granularity diagnostics in the test), `095e77c` (PartKway rerun); the last
-implementing commit is `095e77c`.
+(granularity diagnostics in the test), `095e77c` (PartKway rerun), `c364a41`
+(`docs/design.md` Weights bullet). The last commit touching
+`src tests examples` is `095e77c`, and the gate ran at that commit.
+`docs/design.md` was refused by the loop guard four times after the user's
+grants. The fifth try, after the loop was restarted, succeeded.
 
 **Jobs:**
 

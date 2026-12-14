@@ -523,7 +523,7 @@ Shared definitions:
   nodes, queue, limit and bank, and nothing scheduler-related goes on the
   command line).
 
-### T1 — Per-leaf P2P work and the work-weighted partition — **NOT STARTED**
+### T1 — Per-leaf P2P work and the work-weighted partition — **DONE**
 
 **Depends on:** none.
 
@@ -604,6 +604,19 @@ its `LastTest.log` shows `p2pLeafWork` and `nearFieldWorkBalance` passing at
 every np, the `[nfb]` lines at np 2–6 with `count` ≥ 1.20 and `near` ≤ 1.10,
 and the `std::invalid_argument` case passing at np 1–6. The build log has no
 warning naming a changed file. `git grep -n 'H2 SCRATCH\|H2SCR' src` is empty.
+
+**Met.** Gate job `f3qwnVuBHpZ5` at `095e77c` (`rc_serial=0`) ran 12/12
+entries, `CommunicationPlan` and `TreePartitioner` at SERIAL np 1–6, and
+every entry passed. Its LastTest.log shows `p2pLeafWork` and
+`nearFieldWorkBalance` `[ OK ]` on all 21 rank instances. The latter
+includes the one-short `leaf_work` throwing `std::invalid_argument` on every
+rank, at np 1–6. `[nfb]` count/near: np 2 1.3636/1.0283, np 3
+1.7618/1.0498, np 4 1.5717/1.0494, np 5 1.8267/1.0499, np 6
+2.1861/1.0300, with fallback 0 everywhere. At np 2 and np 6, `AdaptiveRepart`
+missed `ubvec` (1.0689, 1.1521), and the `PartKway` rerun of Approach,
+"Weights" was kept. The build logs `build-t1.log`, `build-t1-diag.log` and
+`build-t1-kway.log` have no warnings. `git grep 'H2 SCRATCH\|H2SCR' src` is
+empty. The `docs/design.md` Weights bullet is updated in `c364a41`.
 
 ### T2 — Solver selects the weight; setup work pass; work-based rank imbalance — **NOT STARTED**
 
