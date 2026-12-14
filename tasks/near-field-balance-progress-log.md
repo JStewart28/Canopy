@@ -576,3 +576,71 @@ committed here. It should stage `N/stage` from a tree whose
 `git diff 9ac0492..HEAD -- src examples` is empty. The np 4 smoke shows no
 $P$ improvement under `near-field` while the work imbalance is about 0.06.
 If T4 sees the same at np ≥ 16, R1 or R4 (Known risks) is the likely reason.
+
+## T3 review
+
+**Verdict:** Passed
+**Reviewed:** `abb7c6b^..3b9a373` (`cb7d528` is `tasks/` only and is excluded)
+**Evidence:** implementing session's job `f3qxiUwZCkFH`, output read, no
+verification job. Script `N/stage/jobs/run_nfb_replay.n1.pdebug-15m.flux`
+(byte-identical to the committed `run_nfb_replay.flux`) with
+`N/stage_t3 N/runs/t3_smoke 4 ex count,near-field,bogus a`; job log
+`N/logs/canopy-nfb-replay.f3qxiUwZCkFH.log`. Flux: FAILED, return code 1,
+which is the designed `### nfb status=1` from the bogus launch; queue wait
+1.6 min (submit 14:31:55, start 14:33:29), run time 1.1 min. Provenance: the
+job echoes stage `COMMIT` `9ac0492…`, empty `DIRTY`, profiling level 2
+`RelWithDebInfo`, and binary md5 `fef663c0…` equal to `MD5`; the staged
+binary's md5 still matches. `git diff 9ac0492..HEAD -- src tests examples CMakeLists.txt cmake`
+is empty (`3b9a373` touches only `compare_weight.py`), so nothing was
+recompiled. Pass direction: `### launch ex_count_np04_a rc=0 done=1` and
+`### launch ex_near_np04_a rc=0 done=1`; their `REPLAY_CONFIG` lines carry
+`partition_weight=count` and `partition_weight=near-field`, and each log has
+one `REPLAY_DONE`. Failure direction: `### launch ex_bogus_np04_a rc=1 done=0`;
+`N/runs/t3_smoke_bogus/ex_bogus_np04_a.log` has
+`maintain_replay: --partition-weight: unknown value 'bogus' (count|near-field)`
+followed by the usage, and no `REPLAY_CONFIG`. `compare_weight.py` at HEAD
+(`3b9a373`) was rerun on the login node: on `N/runs/t3_smoke` it exits 0 with
+the `ex` np 4 row (count/near $E^{*}$ 0.7166/0.7766, $S$ 0.6184/0.8005,
+$P$ 1.9645/1.9956, $B$ 12/12) and `VERDICT INCOMPLETE missing …`, identical
+to the log's quote; on `N/runs/t3_theta` it exits 1 naming `theta=0.4`
+against `theta=0.3`. `build-tuolumne/build-t3.log` recompiles
+`maintain_replay.cpp.o` and has 0 warnings. The four `N/stage/jobs/` copies
+were re-diffed against the committed script: each differs only in its
+`--nodes`, `-q` and `--time-limit` lines (the n1 copy not at all).
+
+Checks made by reading:
+- Scope: the five changed files (`maintain_replay.cpp`, `README.md`, and the
+  three scripts) are all in T3's **Fill in**. No `src`, `tests` or CMake change.
+- `maintain_replay.cpp`: the option enum, `long_opts` entry, `case`, usage
+  line and `REPLAY_CONFIG` field sit where **Fill in** puts them; the bad
+  value prints on rank 0's stderr, sets `bad`, and the existing `bad` path
+  exits 1 before `REPLAY_CONFIG`. `rank` is set before option parsing.
+- `run_nfb_replay.flux`: directives as **Fill in** lists; nesting rep →
+  policy → weight; `--nodes` = max(1, np/4); `near-field` tags as `near`;
+  `done` from `^REPLAY_DONE `; provenance echoes the stage files and checks
+  the md5 before any launch; no `git rev-parse` at run time.
+- `stage_nfb.sh` writes `bin/maintain_replay`, `COMMIT`, `DIRTY`
+  (`-- src examples`), `build_config.txt` and `MD5`.
+- `compare_weight.py`: imports `KV`/`parse_replay` from `opt_profile.py`
+  (tuple order `(median_mean_s, median_max_s, n)` used correctly for $P$);
+  $E$ is the median over the maintain levels of maintain + solve
+  `drv_call_wall` max, $S$ the setup level, $E^{*} = E + S/200$; the clause
+  table matches the verdict rule (strict `<` for `ex` 32/64 $E^{*}$ and all
+  $P$ clauses, `<= 1.02` elsewhere, $B \le B_{count}+1$); void uses `count`
+  $P < 1.5$ at the five np ≥ 16 arms; `CLOSE` only with exactly two reps per
+  arm, threshold window `max(0.05, s_count, s_near)`; $B$ takes the max over
+  reps; `REPLAY_DONE` and `REPLAY_CONFIG` mismatches exit 1 naming file and
+  field.
+- Convention greps over the diff are empty: no history wording, `\f$`,
+  TODO, `MPI_COMM_WORLD` or `tuolumne_beatnik`. All three scripts carry the
+  SPDX header. README gains the synopsis entry, the `--partition-weight`
+  sentence with its `REPLAY_CONFIG` field, the `near_field_balance/` sentence,
+  and the `rank_imbalance` row (T2 review nit 1).
+- `review_checks.py` reported no candidates. No prompt file
+  `tasks/near-field-balance_T3.md` remains.
+- Recorded departures are settled and are not findings: the `INCOMPLETE`
+  verdict state, submission through the loop's wrapper, the extra tag/config
+  checks, and the missing exec bit (T4 runs the scripts as `bash stage_nfb.sh`
+  and `python3 compare_weight.py`).
+
+**Affects:** none
