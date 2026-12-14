@@ -281,3 +281,40 @@ remains. canopy0 C8 is **DONE** with a **Met.** naming this T1.
    would fail cleanly. Accepted.
 
 **Affects:** none.
+
+## V1
+
+**Commits:** `35b3f81` (verdict: job script `scripts/tuolumne/solve_work_trim_v1.flux`, README "A gradient-only solve", `tasks/canopy0.md` C8 REJECTED); this log/design commit follows it. No revert (user decision below).
+
+**Jobs:** (both from stage `/p/lustre5/stewartj/Canopy/opt_solve-work-trim/stage_e1833ca`, COMMIT `e1833ca`, DIRTY empty, `maintain_replay` md5 `a6a3830c23a5dda909217123e073462d`; RelWithDebInfo, profiling ON level 2)
+- `f3qxhkbWrXnX`, `solve_work_trim_v1.flux <stage> /p/lustre5/stewartj/Canopy/opt_solve-work-trim`, log `/p/lustre5/stewartj/Canopy/opt_logs/canopy-swt-v1.f3qxhkbWrXnX.log`, runs `runs_both/`, `runs_grad/`, `compare.csv`. Target +0.008 % (KEEP by the glob, but np04 −0.175 %, within 5 points of 0 %).
+- `f3qxjPRqMzwZ`, same with suffix arg `2`, log `/p/lustre5/stewartj/Canopy/opt_logs/canopy-swt-v1.f3qxjPRqMzwZ.log`, runs `runs_both2/`, `runs_grad2/`, `compare2.csv`. Target −0.122 % (REJECT). This is the verdict job.
+
+Both end `### suite status=0`; every launch has `REPLAY_DONE`; `REPLAY_CONFIG` shows `solve_outputs=both`/`gradient` as intended; np04 binding is one GPU per rank (mpibind lines). Job wall 1.70 min and 1.73 min (launches 17–27 s).
+
+**Verdict: REJECT.**
+
+| Metric | Job | np01 | np04 | Summed (glob) |
+|---|---|---|---|---|
+| `solve:p2p_total+l2p` | f3qxhkbWrXnX | +0.185 % | −0.175 % | +0.008 % (KEEP) |
+| `solve:drv_call_wall` | f3qxhkbWrXnX | +0.057 % | −0.078 % | −0.004 % (REJECT line, guard met) |
+| `solve:p2p_total+l2p` | f3qxjPRqMzwZ | −0.105 % | −0.140 % | −0.122 % (REJECT) |
+| `solve:drv_call_wall` | f3qxjPRqMzwZ | −0.240 % | −0.294 % | −0.264 % (REJECT line, guard met) |
+
+Quoted `compare` lines:
+- Job 1: `KEEP rep_exact_*:solve:p2p_total+l2p: base 7.496015e-01 s  new 7.495389e-01 s  improvement +0.0%`; `REJECT rep_exact_*:solve:drv_call_wall: base 9.574847e-01 s  new 9.575260e-01 s  improvement -0.0%`.
+- Job 2: `REJECT rep_exact_*:solve:p2p_total+l2p: base 7.500303e-01 s  new 7.509463e-01 s  improvement -0.1%`; `REJECT rep_exact_*:solve:drv_call_wall: base 9.572219e-01 s  new 9.597522e-01 s  improvement -0.3%`.
+
+`l2p` alone: +14.3 %/+7.5 % (job 1), +14.0 %/+6.9 % (job 2) at np01/np04, but it is ~4e-4 s against ~0.38 s of `p2p_total` (R4). The P2P potential FMA is not measurable (R3). The np01 target is negative in the second job, so per R3 the REJECT is final.
+
+`REPLAY_FIELD` (level 2013, `field_scale` 5.088135e+04): job 1 np01 `rel=2.056788e-15`, np04 `rel=2.751549e-15`; job 2 np01 `rel=2.234410e-15`, np04 `rel=2.106367e-15`. All ≤ 1e-12.
+
+Decisions:
+- Reused T1's binaries: `git diff 9c190f1..HEAD -- src examples` was empty; nothing built. `<L>` = 2013 (confirmed by `ls`).
+- Gradient files go to `<out_dir>/grad_np<n><suffix>.f64` rather than inside `runs_both/`, so the run directories hold only logs; the script takes an optional suffix so the second job writes `runs_both2/`/`runs_grad2/`.
+- Verdict read on the two glob metrics; per-rank-count percentages from a second `compare` with per-config specs.
+- **User decision on REJECT (question result):** do not revert T1 on this branch. The branch is not merged into `develop`; a separate session merges only the design updates there and rules this optimization out. This replaces the exit-criterion line "on REJECT, `git log` shows the revert and `grep -n "bool compute_gradient" src/Canopy_Solver.hpp` finds the parameter" — neither holds on this branch.
+- **User decision on wording:** README entry is the pre-T1 text (describing `develop`'s `bool` solve) with "not yet implemented" → "not implemented: measured with no gain", plus a sentence giving −0.12 % and both job IDs. On this branch that entry describes `develop`, not the branch's own `solve`. canopy0 C8 status → **REJECTED** (measured, reverted), pointing here.
+- Design-doc cosmetic fixes: V1 **Reference** line ranges (`:65-85` helper, `:99-103` replay lines), V1 **Removes** README range (`:855-861`).
+
+**Affects:** H1 — copy the REJECT verdict, the table above, jobs `f3qxhkbWrXnX`/`f3qxjPRqMzwZ`, T1 range `59e0a67..9c190f1` (`ad088a1`, `9c190f1`) and verdict commit `35b3f81`; the hand-over says no Beatnik code change follows because T1 does not reach `develop` (Beatnik's `bool` call stays valid; there is no B2 break). Any review/sweep must not expect a revert on this branch.

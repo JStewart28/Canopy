@@ -213,7 +213,8 @@ Rules (Conventions repeats them as checkable rows):
 ### Ordering, branches and revert units
 
 - Canopy work goes on branch `opt/solve-work-trim` off `develop`, as the
-  earlier `opt/*` designs did. It merges by PR after V1.
+  earlier `opt/*` designs did. After V1's REJECT it is not merged; only its
+  design updates are carried into `develop`.
 - T1 lands in its own commits, so that a V1 REJECT is one `git revert` range.
 - **T1 is a compile-breaking change for Beatnik once Beatnik pulls it.**
   Beatnik's call passes a `bool` (`/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/src/Beatnik_FarFieldInterface.hpp:931-936`),
@@ -225,8 +226,10 @@ Rules (Conventions repeats them as checkable rows):
   break and its fix; Canopy keeps no `bool` overload to soften it.
 - Every Beatnik change is a section of `tasks/handover_solve-work-trim.md`
   (S1, H1). Its format is "The hand-over file" below.
-- On a V1 REJECT, T1 is reverted; Canopy's `solve` signature is then the
+- V1 was a REJECT. T1 never reaches `develop` (user decision: no revert on
+  the branch, the branch is not merged), so `develop`'s `solve` keeps the
   `bool` form, and H1's hand-over states that no Beatnik code change follows.
+  H1's "V1's verdict commit" is `35b3f81`.
 
 ### The hand-over file
 
@@ -333,8 +336,12 @@ these fields:
   solve.
 - `Canopy_Test_P2P_*` compiles: `tests/tstP2P.hpp:454-456` uses the
   six-element `TreeBuilder` tolerance (T1).
-- `README.md` "A gradient-only solve" (Future Optimizations) says the mode
-  exists and is not measured yet, pending V1. canopy0 C8 is **DONE**.
+- V1 rejected the gradient-only mode (−0.12 % on
+  `rep_exact_*:solve:p2p_total+l2p`, jobs `f3qxhkbWrXnX`, `f3qxjPRqMzwZ`).
+  T1's code stays on `opt/solve-work-trim`, which is not merged into
+  `develop`; only the design updates go there. `README.md` "A gradient-only
+  solve" (Future Optimizations) describes `develop`'s `bool` solve and gives
+  the measurement. canopy0 C8 is **REJECTED**.
 - Beatnik, read at commit `035c18a`: `Impl::solve( aosoa_type& )` (decl
   `/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/src/Beatnik_FarFieldInterface.hpp:844-845`, doc line "`Solver::solve`
   with `compute_gradient = true`") always passes `true` in `ImplFor::solve`
@@ -546,7 +553,7 @@ and `nan_replay` are not targets, and those two files pass `-fsyntax-only`
 with the project's flags. Both Conventions greps return nothing, and
 `git show ad088a1 --stat` lists `README.md`.
 
-### V1 — Measure `gradient` against `both` on the 483k replay; keep or revert — **NOT STARTED**
+### V1 — Measure `gradient` against `both` on the 483k replay; keep or revert — **DONE** (REJECT)
 
 **Depends on:** T1.
 
@@ -554,12 +561,12 @@ with the project's flags. Both Conventions greps return nothing, and
 `README.md` (Future Optimizations).
 
 **Removes:** on KEEP, `README.md`'s Future Optimizations entry "A gradient-only
-solve" (`README.md:843-850`). On REJECT, T1's commits (one `git revert`
+solve" (`README.md:855-861`). On REJECT, T1's commits (one `git revert`
 range); the README entry stays, extended with one sentence giving the
 measured improvement and the job ID. What becomes of Beatnik's entry is H1's.
 
 **Reference:** `scripts/tuolumne/opt_profile/run_opt_profile.flux:34`
-(`DATA`), `:88-102` (the `launch` helper and the replay lines),
+(`DATA`), `:65-85` (the `launch` helper), `:99-103` (the replay lines),
 `scripts/tuolumne/opt_profile/stage_opt_profile.sh` (staging),
 `scripts/tuolumne/opt_profile/opt_profile.py compare`, and the README's
 acceptance rule.
@@ -607,6 +614,23 @@ suite's twelve launches, four of them these replay configs, took 14.6–17.5 min
 (jobs `f3q9okMa8qDZ`, `f3pyUehLtCaK`; `scripts/tuolumne/opt_profile/README.md`).
 The session records the measured wall. If it exceeds 20 minutes, a rerun
 belongs in a `V1j`/`V1` pair.
+
+**Met.** Verdict **REJECT**. Two jobs of
+`scripts/tuolumne/solve_work_trim_v1.flux` ran one staged binary (T1's,
+`stage_e1833ca`) in both modes, each ending `### suite status=0` in about
+1.7 min. Job `f3qxhkbWrXnX`: `rep_exact_*:solve:p2p_total+l2p` +0.008 %
+(np01 +0.185 %, np04 −0.175 %), `drv_call_wall` −0.004 %. np04 was within 5
+points of 0 %, so job `f3qxjPRqMzwZ` repeated it: target −0.122 % (np01
+−0.105 %, np04 −0.140 %), `drv_call_wall` −0.264 %. `l2p` alone improves
+7–14 % but is under 0.1 % of `p2p_total` (R4). The four `REPLAY_FIELD` lines
+report `rel` 2.06e-15, 2.75e-15, 2.23e-15, 2.11e-15. `compare.csv` and
+`compare2.csv` are under `/p/lustre5/stewartj/Canopy/opt_solve-work-trim/`.
+By the user's decision, T1 is **not reverted on this branch**: the branch
+is not merged into `develop`, and only the design updates are carried there.
+The REJECT exit-criterion line (`git log` shows the revert) is therefore
+replaced by: `README.md`'s "A gradient-only solve" entry gives the
+measurement and says the change is not merged (commit `35b3f81`), and
+`tasks/canopy0.md` C8 is **REJECTED**.
 
 ### H1 — Write the Beatnik hand-over for V1's verdict — **NOT STARTED**
 
