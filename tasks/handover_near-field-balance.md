@@ -29,7 +29,7 @@ progress log `tasks/near-field-balance-progress-log.md` in the same clone).
   | `77e006132d4a45a6571baf1fd277e969c42d35dc` | `[NFB-T1]` | `acb069a` |
 
   `Optimizations.md` record: `c4604e3c8727a971dc04efe7e4b0ac267c5b2e14`
-  (`[NFB-T5]`). This note's commit: see the follow-up line below.
+  (`[NFB-T5]`). This note's commit: `c448b49c3fffb4fb9cc86360de70c23ac429f46d`.
 - **Beatnik HEAD the anchors were read at:**
   `b70cfa63b1738de640f9d45f8c3944b3fa9870ef`
   (`/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik`).
