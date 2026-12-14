@@ -40,24 +40,9 @@ the identical vertex list without gathering any tree data.
   pre-order: each key is shifted to the deepest vertex depth, and an ancestor
   sorts before its first descendant. A contiguous block of this list is a
   spatially compact region.
-- **Weights: one balance constraint per band.** Constraint 0 is 0 for an
-  internal cell. For a leaf it is selected by `PartitionWeight`.
-  `ParticleCount` (the two-argument `partition_cells`, the three-argument
-  `repartition`) uses the leaf's `global_count` $n_t$, the particle work of
-  P2P, P2M and L2P. `NearFieldWork` (the overloads taking `leaf_work`, from
-  `CommunicationPlan::p2p_leaf_work`) uses the leaf's P2P pair work
-  $r_t = n_t \sum_{s \in \mathcal{N}(t)} n_s$ over its neighbour list in the
-  plan in force. An occupied leaf without a list (new to the tree) takes the
-  estimate $n_t \rho$, with $\rho$ the global sum of the known $r_t$ over that
-  of their $n_t$; with no known leaf the weight is $n_t$. ParMETIS's `idx_t`
-  is 32-bit, so the work is scaled to
-  $\max(1, \operatorname{round}(r_t K / R))$ with $K = 2^{26}$ and $R$ the
-  global sum of $r_t$. Under `NearFieldWork`, an `AdaptiveRepart` whose
-  constraint-0 max/mean exceeds the tolerance is followed by a `PartKway` on
-  the same graph, and the result with the lower constraint-0 imbalance is
-  kept: started from a particle-count partition far from work balance,
-  `AdaptiveRepart` can miss the tolerance where `PartKway` meets it. The
-  non-shared depths `replication_depth + 1 .. deepest` are split into
+- **Weights: one balance constraint per band.** Constraint 0 is a leaf's
+  `global_count` and 0 for an internal cell: the particle work of P2P, P2M and
+  L2P. The non-shared depths `replication_depth + 1 .. deepest` are split into
   $B = \min(3, \text{number of those depths})$ contiguous bands of near-equal
   depth count, and constraint $1 + b$ weighs 1 for every cell, leaf or
   internal, whose depth falls in band $b$: the M2M, M2L and L2L work of that
