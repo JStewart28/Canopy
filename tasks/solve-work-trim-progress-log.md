@@ -227,3 +227,57 @@ Departures from the Do steps, within the implementer's authority:
 `59e0a67..9c190f1` on REJECT. H1 hands over the same range and should state
 the Serial ulp on the potential with the gradient off, and that the
 `Gradient` result is bitwise on Serial.
+
+## T1 review
+
+**Verdict:** Passed
+**Reviewed:** `ad088a1^..9c190f1` (`59e0a67` and `8020d1f` touch only `tasks/`)
+**Evidence:** implementing session's job `f3qxWb8vpDQK`, output read —
+`scripts/tuolumne/run_ctest_swt_T1.flux`,
+`build-tuolumne/canopy-ctest-swt-t1.f3qxWb8vpDQK.log`; COMPLETED, exit 0,
+queue wait 0 s, run time 8.6 min. Nothing rebuilt:
+`git diff 9c190f1..HEAD -- src tests examples CMakeLists.txt cmake` is empty.
+The job echoes `git HEAD: 9c190f1`; every binary it ran is newer than every
+`src/` and test header it includes, and `git status --porcelain -- src tests
+examples` is clean. Both directions:
+- SERIAL np 1–6 (LaplaceSolve, CartesianTaylorSolve, P2P) 18/18, HIP np 1–4
+  (LaplaceSolve, CartesianTaylorSolve) 8/8, `rc_serial=0 rc_hip=0`.
+  `LaplaceSolve.bitForBitArtifacts` OK at SERIAL np 1–2 (skipped elsewhere by
+  design). `solveOutputsSelectWork` OK on every rank of all four binaries.
+- Serial: `f_P = f_G = grad_only_dG = 0` at every rank count; `pot_only_dP`
+  at most `7.3e-12` (CTS np 5) against `tol_P = 3.0e-10`. HIP: largest
+  (c)/(d) difference `1.16e-10` (CTS np 4 `grad_only_dG`) against
+  `tol_G = 1.18e-9`.
+- Failure direction (e): `perturbed_dG` 120–3315 against floors at most
+  `1.16e-10`.
+- Build logs `build-tuolumne/build{,2,3,4}.log` name exactly the Build budget
+  targets less the two non-targets the log records, and carry only the
+  pre-existing `-Wpass-failed` warnings.
+
+Checks: both Conventions greps (`bool compute_gradient` in the three headers;
+`solve<…>( x, true|false )` / `compute_gradient=*/`) return nothing;
+`git diff ad088a1^..9c190f1 -- src` has no `KOKKOS_ENABLE_`,
+`MPI_COMM_WORLD`, or history phrasing; `tests/CMakeLists.txt` is untouched;
+`git show ad088a1 --stat` lists `README.md`. Kernels in `P2P::execute` and
+`run_l2p` capture host `bool`s `want_potential`/`want_gradient`; the
+level-3 profiling rerun sizes and zeroes `pot_scratch` only under
+`want_potential`; the pair count and `MPI_Reduce` sit outside every mode
+branch. `Solver::solve` reallocates the unrequested view only when its extent
+is non-zero. `review_checks.py`: K4 candidates are the pre-existing
+zeroing in `solve()`, the profiling-only scratch zeroing, and test host
+copies (dismissed). The S4 `compute_gradient` hits are the basis
+`l2p_evaluate` contract (Deliberate deviations), the commented-out code in
+`example_full_fmm.cpp` the design leaves alone, and `testFullSolve`'s
+unchanged `bool` parameter. **Removes:** every listed item is gone, including
+the `Known_issues.md` P2P entry. No prompt file `tasks/solve-work-trim_T1.md`
+remains. canopy0 C8 is **DONE** with a **Met.** naming this T1.
+
+1. [nit] `tests/tstLaplaceSolve.hpp` and `tests/tstCartesianTaylorSolve.hpp`,
+   `testSolveOutputsSelectWork`: the `ASSERT_EQ` on the selected view's
+   extent in (c) and (d) returns from the failing rank before the
+   `MPI_Allreduce` in `global_max_abs_diff`, so a failed extent check on some
+   ranks hangs the others until the ctest timeout instead of failing. It only
+   affects how a failure presents. `EXPECT_EQ` plus skipping the host copy
+   would fail cleanly. Accepted.
+
+**Affects:** none.
