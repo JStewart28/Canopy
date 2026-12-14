@@ -336,3 +336,71 @@ adds a second partition, migration and plan build, which counts toward R7's
 $S$. After setup the work imbalance is 0.016–0.048 at np 2–6, which is
 below the 0.10 default, so R3's `RankImbalance` does not fire on the first
 step.
+
+## T2 review
+
+**Verdict:** Passed
+**Reviewed:** `8497283^..f3ba289` (`fb7177b` is `tasks/` only and is excluded)
+**Evidence:** implementing session's job `f3qxWf5edR1q`, output read, no
+verification job. Script `scripts/tuolumne/run_ctest_near_field_balance.flux t2 'MultiSolve' both`;
+job log `build-tuolumne/canopy-ctest-nfb.f3qxWf5edR1q.log`, LastTest logs
+`build-tuolumne/ctest-nfb-t2-serial.f3qxWf5edR1q.LastTest.log` and
+`build-tuolumne/ctest-nfb-t2-hip.f3qxWf5edR1q.LastTest.log`. Flux: COMPLETED,
+return code 0, queue wait 0 (submit and start both 14:05:59), run time
+3.8 min. Provenance: the job echoes `git HEAD: f3ba289` with clean
+`git status -- src tests`, and binary md5s `603ef460…` (SERIAL) and
+`38fc43ef…` (HIP), which match the binaries in `build-tuolumne/tests/` now.
+`git diff f3ba289..HEAD -- src tests examples CMakeLists.txt cmake` is empty,
+so nothing was recompiled. Pass direction: SERIAL np 1–6 6/6 and HIP np 1–4
+4/4 (`rc_serial=0 rc_hip=0`), with `[  PASSED  ] 24 tests.` on all 21 SERIAL
+and 10 HIP rank instances, so every existing MultiSolve test passes too. The
+exact arm's `max_pos_rel` / `max_vel_rel` are within 4.5e-4 / 1.3e-3 at every
+np (worst 2.21e-4 / 6.19e-4 at np 5). `[nfb-t2]` lines: `setup_imbalance`
+equals `setup_work_imbalance` at every np (np 2 0.047784, np 3 0.048401,
+np 4 0.015982, np 5 0.043221, np 6 0.041462; np 1 0), and the default
+tolerance arm has 0 `RankImbalance` steps of 8. Failure direction: the
+tolerance-0 arm has 1 `RankImbalance` step of 8 at np 2–6 on SERIAL and
+np 2–4 on HIP, where step 0 turns from Migrate into Rebalance. The four-file
+`git diff 095e77c..f3ba289` over the T1 files is empty. `build-t2.log` and
+`build-t2-unclustered.log` warn only in the four HIP `-Wpass-failed` notes
+from `Kokkos_HIP_KernelLaunch.hpp`.
+
+Checks made by reading:
+- `_finish_topology_change` passes `p2p_leaf_work( _builder.cells() )` of the
+  plan in force (the previous tree's) under `NearFieldWork`, and makes the
+  same three-argument call as before under `ParticleCount`.
+- Step 6b of `_full_setup` repeats `_finish_topology_change`'s sequence
+  (repartition, `_num_local`, rekey, sort, ownership refresh, plan build,
+  interaction-list invalidation) before the step-7 sweep setups. Its branch
+  depends only on `_partition_weight` and the communicator size, so it is the
+  same on every rank.
+- `_rank_imbalance` under `NearFieldWork` sums the non-negative entries as
+  `long long` and runs one `MPI_Allgather` on every rank. Under
+  `ParticleCount` it is unchanged apart from where `nprocs` is declared.
+- Convention greps over the `src` diff are empty: no `MPI_COMM_WORLD`,
+  `KOKKOS_ENABLE_`, `View<` or `parallel_`, and no history wording. No CMake
+  or `tests/CMakeLists.txt` change. **Removes**: the "We DO NOT re-partition"
+  sentence is gone, and the refresh comment says when setup does
+  re-partition.
+- Script candidates were all false positives. M3 hits are host scalars and
+  `std::vector`s. S2 hits are prose comments.
+- The admissible arm's `max_imbalance` (0.52 at np 2 up to 4.26 at np 6)
+  equals the `ParticleCount` `AutoAdmissible` factor-2 arm's in the same run
+  to the third decimal. It comes from the fixture's overfull leaves after its
+  topology steps (`max_leaf` up to 1051 with `ncrit` 16), not from the weight.
+- Recorded departures are settled and are not findings: the exact arm's
+  `clustered = false` (the user's answer after `f3qxEjT2nkMM`), and the
+  `_fill_report` and `rebalance_imbalance_tolerance` comment edits.
+
+1. [nit] `README.md:194`: the `MaintenanceReport` table's `rank_imbalance`
+   row still reads "max over ranks of local particle count ÷ mean − 1, after
+   the call". Under `NearFieldWork` it is the work imbalance, as
+   `README.md:70` and the `MaintenanceReport::rank_imbalance` comment in
+   `src/Canopy_Solver.hpp` say. This breaks the `CLAUDE.md` README sync rule
+   and Approach, "Solver integration" ("`MaintenanceReport::rank_imbalance` …
+   documented against the active weight"). T2's README **Fill in** did not
+   name the row. Fix: have the row name the active `partition_weight`, in the
+   wording of the `rebalance_imbalance_tolerance` row.
+
+**Affects:** T3. T3 already edits `README.md`, so it can fold in nit 1 (the
+`rank_imbalance` row at `README.md:194`).
