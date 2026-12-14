@@ -353,6 +353,10 @@ class CommunicationPlan
     std::vector<int> _child_idx;   // 8 per cell, -1 where absent
     std::vector<int> _parent_idx;  // -1 for the root and unreachable cells
     std::vector<int> _cell_owner;  // owner_of() per cell
+    // Per cell, its index among the cells this rank owns (in cell order), or
+    // -1 for a cell this rank does not own. _n_owned counts the owned cells.
+    std::vector<int> _owned_slot;
+    int _n_owned = 0;
     std::vector<char> _relevant;   // subtree relevance per cell (nprocs > 1)
 
     // Emission buffers for the indexed DTT, consumed by the indexed
@@ -370,8 +374,9 @@ class CommunicationPlan
     // First-emission marks, so each send, receive and ghost enters its buffer
     // once: the traversal repeats the same one many times (one receive per
     // M2L pair that names a remote source). A receive or a ghost is fixed by
-    // its cell, since the remote rank is the cell's owner; a send is keyed by
-    // (cell, rank), so those marks hold cells x nprocs bytes.
+    // its cell, since the remote rank is the cell's owner. A send names a cell
+    // this rank owns and is keyed by (_owned_slot of the cell, rank), so the
+    // send marks hold _n_owned x nprocs bytes.
     std::vector<char> _m2l_recv_mark;
     std::vector<char> _m2l_send_mark;
     std::vector<char> _p2p_ghost_mark;
@@ -1193,10 +1198,13 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::build_index_tables(
     _child_idx.assign( static_cast<std::size_t>( n ) * 8, -1 );
     _parent_idx.assign( n, -1 );
     _cell_owner.resize( n );
+    _owned_slot.resize( n );
+    _n_owned = 0;
     for ( int i = 0; i < n; i++ )
     {
         const MortonKey k = cells[i].key;
         _cell_owner[i] = owner_of( k );
+        _owned_slot[i] = ( _cell_owner[i] == _rank ) ? _n_owned++ : -1;
         // Only the occurrence the key map holds is linked into the tree, as
         // the hash-driven build reaches each key through _cell_map.
         if ( k <= ROOT_KEY || _key_to_idx.find( k )->second != i )
@@ -1338,8 +1346,13 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::emit_m2l_pair_indexed(
         }
         else if ( os == _rank )
         {
-            char& mark = _m2l_send_mark[static_cast<std::size_t>( s ) * _nprocs +
-                                        compute_rank];
+            const int slot = _owned_slot[s];
+            if ( slot < 0 )
+                throw std::logic_error( "CommunicationPlan: M2L send names a "
+                                        "cell with no owned slot" );
+            char& mark =
+                _m2l_send_mark[static_cast<std::size_t>( slot ) * _nprocs +
+                               compute_rank];
             if ( !mark )
             {
                 mark = 1;
@@ -1372,8 +1385,12 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::emit_p2p_pair_indexed(
                 _p2p_ghost_mark[s] = 1;
                 _p2p_ghost_buf.push_back( cells[s].key );
             }
+            const int slot = _owned_slot[t];
+            if ( slot < 0 )
+                throw std::logic_error( "CommunicationPlan: P2P send names a "
+                                        "cell with no owned slot" );
             char& mark =
-                _p2p_send_mark[static_cast<std::size_t>( t ) * _nprocs + os];
+                _p2p_send_mark[static_cast<std::size_t>( slot ) * _nprocs + os];
             if ( !mark )
             {
                 mark = 1;
@@ -1400,9 +1417,11 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::
     _p2p_send_buf.clear();
     const std::size_t n = cells.size();
     _m2l_recv_mark.assign( n, 0 );
-    _m2l_send_mark.assign( n * _nprocs, 0 );
+    const std::size_t n_send =
+        static_cast<std::size_t>( _n_owned ) * _nprocs;
+    _m2l_send_mark.assign( n_send, 0 );
     _p2p_ghost_mark.assign( n, 0 );
-    _p2p_send_mark.assign( n * _nprocs, 0 );
+    _p2p_send_mark.assign( n_send, 0 );
 
     auto root_it = _key_to_idx.find( ROOT_KEY );
     if ( root_it == _key_to_idx.end() )
