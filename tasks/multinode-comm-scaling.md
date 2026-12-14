@@ -8,11 +8,14 @@ Beatnik's production FMM problem is the 483,074-vertex rising bubble:
 Cartesian-Taylor order 3, θ = 0.3, ncrit 64, root half-width quantized, three
 charge components. Its strong scaling was profiled at np 1, 4, 16, 32 and 64
 on Canopy `9cb0682`, at 4 ranks per node with one MI300A APU per rank
-(`../beatnik/reports/steve_profiling/README.md`;
-`../beatnik/tasks/steve-profiling-progress-log.md`, `## T5`). Steady s/step is
-4.306, 2.139, 1.445, 1.355 and 1.385, so scaling stops at np 32. Four
-multi-node costs from that profile are this design's subject. Each is a Canopy
-cost recorded in Beatnik's `Optimizations.md`, "Far-field (FMM) evaluation":
+(`BEATNIK/reports/steve_profiling/README.md`;
+`BEATNIK/tasks/steve-profiling-progress-log.md`, `## T5`). Throughout,
+**`BEATNIK`** = `/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik`, a
+Beatnik clone that this design cites read-only.
+Steady s/step is 4.306, 2.139, 1.445, 1.355 and 1.385, so scaling stops at
+np 32. Four multi-node costs from that profile are this design's subject. Each
+is a Canopy cost recorded in `BEATNIK/Optimizations.md`, "Far-field (FMM)
+evaluation":
 
 1. **Cold-evaluation communication grows with node count.** In the `first`
    sample (one cold evaluation plus two warm ones, averaged; ms per
@@ -43,7 +46,7 @@ Costs 1 and 3 are paid on the cold path:
 - **Once per `Solver`:** pool reservation, first registration of buffers, an
   empty operator cache.
 - **Once per `Solver::setup`:** Beatnik calls `setup` again whenever the source
-  set changes shape (`../beatnik/src/Beatnik_FarFieldInterface.hpp:1628-1666`).
+  set changes shape (`BEATNIK/src/Beatnik_FarFieldInterface.hpp:1628-1666`).
 
 Costs 2 and 4 are paid on every evaluation.
 
@@ -57,11 +60,12 @@ Costs 2 and 4 are paid on every evaluation.
   serial build.
 - The send marks are `O(cells)` per rank.
 - Every taken fix has been kept or reverted under the opt_profile acceptance
-  rule.
-- One Beatnik `profile_bubble` sweep has confirmed the kept fixes on the
-  bubble.
-- Beatnik's three `Optimizations.md` entries are settled: deleted if their fix
-  is kept, extended with the measured result if it is not.
+  rule, and V0 has tabulated, per np, the bubble profile's figures on the
+  replay: first-solve comm phases and S4, steady `repartition`, steady wall.
+- `tasks/handover_multinode-comm-scaling.md` states every Beatnik-side
+  consequence of the verdicts, ready for a session working in Beatnik to apply:
+  the three `Optimizations.md` entries, the two `canopy_profiling.md` status
+  lines, and a recommended re-measure on the bubble.
 
 **Out of scope:**
 
@@ -71,8 +75,11 @@ Costs 2 and 4 are paid on every evaluation.
 - Near-field load imbalance (`ff_rev_distribute`).
 - The replicated dual-tree traversal.
 - The Laplace basis's `build_m2l_operators`.
-- Beatnik code. No Beatnik source changes. Beatnik is only rebuilt against the
-  branch in V1j.
+- Beatnik's code, files and environment. No task edits a file in a Beatnik
+  repository, checks out or commits in a Beatnik clone, or builds, installs or
+  runs anything in a Beatnik spack env (`~/spack_envs/tuolumne_beatnik`,
+  `~/spack_envs/tuolumne_beatnik_profiling`). Beatnik files are cited
+  read-only, by absolute path.
 
 ## Approach
 
@@ -81,12 +88,13 @@ Canopy's two profiling drivers, not on Beatnik:
 
 | Driver | What it gives |
 |---|---|
-| `maintain_replay` (`examples/06_maintain_replay/`) | Beatnik's FMM configuration exactly: CartesianTaylor order 3, three components, ncrit 64, θ 0.3, quantized root, cap 262,144 (`maintain_replay.cpp:98`, `:431-445`). It runs on the 483k deforming-sheet trajectory. One `Solver` per process; the first level is `setup` + the cold solve (`:775-778`). |
+| `maintain_replay` (`examples/06_maintain_replay/`) | Beatnik's FMM configuration exactly: CartesianTaylor order 3, three components, ncrit 64, θ 0.3, quantized root, cap 262,144 (`maintain_replay.cpp:98`, `:431-445`). It runs on the recorded 483,074-vertex trajectory of the bubble's interface, levels 2001–2013, positions only with fixed per-particle charges (`/p/lustre5/stewartj/canopy/replay/deforming_sheet_483k/README.txt`). One `Solver` per process; the first level is `setup` + the cold solve (`:775-778`). |
 | `scaling_breakdown_ct` (`examples/05_scaling_breakdown/`) | A fresh `Solver` per repetition in one process, with rep 0 a warm-up (`scaling_breakdown.cpp:403-462`). Rep 0's cold solve minus rep 1's separates once-per-process costs from once-per-`Solver` costs. |
 
-A Canopy driver build is one target and a Beatnik build is a full install
-(10–11 min wall, 90–100 CPU-min), so iterating on Canopy drivers is the
-affordable route. Beatnik confirms once, at the end (V1j/V1).
+A Canopy driver build is one target, so the measurement, every fix and every
+verdict stay on these two drivers. V0's replay tables are the final
+measurement. A re-measure on the bubble itself is Beatnik's follow-up, which
+V2 specifies in the hand-over note.
 
 ### Hypotheses the measurement separates
 
@@ -211,14 +219,15 @@ total over a run falls.
 
 ### Relation to Beatnik's canopy_profiling Phase S
 
-`../beatnik/tasks/canopy_profiling.md`, "## Phase S", plans S0, a Beatnik-probe
-campaign at icosphere levels 6 and 7 that depends on that design's V1, then
-S1… fixes from it. This design does **not** depend on S0 and does not replace
-it. It takes over, as T6's candidates, two of S1's listed candidates (NBX and
-partition cost on small trees). It also takes O4 of that design ("Parallelize
-the host operator-table build", NOT TAKEN there on steady shares) as T4, on
-the cold-path evidence above. V2 records both hand-overs in that file. S0's
-level-6/7 campaign and the replicated-DTT candidate stay there.
+`BEATNIK/tasks/canopy_profiling.md`, "## Phase S", plans S0, a Beatnik-probe
+campaign at icosphere levels 6 and 7, then S1… fixes from it. This design does
+**not** depend on S0 and does not replace it. It takes, as T6's candidates, two
+of S1…'s listed candidates (NBX and partition cost on small trees). It takes
+that design's O4 ("Parallelize the host operator-table build", NOT TAKEN there
+on steady shares) as T4, on the cold-path evidence above. O4 and "## Phase S"
+each carry a `**Carried by**` line naming this design (`:1004`, `:1726`). V2
+writes the status those lines take, and the S1… list edit, into the hand-over
+note. S0's level-6/7 campaign and the replicated-DTT candidate stay there.
 
 ### Build budget
 
@@ -234,8 +243,7 @@ library. Builds here are the minimum that verifies each task.
 | T5 | set by T2, at most the stems whose source it changes, SERIAL + HIP | ≤ 6 |
 | T6 | set by T2: `Canopy_Test_TreePartitioner_MPI_{SERIAL,HIP}` for NBX | ≤ 2 (+2 if `LaplaceSolve` references move) |
 | V0 | `scaling_breakdown_ct maintain_replay Canopy_Test_MultiSolve_MPI_{SERIAL,HIP}` | 4 |
-| V1j | one `spack install` of the Beatnik profiling env | 1 install |
-| V1, V2 | none | 0 |
+| V2 | none | 0 |
 
 Rules (the Conventions table repeats them as checkable rows):
 
@@ -249,8 +257,7 @@ Rules (the Conventions table repeats them as checkable rows):
   When it is empty, the review reuses the implementing session's binaries,
   staged directories and job outputs, named on the log's `**Commits:**` and
   `**Jobs:**` lines. It recompiles only the task's own targets, and only when
-  that diff is non-empty. For V1 the same applies to the profiling env: a
-  review never runs `spack install`.
+  that diff is non-empty.
 - Why these stems are enough:
   - T3 touches only host `std::vector` logic in `CommunicationPlan`. Its
     stem's `testIndexedMatchesLegacy{Deep,Basic}` and
@@ -266,24 +273,25 @@ Rules (the Conventions table repeats them as checkable rows):
 
 | Convention | Why | Check |
 |---|---|---|
-| Work in the clone `/g/g20/stewartj/research-bridges/canopy-dev/Canopy-multinode-comm-scaling`, branch `opt/multinode-comm-scaling` off `develop` `d6df8a2`. Build directory `build-tuolumne/` configured by `run_cmake_tuolumne.sh` (RelWithDebInfo, HIP, profiling level 2). Output root `D=/p/lustre5/stewartj/Canopy/opt_multinode_comm_scaling/`. | Keeps `tuolumne_beatnik/canopy`, which Beatnik's envs build from, untouched until merge. Prior designs' layout. | `git -C <clone> log --oneline d6df8a2..HEAD` |
+| Work in the clone `/g/g20/stewartj/research-bridges/canopy-dev/Canopy-multinode-comm-scaling`, branch `opt/multinode-comm-scaling` off `develop` (the clone and branch exist). Build directory `build-tuolumne/` configured by `run_cmake_tuolumne.sh` (RelWithDebInfo, HIP, profiling level 2). Output root `D=/p/lustre5/stewartj/Canopy/opt_multinode_comm_scaling/`. | Keeps `develop`'s working tree free for other work until merge. Prior designs' layout. | `git -C <clone> log --oneline origin/develop..HEAD` |
 | Builds: one `make -j 32` naming exactly the task's targets from the Build budget table; never a bare `make`. | Build time dominates; `CLAUDE.md`, Builds. | the `make` lines in the task's log section |
-| **A reviewing session does not recompile** when `git diff <last implementing commit>..HEAD -- src tests examples cmake CMakeLists.txt` is empty. It reuses the binaries, stages and job outputs on the log's `**Commits:**`/`**Jobs:**` lines, and rebuilds only the task's targets when the diff is non-empty. No `spack install` in a review. | Builds are the bottleneck; a rebuild of unchanged code re-verifies nothing. | the review's log section quotes the diff command and its (empty) output |
+| **A reviewing session does not recompile** when `git diff <last implementing commit>..HEAD -- src tests examples cmake CMakeLists.txt` is empty. It reuses the binaries, stages and job outputs on the log's `**Commits:**`/`**Jobs:**` lines, and rebuilds only the task's targets when the diff is non-empty. | Builds are the bottleneck; a rebuild of unchanged code re-verifies nothing. | the review's log section quotes the diff command and its (empty) output |
 | No build to test whether a failure predates the task. | Build time. | the log section |
 | Tests through `scripts/tuolumne/run_ctest_mncs.flux <tag> '<serial regex>' '<hip regex or ->' ['<extra command>']` (T3 creates it, modelled on `run_ctest_optimizations1.flux`), with anchored regexes. SERIAL MPI stems at np 1–6, HIP at np 1–4 with the §4 HIP environment. | `CLAUDE.md`, Tests; flux refuses HIP np 5–6. | the script's provenance block in the job log |
-| One fix per commit, prefixed `[T3]`, `[T4]`, `[T5]`, `[T6]`. Instrument and scripts `[T1]`. Docs `[docs]`. | V0 reverts a rejected fix by prefix. | `git log --oneline d6df8a2..HEAD` |
+| One fix per commit, prefixed `[T3]`, `[T4]`, `[T5]`, `[T6]`. Instrument and scripts `[T1]`. Docs `[docs]`. | V0 reverts a rejected fix by prefix. | `git log --oneline origin/develop..HEAD` |
 | Existing timer keys keep their names and scopes. Only T1 adds keys (the six `*_wait` keys); T3–T6 add none. | `opt_profile.py compare` marks a key missing from either run `ERROR`. | `git diff <T1 commit> -- src/Canopy_Profiling.hpp` is empty |
 | `comm_wait` is placed only where every rank of that component's `_comm` arrives on every call: function entry, or a block every rank enters (the M2M Allreduce block is entered on all ranks because the shared-cell list is replicated). It is never placed inside a branch on rank-local data. | A barrier some rank skips deadlocks the job. | by reading; T1 lists each site's reachability argument in the log |
 | The wait switch, like `set_reporting`, must be set identically on every rank. It is a no-op without `CANOPY_ENABLE_PROFILING`, and with it off no barrier is called. | Collective precondition; profiling must not change production. | by reading `comm_wait` |
 | Results unchanged. T3's plan lists equal the hash-driven build's. T4's columns are bitwise equal to a serial per-key `m2l_operator_block` loop. T5/T6 either keep results bitwise or are judged by the test T2 names for them. | Every change here is cost-only unless T2 says otherwise. | `testIndexedMatchesLegacy*`; T4's bitwise case |
 | Host-parallel loops use `Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>` with a `[&]` lambda; each iteration writes only its own column; no shared scratch outside the lambda. | Precedent (`src/Canopy_CommunicationPlan.hpp:1083-1087`); a hoisted `op[]` buffer is a race. | by reading; T4's bitwise case at 8 threads |
-| Device kernels (T5/T6 only): `KOKKOS_LAMBDA` capturing local copies; no `this`, `[=]` or `KOKKOS_CLASS_LAMBDA`; functions called in kernels are `KOKKOS_INLINE_FUNCTION`. | A captured `this` is a host pointer on the GPU. | `git diff d6df8a2 -- src \| grep -nE 'KOKKOS_CLASS_LAMBDA\|\[=\]\|this->'` empty |
+| Device kernels (T5/T6 only): `KOKKOS_LAMBDA` capturing local copies; no `this`, `[=]` or `KOKKOS_CLASS_LAMBDA`; functions called in kernels are `KOKKOS_INLINE_FUNCTION`. | A captured `this` is a host pointer on the GPU. | `git diff origin/develop...HEAD -- src \| grep -nE 'KOKKOS_CLASS_LAMBDA\|\[=\]\|this->'` empty |
 | Every View names its memory space and is labelled. Host reads of device data follow a fence or `deep_copy`. Each new timer scope ends with a fence or host copy. No View construction per call outside a capacity check. | Timers do not fence on their own; no hot-path allocation. | by reading |
-| MPI: only `_comm` of the owning component, never `MPI_COMM_WORLD` in `src/`. Every request completes (`MPI_Waitall`) before its buffer is reused or freed. GPU-aware sends use buffers that are fenced before the call. | Correct collectives and GPU-aware hand-offs. | `git diff d6df8a2 -- src \| grep -n MPI_COMM_WORLD` empty; by reading |
+| MPI: only `_comm` of the owning component, never `MPI_COMM_WORLD` in `src/`. Every request completes (`MPI_Waitall`) before its buffer is reused or freed. GPU-aware sends use buffers that are fenced before the call. | Correct collectives and GPU-aware hand-offs. | `git diff origin/develop...HEAD -- src \| grep -n MPI_COMM_WORLD` empty; by reading |
 | Fail loudly. T4's guard messages keep their text and abort on the calling thread. T6 keeps `partition_cells`' `std::runtime_error` cases. | A lenient path gives a plausible wrong field. | by reading |
 | New code is warning-free: no warning names a changed file other than the HIP `-Wpass-failed` occupancy notes already present. | Project warning flags. | `grep -n warning` on the build log |
-| Comments describe the code as it is; units, ownership and memory space on new members; no clang-format. | `CLAUDE.md`. | `git diff d6df8a2 \| grep -niE 'previously\|used to\|no longer\|the old'` empty |
-| `README.md` changes with the drivers' arguments (T1: `README.md:351-410`) and with a kept T6 (its Future Optimizations entry). `figures/CLAUDE.md` gains the `resetup`/`recold` states (T1). `Optimizations.md` (Canopy) and Beatnik's `Optimizations.md` are edited only by V2. | `CLAUDE.md`: keep README in sync; verdicts settle the lists. | `git diff d6df8a2 -- README.md figures/CLAUDE.md Optimizations.md` |
+| Comments describe the code as it is; units, ownership and memory space on new members; no clang-format. | `CLAUDE.md`. | `git diff origin/develop...HEAD \| grep -niE 'previously\|used to\|no longer\|the old'` empty |
+| `README.md` changes with the drivers' arguments (T1: `README.md:351-410`) and with a kept T6 (its Future Optimizations entry). `figures/CLAUDE.md` gains the `resetup`/`recold` states (T1). Canopy's `Optimizations.md` and `tasks/handover_multinode-comm-scaling.md` are written only by V2. | `CLAUDE.md`: keep README in sync; verdicts settle the lists. | `git diff origin/develop...HEAD -- README.md figures/CLAUDE.md Optimizations.md tasks/handover_multinode-comm-scaling.md` |
+| Nothing in a Beatnik repository or spack env is edited, checked out, committed, built, installed or run. Beatnik files are read only, and cited under `BEATNIK` (Problem), an absolute path. Every Beatnik-side change is text in the hand-over note. | This design's measurements and verdicts stand on Canopy's drivers alone; Beatnik applies the hand-over in its own session. | every SHA on the log's `**Commits:**` lines is in the clone, and every script on its `**Jobs:**` lines is under the clone's `scripts/`; `grep -n '\.\./beatnik' tasks/multinode-comm-scaling*.md` empty |
 | Metric runs never pass `-W`/`--comm-wait-split`. KEEP/REJECT follows `scripts/tuolumne/opt_profile/README.md`, "The acceptance rule", against T2's runs, not against `opt_baseline/`. | Barriers perturb; the shared baseline has no np 32/64. | V0's `compare` command line in the log |
 
 ### Deliberate deviations
@@ -291,9 +299,10 @@ Rules (the Conventions table repeats them as checkable rows):
 - **The baseline is this design's own T2 run**, not
   `/p/lustre5/stewartj/Canopy/opt_baseline/`. That baseline is single-node
   and stops at np 16, at an older commit.
-- **Cold costs are measured on Canopy drivers, and Beatnik only confirms.**
-  `maintain_replay` matches Beatnik's FMM parameters but runs a deforming
-  sheet, not the bubble. R1 covers the case where it does not reproduce the
+- **Cold costs are measured and judged on Canopy drivers only.**
+  `maintain_replay` matches Beatnik's FMM parameters and replays the bubble's
+  recorded positions, but with fixed charges, Canopy's own partition and one
+  `Solver` per process. R1 covers the case where it does not reproduce the
   bubble's growth.
 - **Marks are indexed over owned cells, not dropped for a sort-and-unique of
   the send buffers.** The compact index keeps the first-emission order, so
@@ -306,7 +315,7 @@ Rules (the Conventions table repeats them as checkable rows):
 
 ## Current state
 
-- `develop` is at `d6df8a2`. Neither the clone, the branch nor `D` exists.
+- The clone exists on `opt/multinode-comm-scaling`. `D` does not exist.
 - No wait-split switch, no `*_wait` key, no `resetup`/`recold` state, no
   `first_solve`/`*_w0` summary state, and no `run_scale_profile.flux` exist.
   `stage_opt_profile.sh` requires all three drivers.
@@ -333,10 +342,7 @@ Rules (the Conventions table repeats them as checkable rows):
 - Multi-node launches of both drivers exit with rc 139 after their done marker
   (`Known_issues.md`, "Multi-node HIP runs of `scaling_breakdown` segfault at
   exit"). A launch is judged by its marker.
-- Beatnik's bubble baseline on Canopy `d6df8a2` is steve-profiling2's
-  `exact_np{01,04,16,32,64}` runs (`../beatnik/tasks/steve-profiling2.md`,
-  "Runs", "Lustre layout"). They are submitted and their analysis (its T5) is
-  not done.
+- No `tasks/handover_multinode-comm-scaling.md` exists.
 
 ## Progress log
 
@@ -355,8 +361,7 @@ entries change a later task's plan.
 in the clone. When it is empty, the review re-judges the exit criterion from
 the implementing session's binaries, staged directories and job outputs, as
 recorded on the log's `**Commits:**` and `**Jobs:**` lines. It recompiles only
-the task's own targets, and only when that diff is non-empty. It never runs
-`spack install`.
+the task's own targets, and only when that diff is non-empty.
 
 ## Task sequence
 
@@ -389,7 +394,7 @@ Shared definitions:
 **Reference:** Approach, "The instrument"; `set_reporting`
 (`src/Canopy_Profiling.hpp:44-68`); `run_opt_profile.flux`.
 **Do:**
-1. Create the clone and branch per Conventions; configure `build-tuolumne/`.
+1. In the clone (already on the branch per Conventions), configure `build-tuolumne/`.
 2. Check on tuolumne that `MPICH_OFI_STARTUP_CONNECT` and
    `HIP_ENABLE_DEFERRED_LOADING` are documented (`man intro_mpi`; the ROCm HIP
    environment-variable docs under the loaded ROCm). Drop the variant of any
@@ -553,10 +558,10 @@ per-key guards move to the serial pre-pass and are not duplicated.
 **Removes:** set by T2.
 **Reference:** T2's tables; `src/Canopy_RegisteredBufferPool.hpp`.
 **Candidates, by the hypothesis T2 confirms:**
-- **H2:** set `MPICH_OFI_STARTUP_CONNECT=1` in Beatnik's runtime environment
-  (`../beatnik/scripts/tuolumne/runtime_env.sh`) and in Canopy's job scripts.
-  Taken only if, at np 64, the launch wall plus the cold excess falls. This is
-  a launch-environment change and builds nothing.
+- **H2:** set `MPICH_OFI_STARTUP_CONNECT=1` in Canopy's job scripts. Taken
+  only if, at np 64, the launch wall plus the cold excess falls. This is a
+  launch-environment change and builds nothing. The same setting for Beatnik's
+  `scripts/tuolumne/runtime_env.sh` is a hand-over section (V2).
 - **H5:** have `Solver` reserve its exchange pools from the plan sizes at the
   end of `setup`, and keep the M2M and M2L shared-locals Allreduce buffers as
   grow-only members instead of fresh Views (`src/Canopy_UpwardSweep.hpp:612-630`).
@@ -603,7 +608,7 @@ acceptance rule".
    (8–12 min; wait).
 3. Gate
    `v0 '^Canopy_Test_MultiSolve_MPI_SERIAL_np_[1-6]$' '^Canopy_Test_MultiSolve_MPI_HIP_np_[1-4]$'`.
-4. Run `python3 $S/opt_profile.py compare $D/runs_T2 $D/runs_V0 --csv $D/compare_V0.csv`
+4. Run `python3 $S/opt_profile.py compare $D/runs_T2 $D/runs_V0 --all --csv $D/compare_V0.csv`
    with:
    - T3: `--metric 'rep_exact_np16,rep_exact_np32,rep_exact_np64:maintain:commplan_dtt_traversal'`;
    - T4: `--metric 'rep_exact_np16,rep_exact_np32,rep_exact_np64:first_solve:ilist_s4_op_table_build'`
@@ -611,117 +616,118 @@ acceptance rule".
    - the T5 and T6 metrics T2 defined.
 5. Apply the acceptance rule. A comm-dominated metric within 5 points of 0 %
    gets a second suite run before its verdict. Revert each rejected fix, and
-   rerun only the Gate stems of the code it reverted.
+   rerun only the Gate stems of the code it reverted. If anything was
+   reverted, rerun the scale suite into `$D/runs_V0_final` from a stage of the
+   final HEAD; otherwise `$D/runs_V0` is final.
+6. **Scaling table.** From `compare_V0.csv` (or a `compare` of `runs_T2`
+   against `runs_V0_final`), tabulate at np 16, 32 and 64, T2 against the
+   final run, slowest-rank medians in ms, with the change in %:
+   - `rep_exact_np<n>:first_solve`: `m2m_allreduce`, `m2l_comm`,
+     `m2l_allreduce`, `l2l_comm`, `p2p_ghost_comm`, `ilist_s4_op_table_build`,
+     `drv_call_wall`;
+   - `rep_exact_np<n>:maintain`: `repartition`, `comm_plan_build`,
+     `drv_call_wall`;
+   - `rep_exact_np<n>:solve`: `drv_call_wall`.
+
+   These are the replay's counterparts of the bubble profile's `first`
+   comm and S4 bars, steady `repartition` and steady wall. V2 copies the table
+   into the hand-over note.
 **Exit criterion:**
 - Every taken fix has a KEEP or REJECT in the log, with `compare`'s line.
 - No kept fix makes any config's `drv_call_wall` worse by 5 % or more.
 - The `MultiSolve` Gate passes at the final HEAD.
+- The log has the step 6 table at np 16, 32 and 64, from a suite run whose
+  provenance commit is the final HEAD.
 - Failure direction: `compare` exits 1 exactly when some metric is REJECT,
   and every REJECT has its revert commit.
 
-### V1j — Rebuild Beatnik's profiling env on the branch and submit the bubble sweep — **NOT STARTED**
-**Depends on:** V0; `../beatnik/tasks/steve-profiling2.md` T5 **DONE** (its
-`exact_np*` runs are the baseline, and its env pin must be free to move).
+### V2 — Settle Canopy's lists and write the Beatnik hand-over note — **NOT STARTED**
+**Depends on:** V0
 **Fill in:**
-- `~/spack_envs/tuolumne_beatnik_profiling/canopy` → the branch HEAD
-  (`git fetch <clone> opt/multinode-comm-scaling`).
-- the stage `/p/lustre5/stewartj/beatnik/mncs/stage/`: `COMMIT`,
-  `bin/profile_bubble` copied from the install prefix's `bin/`, and
-  `profile_exact.args` copied from
-  `../beatnik/scripts/tuolumne/steve_profiling/`.
-- `stage/jobs/sp_run.n<nodes>.<queue>-<t>m.flux`, copies of
-  `../beatnik/scripts/tuolumne/sp_run.flux` per steve-profiling2, "Job script".
-**Submits:**
-- Scripts: five `sp_run` copies, tags `mncs_np{01,04,16,32,64}`, on 1, 1, 4, 8
-  and 16 nodes. Queue and `-t` follow steve-profiling2, "Runs": pdebug when
-  `-t ≤ 45m` and np ≤ 16, otherwise pbatch at `-t 45m`.
-- Expected run time: 904, 455, 318, 291 and 299 s (steve-profiling's job walls,
-  `../beatnik/reports/steve_profiling/README.md`, "Run checks"), about 38 min
-  in total. One allocation there spent about 460 s before its first record.
-- Staged directory: `/p/lustre5/stewartj/beatnik/mncs/stage/`.
-- Output: `/p/lustre5/stewartj/beatnik/mncs/runs/mncs_np*/` and job logs in
-  `/p/lustre5/stewartj/beatnik/mncs/logs/`.
-**Removes:** nothing
-**Reference:** `../beatnik/tasks/steve-profiling2.md`, "The profiling env",
-"Runs", "Lustre layout", "Job script"; Beatnik's `CLAUDE.md` (never install
-while a job of that env is queued or running).
-**Do:**
-1. Confirm with `flux jobs -a` that no steve-profiling2 or other job using
-   the profiling env is queued or running.
-2. Move the env's canopy clone. Clear `HIPCC_*_FLAGS_APPEND`, run
-   `spack concretize -f`, then `spack install`. The install log goes to
-   `mncs/logs/`.
-3. Stage. `COMMIT` records the Canopy branch HEAD, the four clones' HEADs,
-   `spack find -lv beatnik canopy`, the prefix, and the binary's md5.
-4. Submit the five jobs from the Beatnik repository root.
-**Exit criterion:**
-- The install finished, and `stage/COMMIT` names the branch HEAD that V0
-  judged.
-- All five jobs are accepted, with their IDs on the log's `**Jobs:**` line.
-
-### V1 — Confirm on the bubble — **NOT STARTED**
-**Depends on:** V1j
-**Fill in:** `/p/lustre5/stewartj/beatnik/mncs/results/` and the log.
-**Removes:** nothing
-**Reference:** `../beatnik/scripts/tuolumne/steve_profiling/`
-(`parse_profile.py`, `compare_profile.py`, `check_profile.py`).
-**Do:**
-1. Audit each run as steve-profiling2 does:
-   - `### BEATNIK_PROFILE done` is present;
-   - the staged md5 is echoed;
-   - `fb_count_cap = 0` and `fb_dropped = 0`.
-2. Parse into `mncs/results/`. Then run `compare_profile.py` with
-   `--run exact=/p/lustre5/stewartj/beatnik/sp2/results/exact --run mncs=/p/lustre5/stewartj/beatnik/mncs/results`.
-   Name its output directory `/p/lustre5/stewartj/beatnik/mncs/compare/`.
-3. Tabulate per np against `exact`:
-   - the `first` bars of the five comm phases and S4;
-   - steady `repartition`;
-   - steady `drv_step_wall`.
-**Exit criterion:**
-- All five runs pass the audit.
-- The log has the step 3 table.
-- Each fix V0 kept is either visible in its phase on the bubble (lower than
-  `exact`), or recorded as not visible with the numbers.
-- Failure direction: no steady `drv_step_wall` is worse than `exact`'s by
-  more than steve-profiling2's measured run-to-run spread. If one is, the log
-  names the phase that moved, and V2 does not delete that fix's entry.
-
-### V2 — Settle the lists and hand-overs — **NOT STARTED**
-**Depends on:** V1
-**Fill in:**
-- `../beatnik/Optimizations.md`;
 - Canopy `Optimizations.md`;
 - `README.md` "Future Optimizations" (a kept T6's entry only);
-- `../beatnik/tasks/canopy_profiling.md`: O4's status line, and S1…'s
-  candidate list.
-**Removes:**
-- From Beatnik's `Optimizations.md`, for each fix kept in V0 and confirmed in
-  V1, its entry:
-  - "Cold-evaluation communication setup grows with node count" (when T5 is
-    kept, or when T2 attributes the growth wholly to H1/H3/H4 and T4 is kept);
-  - "The cold operator-table build (S4) does not scale" (T4);
-  - "The indexed comm plan's mark arrays grow with cells × ranks" (T3).
-- From `../beatnik/tasks/canopy_profiling.md` S1…: the NBX and
-  partition-cost bullets.
-**Reference:** Beatnik and Canopy `CLAUDE.md`, "Track optimization
-opportunities".
+- `tasks/handover_multinode-comm-scaling.md`: new.
+**Removes:** from Canopy's `Optimizations.md`, any entry a kept fix settles.
+**Reference:** `CLAUDE.md`, "Track optimization opportunities"; read-only, the
+Beatnik anchors the note names: `BEATNIK/Optimizations.md`, "## Far-field
+(FMM) evaluation" (`:78-87`, `:88-92`, `:134-139`);
+`BEATNIK/tasks/canopy_profiling.md` (`:1002-1004`, `:1724-1726`,
+`:1763-1774`); `BEATNIK/scripts/tuolumne/runtime_env.sh`;
+`BEATNIK/tasks/steve-profiling2.md`, "Runs", "Lustre layout", "Job script".
 **Do:**
-1. A rejected or unconfirmed fix's entry stays, extended by one sentence with
-   its measured result and job ID.
-2. Optimizations noticed during the work go into Canopy's `Optimizations.md`,
-   citing this design's task.
-3. O4 in `canopy_profiling.md` gets a status pointing to this design's T4.
-   S1…'s list says NBX and partition cost moved to T6. Each edit goes through
-   `design-doc-writer` in that repository.
-4. Commit the Beatnik edits in the Beatnik repository and the Canopy edits on
-   the branch.
+1. Canopy's `Optimizations.md`: add the optimizations noticed during this
+   work, citing their task; delete the entries a kept fix settles.
+2. Write the hand-over note to the specification below, reading each Beatnik
+   anchor read-only to copy its text exactly.
+3. Commit both `[docs]` on the branch.
+
+**Hand-over note specification.** `tasks/handover_multinode-comm-scaling.md`
+is self-contained: a session working in Beatnik applies it without reading
+this design. It has these sections, in this order.
+
+- **Header.** Title `# Hand-over to Beatnik: multinode-comm-scaling`. Then:
+  - what it is: Beatnik-side edits that follow from Canopy's
+    multinode-comm-scaling verdicts, not yet applied in Beatnik;
+  - the Canopy dependency: branch `opt/multinode-comm-scaling`, the HEAD V0
+    judged, and per task (T3–T6) its commit SHAs and its verdict (KEEP,
+    REJECT, NOT TAKEN). A Beatnik build sees the kept fixes only at a Canopy
+    commit that contains that HEAD (the branch, or `develop` after its merge);
+  - that each `tasks/` edit in Beatnik goes through Beatnik's own
+    `design-doc-writer`, and the progress-log section is appended last;
+  - V0's scaling table (step 6), with the run directories and job IDs.
+- **One section per Beatnik change**, `## B<n> — <target file> — <anchor>`.
+  Each section has three fields:
+  - **Target:** the absolute Beatnik path and the anchor: the heading, or the
+    entry's first bold phrase, quoted exactly as it is in the file;
+  - **Edit:** the exact text to delete, add, or put in place of the anchored
+    text, written out in full (not a rule);
+  - **Evidence:** the verdict, the `compare` line and the numbers behind it,
+    the Canopy commits, and the job IDs.
+
+  The sections, with the rule V2 applies to produce each **Edit:**:
+
+  | ID | Target and anchor | Edit, by verdict |
+  |---|---|---|
+  | B1 | `Optimizations.md`, `**Cold-evaluation communication setup grows with node count.**` | The entry covers the cold comm growth and the np 64 `repartition` rise. A half is settled when its fix is kept: cold comm by a kept T5, or by T2 attributing the growth wholly to H1/H3/H4 with T4 kept; `repartition` by a kept T6. Both settled: delete the entry. Otherwise rewrite it to keep only the unsettled half, ending with one sentence of the measured result (np 64 replay numbers from V0's table, the verdict, the job ID). |
+  | B2 | `Optimizations.md`, `**The cold operator-table build (S4) does not scale.**` | T4 KEEP: delete the entry. Otherwise keep it and append one sentence: T4's verdict, the np 64 `first_solve` `ilist_s4_op_table_build` before and after, the job ID. |
+  | B3 | `Optimizations.md`, `**The indexed comm plan's mark arrays grow with cells × ranks.**` | T3 KEEP: delete the entry. Otherwise as B2, with `commplan_dtt_traversal` at `maintain`. |
+  | B4 | `tasks/canopy_profiling.md`, the `**Carried by**` line under `### O4 — Parallelize the host operator-table build` | Replace the line with one stating T4's verdict, its commit, and the np 64 cold S4 figures. The heading's status is unchanged. |
+  | B5 | `tasks/canopy_profiling.md`, `### S1… — Scale optimizations`, the bullets containing `NBX sparse peer discovery` and `partition cost on small per-rank trees`; and the `**Carried by**` line under `## Phase S — scale (multi-node)` | A bullet whose candidate T6 took and V0 kept: delete it. Any other: keep it and append T6's verdict for it (taken and rejected, or not taken, with T2's step 4 numbers). Rewrite the `**Carried by**` line to state which candidates are settled. |
+  | B6 | `scripts/tuolumne/runtime_env.sh`, the `export OMP_NUM_THREADS` line | Present only when T5 took and kept H2: add `export MPICH_OFI_STARTUP_CONNECT=1` after the anchor, with T5's np 64 launch-wall and cold-excess numbers as evidence. |
+  | B7 | `tasks/canopy_profiling-progress-log.md`, end of file | A new section `## Canopy multinode-comm-scaling` holding V0's scaling table, the per-task verdicts and commits, and `**Affects:**` naming S0 (the NBX and partition-cost candidates are settled here) and O4. |
+
+- **Recommended Beatnik follow-up: re-measure on the bubble.** The replay
+  table is the evidence for B1–B5. The note recommends that Beatnik rebuild
+  `profile_bubble` against the Canopy commit in the header and re-run its
+  bubble profile, and gives the run spec:
+  - `profile_bubble` with `profile_exact.args`, the `exact` policy, 200 steps,
+    as steve-profiling2, "Runs";
+  - np 1, 4, 16, 32 and 64 on 1, 1, 4, 8 and 16 nodes, 4 ranks per node,
+    `OMP_NUM_THREADS=24`; expected walls 904, 455, 318, 291 and 299 s, the
+    steve-profiling job walls (`BEATNIK/reports/steve_profiling/README.md`,
+    "Run checks");
+  - the comparison against its existing `exact` results
+    (`/p/lustre5/stewartj/beatnik/sp2/results/exact`) with
+    `compare_profile.py --run exact=… --run <new>=…`;
+  - what to tabulate per np: the `first` bars of the five comm phases and S4,
+    steady `repartition`, steady `drv_step_wall`;
+  - what it confirms: each kept fix lowers its phase on the bubble, and no
+    steady `drv_step_wall` is worse than `exact`'s by more than the measured
+    run-to-run spread; a kept fix that does not show is re-recorded in
+    Beatnik's `Optimizations.md` with those numbers;
+  - the check for R4: `OMP_NUM_THREADS` in the job log, and each rank bound to
+    its 24 cores.
 **Exit criterion:**
-- `git diff` of both lists shows exactly the deletions and extensions the V0
-  and V1 verdicts require.
-- `grep -n "mark arrays grow\|S4) does not scale\|Cold-evaluation communication" ../beatnik/Optimizations.md`
-  matches only entries whose fix was not kept.
-- Failure direction: an entry whose fix was rejected is still present, with
-  its added sentence.
+- The note exists with the header, every B section that applies (B1–B5 and
+  B7 always; B6 only for a kept H2), and the follow-up section.
+- Each **Target:** anchor occurs exactly once in its file:
+  `grep -cF '<anchor>' <absolute target path>` prints 1 for each.
+- Each **Edit:** matches its verdict by the B-table rule, and each
+  **Evidence:** names a job ID and a commit on the branch or NOT TAKEN.
+- `git diff <V0 HEAD> --stat` lists only `Optimizations.md`, the note, and
+  `README.md` when T6 was kept.
+- Failure direction: a B section whose fix was rejected or not taken keeps its
+  entry with the appended sentence, not a deletion.
 
 ## Known risks
 
@@ -730,9 +736,10 @@ partition, peer count or cell count differs from the bubble's. **Presents
 as:** T2's reproduction check fails. The cold `p2p_ghost_comm`/`l2l_comm` stay
 flat from np 16 to 64 on `rep_exact` while the bubble's grow 24× and 8×.
 **Action:** T2 stops and asks the user. The options are:
-- add the wait split and a re-setup to `profile_bubble`, a Beatnik change and
-  a profiling-env rebuild per iteration;
-- record replay data from the bubble restart.
+- judge T5/T6 on `ct` alone, whose cold states do not depend on the
+  trajectory, and keep T3/T4, which do not depend on the reproduction;
+- mark T5 and T6 **NOT TAKEN** with the numbers, and add the cold-comm
+  split to the hand-over note's recommended Beatnik measurement.
 
 Do not tune the proxy to match.
 
@@ -750,12 +757,13 @@ reproduces at the same site in T1's np 4 smoke. A rank-local early return
 before the barrier is the cause. Move the call to function entry.
 
 **R4 — S4 threads do nothing in production.** Beatnik sets
-`OMP_NUM_THREADS=24` (`../beatnik/scripts/tuolumne/runtime_env.sh:46`), and
-Canopy's suite sets 8. A job with 1 thread sees no gain. **Presents as:** V0
-KEEPs T4 while V1 shows no change in the `first` S4 bar.
+`OMP_NUM_THREADS=24` (`BEATNIK/scripts/tuolumne/runtime_env.sh:46`),
+and Canopy's suite sets 8. A job with 1 thread sees no gain. **Presents as:**
+V0 KEEPs T4 while `first_solve`'s `ilist_s4_op_table_build` does not fall, or
+Beatnik's re-measure on the bubble shows no change in its `first` S4 bar.
 **Distinguishing:** the concurrency T4's test prints, and `OMP_NUM_THREADS` in
-the V1 job log. Rank-to-core binding under `mpibind` must give each rank its 24
-cores.
+the job log. Rank-to-core binding under `mpibind` must give each rank its
+cores. The hand-over note's follow-up section carries this check to Beatnik.
 
 **R5 — Parallel S4 changes bits.** The lambda body may compile with different
 contraction or vectorization than the serial loop. **Presents as:** T4's
@@ -764,12 +772,7 @@ including 1. A race fails only at concurrency > 1, and differently from run to
 run. **Action for the ulp case:** both paths must call the same out-of-line
 host function per key. Do not loosen the comparison.
 
-**R6 — The profiling env is shared.** steve-profiling2 pins it, and a
-`spack install` under a live job SIGBUS-kills it (Beatnik `CLAUDE.md`).
-**Presents as:** rc 135 in a steve-profiling2 or V1 job. **Mitigation:** V1j
-step 1, and V1j depends on steve-profiling2 T5 DONE.
-
-**R7 — Skew moves rather than disappears.** With the wait split on, wait
+**R6 — Skew moves rather than disappears.** With the wait split on, wait
 time is counted at the first barrier after the slow work, so a skew source
 upstream of several comm sites is charged once, at the earliest.
 **Presents as:** `_wait` large at the M2L shared-locals Allreduce and small
@@ -777,7 +780,7 @@ elsewhere, while the unperturbed run shows every site large. **Reading:** sum
 the `_wait` keys per evaluation, and attribute each to the cold work between
 it and the previous barrier, not to the comm key it precedes.
 
-**R8 — The multi-node exit segfault hides a real failure.** Launches exit
+**R7 — The multi-node exit segfault hides a real failure.** Launches exit
 rc 139 after their markers (`Known_issues.md`). **Presents as:** rc 139
 everywhere. **Distinguishing:** the done marker. A launch without it failed,
 whatever its rc.

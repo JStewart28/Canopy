@@ -17,8 +17,7 @@ session covers more than one task, name them all; if it belongs to no task,
 name the topic.
 
 **Begin each implementing section with `**Commits:**`** — the SHAs or the
-range the task produced, in the Canopy clone and, for T3–T5, in the Beatnik
-checkout. A reviewer finds the task's diff from this line;
+range the task produced, in the Canopy clone. A reviewer finds the task's diff from this line;
 without it, the diff has to be guessed from file history, and a guess that
 includes a neighbor's commit reviews the wrong code. **Follow it with
 `**Jobs:**`** when jobs verified the exit criterion — each job's ID, script,

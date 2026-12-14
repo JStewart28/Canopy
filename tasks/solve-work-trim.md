@@ -5,8 +5,8 @@
 ## Problem
 
 `Solver::solve` evaluates outputs its main consumer does not use. Beatnik's
-far-field adapter (`beatnik/src/Beatnik_FarFieldInterface.hpp`) runs
-`NComps = 3` solves and reads only `gradient()` for both physical evaluations,
+far-field adapter (`/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/src/Beatnik_FarFieldInterface.hpp`)
+runs `NComps = 3` solves and reads only `gradient()` for both physical evaluations,
 the Birkhoff-Rott velocity (`Contraction::Curl`) and the Riesz scalar
 (`Contraction::Trace`). Each solve still allocates and zeroes the potential
 (`src/Canopy_Solver.hpp:447-449`), accumulates `phi[c] += qj * inv_r` for every
@@ -15,7 +15,7 @@ L2P potential (`src/Canopy_DownwardSweep.hpp:4369-4370`). The only selector is
 `bool compute_gradient`, which can drop the gradient and never the potential.
 Beatnik reads the potential only through `FarFieldSolver::evaluatePotential`
 (`Beatnik_FarFieldInterface.hpp:723-746`), a fidelity measurement path whose
-one caller is `Beatnik_Test_FmmScan` (`beatnik/tests/regression_tests/Beatnik_Test_FmmScan.cpp:834`).
+one caller is `Beatnik_Test_FmmScan` (`/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/tests/regression_tests/Beatnik_Test_FmmScan.cpp:834`).
 That path needs the potential alone.
 
 End state:
@@ -24,12 +24,14 @@ End state:
   allocation, zeroing and accumulation of an output that was not asked for.
 - One measurement on the 483k replay judges the saving. The change is kept
   only if it improves the target metric.
-- Beatnik's adapter asks for `Gradient` on `Curl`/`Trace` and for `Potential`
-  on the measurement path.
-- Beatnik's `Optimizations.md` has no entry for either item in this design:
-  "Canopy always computes the potential" (`beatnik/Optimizations.md:150-154`)
+- `tasks/handover_solve-work-trim.md` in this repository holds every Beatnik
+  change this design implies, written so a session working in Beatnik applies
+  it without reading this design: the adapter asking for `Gradient` on
+  `Curl`/`Trace` and `Potential` on the measurement path, the compile-breaking
+  `solve` call, and what becomes of the two Beatnik `Optimizations.md`
+  entries "Canopy always computes the potential" (`/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/Optimizations.md:150-154`)
   and "Profiling builds' demanded-key set costs 11–33 % of stage 3"
-  (`beatnik/Optimizations.md:145-149`).
+  (`/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/Optimizations.md:145-149`).
 
 The demanded-key item needs no code. The dense stage-3 path reads the count
 off its distinct-key list. It does not build a set.
@@ -37,14 +39,19 @@ off its distinct-key list. It does not build a set.
 `_m2l_demanded_op_count = min( n_distinct, M2L_DEMAND_COUNT_CAP )` inside
 `TIMER_ILIST_S3_INSTRUMENTATION`, and `dense_key_classify` defaults to `true`
 in Canopy (`src/Canopy_Solver.hpp:170`) and in Beatnik
-(`beatnik/src/Beatnik_Params.hpp:532`). That landed as opt-ilist-build T2
+(`/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/src/Beatnik_Params.hpp:532`). That landed as opt-ilist-build T2
 (commit `0e34dc4`). Its V1 measured `lap_*,ct_*:warmB:ilist_s3_instrumentation`
 at 6.093e-03 s before and 4.41e-06 s after, +99.9 %
 (`tasks/opt-ilist-build-progress-log.md`, `## T2` and the V1 compare at line
 950). The 11–33 % figure in Beatnik's entry was measured before that change.
-S1 deletes the entry.
+S1 hands the entry's deletion over to Beatnik.
 
 **Out of scope:**
+- Building, installing, running, checking out or editing anything in Beatnik's
+  spack envs (`/g/g20/stewartj/spack_envs/tuolumne_beatnik`,
+  `/g/g20/stewartj/spack_envs/tuolumne_beatnik_profiling`) or their clones,
+  the `canopy/` clone included. Beatnik files are read-only references here,
+  cited by absolute path.
 - The hash-map path's `std::unordered_set` (`src/Canopy_DownwardSweep.hpp:2600-2677`).
   It runs only under `dense_key_classify = false`. It is the reference the
   dense path is compared against (`tasks/opt-ilist-build.md`, Deliberate
@@ -131,7 +138,7 @@ That grep is authoritative, and the table is its result:
 | `examples/05_scaling_breakdown/scaling_breakdown.cpp` | 1 (`:416`) | 0 |
 | `examples/06_maintain_replay/maintain_replay.cpp` | 1 (`:672`) | 0 |
 | `README.md` | `:116-121`, `:219` | 0 |
-| `beatnik/src/Beatnik_FarFieldInterface.hpp` (other repo, T2) | 1 (`:933-936`) | 0 |
+| `/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/src/Beatnik_FarFieldInterface.hpp` (other repo; handed over by H1, never edited here) | 1 (`:931-936`) | 0 |
 
 The examples' `bool compute_gradient` locals become `Canopy::SolveOutputs`
 locals initialized to `PotentialAndGradient`. Commented-out code that names
@@ -178,7 +185,7 @@ task builds and runs only what verifies it.
 | S1 | nothing | nothing |
 | T1 | one `make -j 32` naming: `Canopy_Test_{LaplaceSolve,CartesianTaylorSolve}_MPI_{SERIAL,HIP}`, `Canopy_Test_P2P_MPI_SERIAL` (run), plus compile-only `Canopy_Test_{DownwardSweep,MultiSolve,RebalanceDiag,SingleSolve,FarFieldContract}_MPI_SERIAL` and `example_fmm gravity_solve nan_replay scaling_breakdown scaling_breakdown_ct maintain_replay` | `LaplaceSolve`, `CartesianTaylorSolve`: SERIAL np 1–6, HIP np 1–4. `P2P`: SERIAL np 1–6. Nothing else. |
 | V1 | nothing: the job runs T1's `maintain_replay`, staged | 4 replay launches |
-| T2 (Beatnik) | one `spack install` of the Beatnik dev env (Canopy is a develop spec there) | `Beatnik_Test_FmmScan` through `scripts/tuolumne/t5_fmm_scan.flux`: twice on the existing install before the edit, once after |
+| H1 | nothing | nothing |
 
 Rules (Conventions repeats them as checkable rows):
 - The compile-only targets prove that the mechanical call-site edits compile.
@@ -196,8 +203,8 @@ Rules (Conventions repeats them as checkable rows):
 - V1 builds nothing. `--solve-outputs` is added in T1, so V1 stages T1's
   `maintain_replay`.
 - **Reviews do not rebuild unchanged code.** A reviewing session first runs
-  `git diff <last implementing commit>..HEAD -- src tests examples CMakeLists.txt cmake`
-  (in Beatnik: `-- src tests examples CMakeLists.txt`). If it is empty, the
+  `git diff <last implementing commit>..HEAD -- src tests examples CMakeLists.txt cmake`.
+  If it is empty, the
   review reuses the implementing session's binaries and job outputs, which the
   log's `**Commits:**` and `**Jobs:**` lines name. It reads those logs and
   compiles nothing. It rebuilds, naming only the affected targets, only when
@@ -208,14 +215,54 @@ Rules (Conventions repeats them as checkable rows):
 - Canopy work goes on branch `opt/solve-work-trim` off `develop`, as the
   earlier `opt/*` designs did. It merges by PR after V1.
 - T1 lands in its own commits, so that a V1 REJECT is one `git revert` range.
-- **T1 breaks Beatnik's `+canopy` build until T2 lands.** Beatnik's call
-  passes a `bool` (`Beatnik_FarFieldInterface.hpp:933-936`), and an
-  `enum class` does not convert from one. The Beatnik dev spack env builds
-  Canopy as a develop spec from this clone (`canopy@=develop` in
-  `../spack.yaml`). So nobody runs a Beatnik dev `spack install` with this
-  clone on `opt/solve-work-trim` between T1 and T2, except T2 itself. The
-  Beatnik production env has its own clones and is unaffected.
-- On a V1 REJECT, T1 is reverted and T2 is not started.
+- **T1 is a compile-breaking change for Beatnik once Beatnik pulls it.**
+  Beatnik's call passes a `bool` (`/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/src/Beatnik_FarFieldInterface.hpp:931-936`),
+  and an `enum class` does not convert from one. Beatnik's dev env builds
+  Canopy as a develop spec from its own clone
+  (`/g/g20/stewartj/spack_envs/tuolumne_beatnik/canopy`, on `develop`), which
+  no task here touches. Beatnik is therefore unaffected until that clone pulls
+  a Canopy `develop` containing T1. The hand-over's B2 section states the
+  break and its fix; Canopy keeps no `bool` overload to soften it.
+- Every Beatnik change is a section of `tasks/handover_solve-work-trim.md`
+  (S1, H1). Its format is "The hand-over file" below.
+- On a V1 REJECT, T1 is reverted; Canopy's `solve` signature is then the
+  `bool` form, and H1's hand-over states that no Beatnik code change follows.
+
+### The hand-over file
+
+`tasks/handover_solve-work-trim.md` is read by a session working in Beatnik
+that has not read this design. Everything it needs is in the file itself:
+no field says "see the design".
+
+Header, before any section:
+- Title `# Beatnik hand-over: Canopy solve-work-trim`, and one paragraph saying
+  what the file is: changes Beatnik should make as a consequence of Canopy's
+  solve-work-trim work, which Canopy sessions did not make because they do not
+  edit, build or run Beatnik.
+- **Canopy branch:** `opt/solve-work-trim`, and whether it is merged into
+  Canopy `develop` (the merge SHA, or "not merged").
+- **Canopy commits:** T1's range, V1's verdict commit (KEEP: the README
+  removal; REJECT: the revert), each as a short SHA with its subject.
+- **Beatnik read at:** the Beatnik commit the anchors were read against
+  (`git -C /g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik rev-parse --short HEAD`,
+  a read-only command).
+- **Sections:** the list of `## B<n>` sections, each with one line saying
+  whether it is required (a build breaks without it) or advisory.
+
+One section per Beatnik change, headed `## B<n> — <change>`, with exactly
+these fields:
+- **Target:** the absolute file path, and an anchor that survives line drift:
+  the line range at the recorded Beatnik commit *and* a short quoted line.
+- **Applies when:** the Canopy state the change needs (for example "once
+  `/g/g20/stewartj/spack_envs/tuolumne_beatnik/canopy` is at a `develop`
+  containing <T1 range>"), or "now".
+- **Edit:** the exact change. Text to delete is quoted; text to add is given
+  whole (code blocks for code). For a Canopy API it uses, the enum or
+  signature is spelled out with its header path.
+- **Evidence:** why, with the numbers: V1's verdict and measured percentages,
+  job IDs, Canopy commits, and for S1 the opt-ilist-build measurement.
+- **Verify:** the Beatnik commands and the pass condition, including the
+  failure direction, with expected run times from Beatnik's own records.
 
 ### Conventions
 
@@ -235,6 +282,8 @@ Rules (Conventions repeats them as checkable rows):
 | `README.md` is updated in the same commit as the API change. | `CLAUDE.md`, "Keep `README.md` in sync". | `git show <T1 commit> --stat` lists `README.md`. |
 | Comments describe the code as it is, with no history. | `CLAUDE.md`, General guidelines. | `git diff develop -- src \| grep -n "used to\|previously\|no longer"` returns nothing. |
 | No clang-format. | `CLAUDE.md`. | By reading: the diff touches only changed lines. |
+| No task builds, `spack install`s, runs, checks out, switches branches in, or edits anything under `/g/g20/stewartj/spack_envs/tuolumne_beatnik` or `/g/g20/stewartj/spack_envs/tuolumne_beatnik_profiling`. Beatnik files are read, by absolute path, and nothing else. | Those envs and clones belong to sessions working in Beatnik; a Canopy session that installs or switches branches there changes what their jobs and builds see. Relative `../beatnik` paths do not resolve from this clone. | `grep -n "\.\./beatnik\|\.\./canopy\|spack install" tasks/solve-work-trim-progress-log.md` finds no command a task ran (the hand-over's **Verify:** fields name Beatnik commands for Beatnik to run, and are exempt). By reading: no task's `**Commits:**` line names a Beatnik commit, and `git -C /g/g20/stewartj/spack_envs/tuolumne_beatnik/canopy branch --show-current` prints `develop`. |
+| Every Beatnik change is a `## B<n>` section of `tasks/handover_solve-work-trim.md` with the fields **Target:**, **Applies when:**, **Edit:**, **Evidence:**, **Verify:**. | A Beatnik session applies it without this design ("The hand-over file"). | `grep -c "^\*\*\(Target\|Applies when\|Edit\|Evidence\|Verify\):\*\*" tasks/handover_solve-work-trim.md` is five times the `grep -c "^## B"` count. |
 | New files carry the BSD-3-Clause header with `SPDX-License-Identifier: BSD-3-Clause`. | Project convention (`src/Canopy_Solver.hpp:1-10`, `scripts/tuolumne/*.flux`). | `grep -L SPDX <new files>` returns nothing. |
 
 ### Deliberate deviations
@@ -258,6 +307,11 @@ Rules (Conventions repeats them as checkable rows):
   baseline.** The saving is a mode, not a code-path change of the default. A
   same-binary A/B removes commit and build variance. The suite's own baseline
   is from older code and would mix in every change since.
+- **Beatnik's caller is handed over, not edited, and `solve` has no `bool`
+  overload.** The change to `Solver::solve` breaks Beatnik's build when
+  Beatnik next pulls Canopy `develop`. Canopy carries no compatibility
+  overload for that window: the hand-over's B2 gives Beatnik the one-line fix
+  and the full adapter change, and Beatnik applies them on its own schedule.
 
 ## Current state
 
@@ -274,16 +328,20 @@ Rules (Conventions repeats them as checkable rows):
   and calls `solve( particles, true )` (`:671-673`).
 - `README.md:843-850` has the Future Optimizations entry "A gradient-only
   solve", which points at canopy0 C8 (NOT STARTED).
-- Beatnik: `Impl::solve( aosoa_type& )` always passes `true`
-  (`beatnik/src/Beatnik_FarFieldInterface.hpp:843-844`, `:931-936`). The one
-  call is `_impl->solve( _canopy_particles )` at `:1669-1673`, before the
-  contraction is applied. The `Potential` contraction reads `_impl->potential()`
-  (`:1699-1712`). The file header describes the potential as a free third read
-  of the same traversal (`:88-125`).
+- Beatnik, read at commit `035c18a`: `Impl::solve( aosoa_type& )` (decl
+  `/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/src/Beatnik_FarFieldInterface.hpp:844-845`, doc line "`Solver::solve`
+  with `compute_gradient = true`") always passes `true` in `ImplFor::solve`
+  (`:931-936`). The one call is `_impl->solve( _canopy_particles )` at
+  `:1669-1673` ("Step 4: one traversal, gradient on."), before the
+  contraction is applied in Step 5 (`:1676`). The `Potential` contraction
+  reads `_impl->potential()` (`:1699-1712`). `Contraction` is at `:766-777`,
+  `evaluatePotential` at `:723-746`. The file header's "ONE CANOPY SOLVE, TWO
+  CONTRACTIONS" section (`:88-129`) describes the potential as a third read
+  of the same traversal (`:116-125`).
 - The demanded-key count is O(1) on the default dense path
   (`src/Canopy_DownwardSweep.hpp:2968-2981`). Beatnik's `Optimizations.md`
-  still carries the pre-opt-ilist-build 11–33 % entry
-  (`beatnik/Optimizations.md:145-149`).
+  carries the pre-opt-ilist-build 11–33 % entry (`/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/Optimizations.md:145-149`).
+- `tasks/handover_solve-work-trim.md` does not exist.
 
 ## Progress log
 
@@ -298,38 +356,66 @@ treats as settled.
 
 **Reviews reuse binaries.** A reviewing session does not recompile when
 `git diff <implementing commits>..HEAD -- src tests examples CMakeLists.txt cmake`
-(Beatnik: `-- src tests examples CMakeLists.txt`) is empty. It reuses the
+is empty. It reuses the
 binaries and job outputs named on the implementing section's `**Commits:**` and
 `**Jobs:**` lines, and rebuilds only the targets a non-empty diff affects.
 
 ## Task sequence
 
-### S1 — Delete Beatnik's stale demanded-key entry — **NOT STARTED**
+### S1 — Hand over the deletion of Beatnik's stale demanded-key entry — **NOT STARTED**
 
 **Depends on:** none.
 
-**Fill in:** `beatnik/Optimizations.md`.
+**Fill in:** `tasks/handover_solve-work-trim.md` (new): the header and
+section `## B1 — Delete the stale demanded-key Optimizations.md entry`.
 
-**Removes:** the entry "**Profiling builds' demanded-key set costs 11–33 % of
-stage 3.**" (`beatnik/Optimizations.md:145-149`).
+**Removes:** nothing.
 
 **Reference:** `src/Canopy_DownwardSweep.hpp:2968-2981` (count off the
 distinct list), `src/Canopy_Solver.hpp:170` and
-`beatnik/src/Beatnik_Params.hpp:532` (dense path default on both sides),
+`/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/src/Beatnik_Params.hpp:532` (dense path default on both sides),
 `tasks/opt-ilist-build-progress-log.md` `## T2` (commit `0e34dc4`) and its V1
-compare (+99.9 % on `ilist_s3_instrumentation`).
+compare (+99.9 % on `ilist_s3_instrumentation`). The entry is
+`/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/Optimizations.md:145-149`. The file format is Approach, "The hand-over
+file".
 
 **Do:**
 1. Confirm the three code references still read as cited. If the dense branch
    builds a set again, or either default is `false`, stop: the entry is not
-   stale, and the log records why.
-2. Delete the entry. Commit in the Beatnik repo (`docs(optimizations): …`).
-   Append `## S1` to this log, citing the Beatnik commit.
+   stale, no B1 is written, and the log records why.
+2. Create the hand-over file with its header. At this point **Canopy
+   commits:** reads "none yet (T1 not started)" unless T1 has landed, and
+   **Canopy branch:** reads `opt/solve-work-trim`, not merged.
+3. Write B1:
+   - **Target:** `/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/Optimizations.md`,
+     lines 145-149 at the recorded Beatnik commit, the bullet beginning
+     "**Profiling builds' demanded-key set costs 11–33 % of stage 3.**".
+   - **Applies when:** now. Canopy `develop` already contains `0e34dc4`.
+   - **Edit:** delete that whole bullet (quote it).
+   - **Evidence:** the dense stage-3 path reads the count off its distinct-key
+     list and builds no set (`src/Canopy_DownwardSweep.hpp:2968-2981`, quoted:
+     `_m2l_demanded_op_count = min( n_distinct, M2L_DEMAND_COUNT_CAP )`);
+     `dense_key_classify` defaults to `true` in Canopy
+     (`src/Canopy_Solver.hpp:170`) and Beatnik (`Beatnik_Params.hpp:532`);
+     opt-ilist-build T2, commit `0e34dc4`, measured
+     `ilist_s3_instrumentation` 6.093e-03 s → 4.41e-06 s (+99.9 %). The
+     entry's 11–33 % predates that commit.
+   - **Verify:** `grep -n "demanded-key set" Optimizations.md` in Beatnik
+     returns nothing. No build or run: the change is documentation.
+4. Commit the hand-over file in Canopy (`docs(tasks): …`). Append `## S1` to
+   this log with that commit.
 
-**Exit criterion:** `grep -n "demanded-key set" ../beatnik/Optimizations.md`
-returns nothing, and `grep -n "std::unordered_set<M2LKey" src/Canopy_DownwardSweep.hpp`
-finds the set only inside the `if ( !_dense_key_classify )` branch. Nothing
-is built.
+**Exit criterion:**
+- `grep -n "std::unordered_set<M2LKey" src/Canopy_DownwardSweep.hpp` finds the
+  set only inside the `if ( !_dense_key_classify )` branch.
+- `tasks/handover_solve-work-trim.md` has the header lines **Canopy branch:**,
+  **Canopy commits:**, **Beatnik read at:** and **Sections:**, and one
+  `## B1` section whose five fields pass the Conventions table's hand-over
+  grep.
+- `git show --stat <S1 commit>` lists only `tasks/handover_solve-work-trim.md`
+  and this log. Nothing is built, and nothing under
+  `/g/g20/stewartj/spack_envs/` is written (failure direction: a Beatnik diff
+  or commit from this task fails it).
 
 ### T1 — `SolveOutputs` through `solve`, `DownwardSweep` and `P2P` — **NOT STARTED**
 
@@ -411,14 +497,12 @@ gradient stores are at `src/Canopy_P2P.hpp:1220-1236`.
 **Depends on:** T1.
 
 **Fill in:** `scripts/tuolumne/solve_work_trim_v1.flux` (new; BSD header),
-`README.md` (Future Optimizations), `../beatnik/Optimizations.md` (on REJECT
-only), this design (T2 status on REJECT).
+`README.md` (Future Optimizations).
 
 **Removes:** on KEEP, `README.md`'s Future Optimizations entry "A gradient-only
 solve" (`README.md:843-850`). On REJECT, T1's commits (one `git revert`
-range). Nothing else is deleted: the README entry and Beatnik's entry stay,
-each extended with one sentence giving the measured improvement and the job
-ID.
+range); the README entry stays, extended with one sentence giving the
+measured improvement and the job ID. What becomes of Beatnik's entry is H1's.
 
 **Reference:** `scripts/tuolumne/opt_profile/run_opt_profile.flux:34`
 (`DATA`), `:88-102` (the `launch` helper and the replay lines),
@@ -445,9 +529,11 @@ acceptance rule.
 5. Apply the acceptance rule:
    - **KEEP** if the target improves (> 0 %) and `drv_call_wall` is not worse
      by ≥ 5 %. Delete the README entry.
-   - **REJECT** otherwise. `git revert` T1's range, extend both entries with
-     the measured improvement and job ID, and mark T2 **NOT NEEDED** in this
-     design with one sentence citing V1.
+   - **REJECT** otherwise. `git revert` T1's range, and extend the README
+     entry with the measured improvement and job ID.
+   - Either way, the log's `## V1` section records the verdict, both metrics'
+     percentages at each rank count, the job ID and the verdict commit: H1
+     copies them into the hand-over.
    - A target within 5 points of 0 % on `rep_exact_np04` alone needs a second
      job before it is final (README, comm-dominated variance).
 
@@ -468,65 +554,130 @@ suite's twelve launches, four of them these replay configs, took 14.6–17.5 min
 The session records the measured wall. If it exceeds 20 minutes, a rerun
 belongs in a `V1j`/`V1` pair.
 
-### T2 — Beatnik asks for only the output each contraction reads — **NOT STARTED**
+### H1 — Write the Beatnik hand-over for V1's verdict — **NOT STARTED**
 
-**Depends on:** V1 (KEEP).
+**Depends on:** S1, V1 (either verdict).
 
-**Fill in:** `beatnik/src/Beatnik_FarFieldInterface.hpp`: `Impl::solve` (decl
-`:843-844`), `ImplFor::solve` (`:931-936`), the call at `:1669-1673`, and the
-header comment `:88-125`. `beatnik/Optimizations.md`.
+**Fill in:** `tasks/handover_solve-work-trim.md`: the header's **Canopy
+branch:**, **Canopy commits:**, **Beatnik read at:** and **Sections:** lines,
+and section `## B2`.
 
-**Removes:** the `/*compute_gradient=*/true` argument and the doc line
-"`Solver::solve` with `compute_gradient = true`" (`:843`). The header's
-statement that the potential is a free read of the same traversal
-(`:116-125`): that solve now computes only what its contraction reads. The
-Beatnik `Optimizations.md` entry "**Canopy always computes the potential.**"
-(`beatnik/Optimizations.md:150-154`).
+**Removes:** nothing.
 
-**Reference:** Approach, "The enum". `Contraction` is at
-`Beatnik_FarFieldInterface.hpp:764-777`. `evaluatePotential` is at
-`:723-746`. Beatnik's build and run rules are in
-`beatnik/systems/tuolumne/claude.md` and `beatnik/CLAUDE.md` (spack mode:
-`spack install` in the dev env, never cmake; never launch on a login node).
+**Reference:** the log's `## T1` and `## V1` sections (commits, verdict,
+numbers, job ID). Approach, "The enum" and "The hand-over file". Beatnik,
+read-only, at the anchors in Current state. Beatnik's build and run rules,
+which B2 cites for Beatnik's session: `/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/systems/tuolumne/claude.md`
+(spack mode: `spack install` in the dev env, never a hand-built cmake;
+never launch on a login node). The FmmScan job script is
+`/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/scripts/tuolumne/t5_fmm_scan.flux`. Its run time is 82 s of launch wall
+(job `f3aPSQYSVTpb`, `/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/tasks/canopy/add-canopy-progress-log.md:1238-1239`);
+a dev `spack install` after a change to `Beatnik_FarFieldInterface.hpp`
+takes 10–11 min wall, 90–100 CPU min (`/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/Optimizations.md`, entry
+"Instantiate the six Canopy basis/order arms once").
 
 **Do:**
-1. Before any edit, with `../canopy` on `opt/solve-work-trim` but no Beatnik
-   dev `spack install` since T1, submit `scripts/tuolumne/t5_fmm_scan.flux`
-   **twice** against the existing dev install. These are the baselines. Rows
-   that differ between the two runs set each row's run-to-run spread.
-2. `Impl::solve( aosoa_type&, Canopy::SolveOutputs )`. `ImplFor::solve`
-   forwards it. At `:1672` pass `Gradient` for `Contraction::Curl` and
-   `Contraction::Trace`, and `Potential` for `Contraction::Potential`, through
-   a `switch` with no `default`, so a new enumerator fails to compile with
-   `-Wswitch`.
-3. In the `Potential` branch, throw `std::logic_error` if
-   `phi.extent( 0 ) != num_local`. In the `Curl`/`Trace` branch, throw if
-   `gradient.extent( 0 ) != num_local`. A wrong mapping then fails loudly, not
-   by reading out of range.
-4. Rewrite the header comment at `:88-125` to say each evaluation asks Canopy
-   for the one output it reads.
-5. One dev `spack install`, as Beatnik's `systems/tuolumne/claude.md` states.
-   Then submit `t5_fmm_scan.flux` once more.
-6. Delete the Beatnik `Optimizations.md` entry. Commit in Beatnik. Append
-   `## T2` here, with both repos' commits and all three job IDs.
+1. Re-read every Beatnik anchor below at Beatnik's current HEAD (read-only).
+   Where a line moved, cite the new range; where the quoted text is gone,
+   stop and record it in the log. Update **Beatnik read at:**.
+2. Update the header: **Canopy commits:** gets T1's range and V1's verdict
+   commit; **Canopy branch:** gets the merge SHA if `opt/solve-work-trim` is
+   merged into `develop`, else "not merged".
+3. **On KEEP**, write `## B2 — Adapter: ask Canopy for only the output each
+   contraction reads` (required), with:
+   - **Target:** `/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/src/Beatnik_FarFieldInterface.hpp`, at these anchors: `Impl::solve` decl `:844-845`
+     ("`Solver::solve` with `compute_gradient = true`."), `ImplFor::solve`
+     `:931-936` (`particles, /*compute_gradient=*/true );`), the call
+     `:1669-1673` ("Step 4: one traversal, gradient on."), the Step 5
+     contraction `:1676-1712`, and the header section "ONE CANOPY SOLVE, TWO
+     CONTRACTIONS" `:88-129`. `/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/Optimizations.md:150-154` ("**Canopy
+     always computes the potential.**").
+   - **Applies when:** the dev env's Canopy clone
+     (`/g/g20/stewartj/spack_envs/tuolumne_beatnik/canopy`) is at a `develop`
+     containing T1's range. From that pull on, Beatnik does not compile
+     without at least step (a) below: `Canopy::Solver::solve` takes a
+     `Canopy::SolveOutputs`, an `enum class` that no `bool` converts to, and
+     Canopy has no `bool` overload. The compile error is "no matching
+     function … `solve`" at `ImplFor::solve`.
+   - **Edit:**
+     - (a) The enum, quoted whole with its header
+       (`src/Canopy_Helpers.hpp`, in Beatnik's dev env
+       `/g/g20/stewartj/spack_envs/tuolumne_beatnik/canopy/src/Canopy_Helpers.hpp`)
+       and the two helpers, and the new call
+       `_solver->template solve<…>( particles, outputs )`. The minimal
+       compile fix, alone, is `Canopy::SolveOutputs::PotentialAndGradient`
+       in place of `/*compute_gradient=*/true`; it computes what Beatnik
+       computes now.
+     - (b) `Impl::solve( aosoa_type&, Canopy::SolveOutputs )`, and its doc
+       line naming the parameter. `ImplFor::solve` forwards it.
+     - (c) At the call, choose the output from `contraction` through a
+       `switch` with no `default`, so a new `Contraction` enumerator fails to
+       compile under `-Wswitch`: `Curl` and `Trace` → `Gradient`,
+       `Potential` → `Potential`. Give the code.
+     - (d) In Step 5, the `Potential` branch throws `std::logic_error` naming
+       the branch if `phi.extent( 0 ) != num_local`; the `Curl`/`Trace`
+       branches throw if `gradient.extent( 0 ) != num_local`. A wrong mapping
+       in (c) then fails loudly instead of reading a zero-extent view. Give
+       the code.
+     - (e) Rewrite the header text at `:88-129` that calls the potential a
+       third read of the same traversal (`:116-125`) and "`compute_gradient =
+       true`" (`:91`): each evaluation asks Canopy for the one output it
+       reads; `evaluatePotential` asks for `Potential`, `Curl`/`Trace` for
+       `Gradient`.
+     - (f) Delete the `Optimizations.md` entry "Canopy always computes the
+       potential" (quote it).
+   - **Evidence:** V1 KEEP; `rep_exact_np01` and `rep_exact_np04`
+     percentages for `solve:p2p_total+l2p` and `solve:drv_call_wall`; V1's
+     job ID; T1's commits; the unit test `solveOutputsSelectWork` that shows
+     the `Gradient` result matches `PotentialAndGradient` within run-to-run
+     spread (bitwise on Serial).
+   - **Verify** (Beatnik's session, in Beatnik's dev env, per
+     `/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/systems/tuolumne/claude.md`):
+     1. Before pulling Canopy or editing, submit `t5_fmm_scan.flux`
+        **twice** on the existing install. These are the baselines; rows that
+        differ between them set each row's run-to-run spread.
+     2. Pull the Canopy clone to the `develop` named in **Applies when:**,
+        apply (a)–(f), one `spack install`, submit `t5_fmm_scan.flux` once.
+     3. Pass: the install succeeds; `Beatnik_Test_FmmScan` exits 0; every
+        printed row (velocity and potential errors, every rank and backend
+        row) is identical to the baselines or within the spread they show.
+        The velocity rows cover `Gradient`; the potential rows cover
+        `Potential`.
+     4. Failure direction: a row outside the spread is a defect in (c) or in
+        Canopy's T1, not noise, and no tolerance is widened. The extent
+        checks in (d) are the loud failure for a wrong mapping.
+     5. Expected cost: 82 s per scan, 10–11 min per install.
+4. **On REJECT**, write `## B2 — Record the rejected gradient-only solve`
+   (advisory), with:
+   - **Target:** `/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/Optimizations.md:150-154` ("**Canopy always computes the potential.**").
+   - **Applies when:** now.
+   - **Edit:** keep the entry, rewritten to state that Canopy measured a
+     gradient-only solve on its 483k replay and rejected it, with the
+     percentages and job ID, so the entry is not reopened without new
+     evidence. Give the replacement text whole. State in the same field that
+     Canopy's `Solver::solve` keeps its `bool compute_gradient` signature on
+     `develop`, so Beatnik's adapter needs no change.
+   - **Evidence:** V1 REJECT, both metrics at both rank counts, the job ID,
+     T1's range and the revert commit.
+   - **Verify:** `grep -n "Canopy always computes the potential" Optimizations.md`
+     finds the rewritten entry with the job ID. No build or run.
+5. Commit the hand-over file in Canopy (`docs(tasks): …`). Append `## H1` to
+   this log with that commit.
 
 **Exit criterion:**
-- The `spack install` succeeds.
-- `Beatnik_Test_FmmScan`'s post-change run exits 0.
-- Every printed row is identical to the baselines, or within the run-to-run
-  spread the two baselines show for that row. That covers velocity and
-  potential errors, and every rank and backend row. The velocity rows cover
-  `Gradient`, and the potential rows cover `Potential`.
-- Failure direction: the extent checks in step 3 are the loud failure for a
-  wrong mapping, and the log records reading them.
-- No other Beatnik test is built or run: `FmmScan` exercises every
-  `Contraction`.
-
-Expected run time: 82 s of launch wall for the scan (job `f3aPSQYSVTpb`,
-`beatnik/tasks/canopy/add-canopy-progress-log.md`, `## T5`), so each
-submission is in-session. Expected `spack install`: 10–11 min wall, 90–100 CPU
-min for a change to `Beatnik_FarFieldInterface.hpp` (`beatnik/Optimizations.md`,
-"Instantiate the six Canopy basis/order arms once").
+- The hand-over file has `## B1` and `## B2`, and the Conventions table's
+  hand-over grep passes (five fields per section).
+- Every Canopy SHA in the header resolves: `git cat-file -e <sha>` succeeds
+  for each.
+- On KEEP: B2's **Edit:** contains the `SolveOutputs` enum text verbatim as in
+  `src/Canopy_Helpers.hpp`, the minimal-fix line, the `switch`, both extent
+  checks, and the `Optimizations.md` deletion; and
+  `grep -n "bool compute_gradient" src/Canopy_Solver.hpp` returns nothing,
+  which is the break B2 announces. On REJECT: that grep finds the parameter,
+  and B2 says no Beatnik code change follows.
+- Failure direction: `git show --stat <H1 commit>` lists only the hand-over
+  file and this log, and no command in the `## H1` log section builds, runs
+  or writes under `/g/g20/stewartj/spack_envs/`.
 
 ## Known risks
 
@@ -534,15 +685,16 @@ min for a change to `Beatnik_FarFieldInterface.hpp` (`beatnik/Optimizations.md`,
 Canopy is bitwise-reproducible only on Serial at np 1–2
 (`tests/tstLaplaceSolve.hpp:1211-1223`). A HIP diff between `Gradient` and
 `PotentialAndGradient` could be either cause. T1's floor (two
-`PotentialAndGradient` solves) and T2's two baselines measure the
-nondeterminism directly. A diff above its floor is the change's. A diff
-within it is not, and no tolerance is widened to cover either.
+`PotentialAndGradient` solves) measures the nondeterminism directly. A diff
+above the floor is the change's. A diff within it is not, and no tolerance is
+widened to cover either.
 
-**R2 — Beatnik's dev build breaks between T1 and T2.** It presents as a
-compile error at `Beatnik_FarFieldInterface.hpp:933-936` ("no matching
-function … `solve`"). Cause: a Beatnik dev `spack install` while `../canopy`
-is on `opt/solve-work-trim`. Do T2, or check `../canopy` out at `develop` for
-the unrelated install. Do not add a `bool` overload to Canopy.
+**R2 — Beatnik stops compiling after it pulls Canopy `develop` with T1.** It
+presents, in a Beatnik session, as "no matching function … `solve`" at
+`/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/src/Beatnik_FarFieldInterface.hpp:931-936`. It is the expected effect of
+replacing the `bool` (Deliberate deviations), and the hand-over's B2 is its
+fix. If it is reported before H1 has written B2, H1 is the next task; Canopy
+gets no `bool` overload.
 
 **R3 — The saving is too small to measure.** P2P's per-pair cost is dominated
 by the `sqrt` and division, and the potential adds one FMA per component. The
@@ -553,7 +705,8 @@ dominated, is final.
 **R4 — `l2p` unchanged while `p2p_total` improves.** This is expected (see the
 `l2p_evaluate` deviation). It is not a defect, and the sum is the metric.
 
-**R5 — A `Potential` evaluation in Beatnik silently gets zero-extent output.**
-It presents as a crash or garbage in `FmmScan`'s potential column if step 2's
-mapping is wrong. Step 3's extent checks turn it into a `std::logic_error`
-naming the branch.
+**R5 — A hand-over anchor has drifted by the time Beatnik applies it.**
+Beatnik keeps changing after H1 reads it. Each **Target:** carries a quoted
+line next to its range and the header names the Beatnik commit read, so the
+Beatnik session finds the anchor by text. A quoted line that is gone at H1
+time stops H1 (its Do step 1).

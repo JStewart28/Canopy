@@ -22,15 +22,19 @@ neighbour count per particle depends on the local geometry, the MAC
 (`mac_theta`) and the softening floor (`set_near_softening`), so a partition
 that balances particles leaves P2P unbalanced.
 
-Beatnik measured this on its production problem (483,074-vertex rising
-bubble, θ = 0.3, ncrit 64, order 3; `../beatnik/reports/steve_profiling/README.md`,
-"Beatnik's share of the step outside `ff_solve`"). Owned vertices are balanced
-(6,881–8,270 per rank at np 64), but the slowest rank's `p2p_total` is 0.729,
-0.702, 0.689 and 0.518 s per step at np 4, 16, 32 and 64 while the across-rank
-mean falls from 0.407 to 0.123 s. The other ranks wait for the slowest
-(Beatnik's `ff_rev_distribute`, 0.332 → 0.583 s per step), and strong scaling
-stops at np 32: steady s/step 4.306, 2.139, 1.445, 1.355, 1.385 at np 1, 4, 16,
-32, 64 (jobs `f3octk77hg9M`, `f3octkNNnHPD`, `f3ozRorDGgUo`, `f3ozTXmzX23h`).
+Canopy's own replay of the 483,074-vertex deforming-sheet trajectory
+(`examples/06_maintain_replay`, `dense/`, CT order 3, θ 0.3, ncrit 64,
+quantized root, three charge components) shows it: the slowest rank's
+`p2p_total` is 2.0× the across-rank mean at np 4 under `ExactTopology`
+(0.363 / 0.182 s, baseline job `f3pyUehLtCaK`) and 3.9× at np 16 under
+`AdmissibleTopology` (0.498 / 0.129 s, job `f3po4qi1KLiT`). The same
+trajectory comes from Beatnik's production rising-bubble problem, where the
+imbalance stops strong scaling at np 32 (slowest-rank `p2p_total` 0.729,
+0.702, 0.689, 0.518 s per step at np 4, 16, 32, 64 against a mean falling
+from 0.407 to 0.123 s; steady s/step 4.306, 2.139, 1.445, 1.355, 1.385 at np
+1, 4, 16, 32, 64; read-only reference
+`/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/reports/steve_profiling/README.md`,
+"Beatnik's share of the step outside `ff_solve`").
 
 **End state.**
 
@@ -42,16 +46,20 @@ stops at np 32: steady s/step 4.306, 2.139, 1.445, 1.355, 1.385 at np 1, 4, 16,
   partition with one adaptive repartition by work, every topology change
   repartitions by work, and `AdmissibleTopology`'s `RankImbalance` check
   measures the work imbalance instead of the particle-count imbalance.
-- Beatnik's example 02 selects it with `--br-fmm-partition-weight count|near-field`.
-- Twelve 200-step Beatnik profiling runs on the 483k bubble (np 4–64, both
-  weights, both maintenance policies) decide the verdict. On KEEP, Beatnik's
-  `FmmParams` default becomes `NearFieldWork` and the entry "Balance near-field
-  work, not vertex count, across ranks" leaves `../beatnik/Optimizations.md`.
-  On REJECT, the mode is removed from both repositories and the entry records
-  the measured result.
+- `maintain_replay --partition-weight count|near-field` selects it.
+- Replay runs of `dense/` at np 4–64 (both weights, both maintenance
+  policies) decide the verdict (T4).
+- `tasks/handover_near-field-balance.md` tells a Beatnik session what Beatnik
+  changes follow from the verdict, with the code spec and the evidence (T5).
 
 **Out of scope:**
 
+- Any edit, build, `spack install`, job or checkout in a Beatnik repository
+  or in Beatnik's spack environments (`~/spack_envs/tuolumne_beatnik`,
+  `~/spack_envs/tuolumne_beatnik_profiling`). Beatnik files are cited only as
+  read-only references, by absolute path under
+  `/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/`; Beatnik's side is
+  the hand-over note.
 - Exact work for leaves new to the tree (a second, ownership-free dual-tree
   traversal before partitioning). New leaves take a mean-based estimate
   (Approach, "Leaf work"). R2 says when to reopen this.
@@ -60,9 +68,8 @@ stops at np 32: steady s/step 4.306, 2.139, 1.445, 1.355, 1.385 at np 1, 4, 16,
 - Changing Canopy's own default (Deliberate deviations).
 - `redistribute()` and the Migrate paths: they move particles to the current
   owners and never repartition.
-- A `maintain_replay` or `scaling_breakdown` option for the weight. The
-  measurement is Beatnik's (T4j/T4), on the problem that shows the
-  imbalance.
+- A `scaling_breakdown` option for the weight, and the `opt_profile` suite:
+  the metric is defined on the opt-in mode, on the replay.
 
 ## Approach
 
@@ -105,7 +112,7 @@ are new to the tree (a split, a merge) have no list (−1).
 Leaves with $n_t = 0$ and internal cells keep constraint 0 = 0. The scaling is
 required: `idx_t` is 32-bit in the installed METIS (`IDXTYPEWIDTH 32`,
 `/usr/WS2/stewartj/spack/opt/spack/linux-zen4/metis-5.1.0-nfqdjf6meflfkblzggskkka4y23iezgo/include/metis.h:33`)
-and raw pair work on the 483k bubble is of order $10^{9}$–$10^{10}$. With
+and raw pair work on the 483k sheet is of order $10^{9}$–$10^{10}$. With
 $K = 2^{26}$ the global constraint-0 sum is at most $K$ plus one per leaf, far
 inside `INT32_MAX`, and a leaf with the mean work of a 20k-leaf tree weighs
 about 3,000, enough resolution for a 5 % tolerance. The sums are exact
@@ -151,7 +158,9 @@ rank throws while another waits in a collective. At np 1 the check is local
   `rebalance_imbalance_tolerance` are documented against the active weight.
   Without this, a work-balanced partition whose particle counts differ by more
   than `rebalance_imbalance_tolerance` (0.10) would trigger a `RankImbalance`
-  Rebalance on every `AdmissibleTopology` step.
+  Rebalance on every `AdmissibleTopology` step. The replay's `REPLAY ...
+  imbalance=` field prints this value, so under `near-field` it is the work
+  imbalance.
 
 ### Diagnostics
 
@@ -164,62 +173,175 @@ contributes its local constraint-0 weights to one `MPI_Allgatherv` laid out
 like the existing parts gather (`:671-679`). The `H2 SCRATCH` block
 (`:757-766`) is removed: it prints a leaf-count granularity bound for a
 finished investigation and would misdescribe a work-weighted partition.
+The line prints only while `Profiling::reporting_enabled()`; `maintain_replay`
+switches reporting off (`examples/06_maintain_replay/maintain_replay.cpp:627`),
+so replay runs carry no diag lines.
 
 ### Validation at scale
 
-Beatnik's steve-profiling pipeline is reused unchanged in interface:
-`../beatnik/scripts/tuolumne/sp_run.flux <args> <np> <out> <tag> <restart>`,
-the profiling env `~/spack_envs/tuolumne_beatnik_profiling` (clones
-`canopy/`, `beatnik/`; `spack install`, never cmake), the `split4` restart
-`/p/lustre5/stewartj/beatnik/rb/restart/split4/checkpoint_t00003p000000_step0002001.h5`
-(md5 in `rb/restart/MD5SUMS`), and `parse_profile.py --ranks`
-(`../beatnik/scripts/tuolumne/steve_profiling/`). Beatnik is rebuilt against
-the new Canopy by one profiling-env `spack install` (T3); the runs read the
-binary staged from that install.
+The measurement is `maintain_replay` on
+`/p/lustre5/stewartj/canopy/replay/deforming_sheet_483k/dense` (13 levels,
+2001–2013: `setup()` + `solve()` at 2001, then 12 `auto_maintain()` +
+`solve()` evaluations), built in the clone's profiling build
+(`build-tuolumne/`, `run_cmake_tuolumne.sh`: profiling level 2) and staged.
 
-Runs (T4j), 200 steps each, one job each, both arms on the one staged binary:
+**Arms.** Two weights (`--partition-weight count`, `--partition-weight near-field`)
+on each of:
 
-| Policy (args base) | np | Tags |
+| Policy | Replay args | np (nodes) |
 | --- | --- | --- |
-| exact (`profile_exact.args`) | 4, 16, 32, 64 | `ex_count_np<NN>`, `ex_near_np<NN>` |
-| admissible (`profile_admissible.args`) | 16, 64 | `adm_count_np<NN>`, `adm_near_np<NN>` |
+| `ex` | `--maintain-policy exact` | 4 (1), 16 (4), 32 (8), 64 (16) |
+| `adm` | `--maintain-policy admissible --complete-octants 1 --empty-leaf-pairs near-occupied` | 16 (4), 64 (16) |
 
-Each arm's args file is the base plus one line,
-`--br-fmm-partition-weight count` or `--br-fmm-partition-weight near-field`
-(committed as `profile_pw_{ex,adm}_{count,near}.args`). Nodes 1, 4, 8, 16 at
-4 ranks per node. Limits and queues follow `../beatnik/tasks/steve-profiling2.md`,
-"Runs": `pdebug` for np ≤ 16 at `-t 30m`, `pbatch` `-t 45m` for np 32 and 64
-(steve-profiling job walls 290.6–455.4 s for np 4–64).
+Every other option is the driver default. Each arm runs twice in its job,
+reps `a` and `b`, in the order rep → policy → weight, so drift during a job
+hits both weights. Launch tag: `<ex|adm>_<count|near>_np<NN>_<rep>`.
 
-**Verdict rule (T4).** Steady = samples 2–200; a figure is the median over
-samples of the across-rank statistic, as `plot_profile.phase_row` computes it.
+**Jobs.** One per node count, one APU per rank, 4 ranks per node. Every job
+script states its nodes, queue, time limit and bank (`unm`) as `# flux:`
+directive lines, and is submitted as `flux batch <script> <args>` with no
+scheduler option on the command line. T3 commits
+`scripts/tuolumne/near_field_balance/run_nfb_replay.flux` (1 node, `pdebug`,
+15 min) and writes one copy per row into `N/stage/jobs/`, named
+`run_nfb_replay.n<nodes>.<queue>-<t>m.flux`, differing from the committed
+script only in the `--nodes`, `-q` and `--time-limit` directive lines:
 
-- *Void* unless every `count` arm at np ≥ 16 shows the imbalance being
-  targeted: `p2p_total` max/mean ≥ 1.5. (steve-profiling measured
-  0.702/≈0.25, 0.689/≈0.17, 0.518/0.123.) A void verdict stops for the user.
-- **KEEP** when, under exact, `near` has a lower steady `step_wall_max_s` than
-  `count` at np 32 and at np 64, is no more than 2 % slower at np 4 and 16, and
-  its `p2p_total` max/mean is lower at every np ≥ 16; and under admissible its
-  fraction of Rebalance evaluations at np 64 is no more than `count`'s plus
-  0.05 (R3).
+| Job | Copy | Nodes | Queue | Limit | Launches | Expected run time |
+| --- | --- | --- | --- | --- | --- | --- |
+| np 4 | `run_nfb_replay.n1.pdebug-15m.flux` | 1 | `pdebug` | 15m | 4 (`ex`) | 4 min |
+| np 16 | `run_nfb_replay.n4.pdebug-20m.flux` | 4 | `pdebug` | 20m | 8 (`ex`, `adm`) | 8 min |
+| np 32 | `run_nfb_replay.n8.pbatch-20m.flux` | 8 | `pbatch` | 20m | 4 (`ex`) | 6 min |
+| np 64 | `run_nfb_replay.n16.pbatch-30m.flux` | 16 | `pbatch` | 30m | 8 (`ex`, `adm`) | 12–16 min |
+
+Run-time evidence: job `f3po4pck1zF1` ran six `dense/`/`sparse/` launches at
+np 1 and 4 in 2.7 min, and `f3po4qi1KLiT` one `dense/` launch at np 16 on 4
+nodes in 48 s (`tasks/cheap-maintain-progress-log.md`, `## T6`). No replay has
+run at np 32 or 64; up to 2 min per launch is assumed (every rank reads each
+11.6 MB level whole). Every job is expected to finish within 20 minutes, so
+T4 waits on them in-session; queue wait in `pbatch` is not part of the
+estimate.
+
+**Output root `N`** = `/p/lustre5/stewartj/Canopy/opt_near-field-balance/`:
+`stage/` (`bin/maintain_replay`, `COMMIT`, `DIRTY`, `build_config.txt`,
+`MD5`), `logs/` (flux job logs), `runs/<job>/<tag>.log` (one per launch),
+`results/` (`compare_weight.csv`, the printed table).
+
+**Figures (per launch).** From the replay's output:
+
+- $E$ = the median over the 12 evaluation levels of
+  `max_s(maintain, drv_call_wall)` + `max_s(solve, drv_call_wall)`, from the
+  per-level `CANOPY_TIMER` lines: the slowest rank's wall per evaluation.
+- $S$ = `max_s(setup, drv_call_wall)` at level 2001: setup, which under
+  `near-field` includes the work pass.
+- $E^{*} = E + S / 200$: setup amortized over 200 evaluations (a run calls
+  `setup()` once and evaluates for thousands of steps, so 200 is conservative).
+  Under `ex`, every evaluation repartitions inside `maintain`, so that cost is
+  already in $E$.
+- $P$ = `median_max_s / median_mean_s` of `REPLAY_MEDIAN ... state=solve key=p2p_total`;
+  likewise $P_{\text{inter}}$ (`p2p_inter_kernel`) and $P_{\text{ghost}}$
+  (`p2p_ghost_comm`).
+- $B$ = the number of `REPLAY` lines with `action=Rebalance`.
+
+An arm's figure is the mean over its reps; its spread $s$ is
+$|x_a - x_b| / \bar{x}$ for $E^{*}$ and for $P$.
+
+**Verdict rule (T4).**
+
+- *Void* unless every `count` arm at np ≥ 16 (`ex` 16, 32, 64; `adm` 16, 64)
+  has $P \ge 1.5$. A void verdict stops T4 for the user.
+- **KEEP** when all hold:
+  - `ex`: $E^{*}_{\text{near}} < E^{*}_{\text{count}}$ at np 32 and 64;
+    $E^{*}_{\text{near}} \le 1.02\,E^{*}_{\text{count}}$ at np 4 and 16;
+    $P_{\text{near}} < P_{\text{count}}$ at np 16, 32 and 64.
+  - `adm`: $E^{*}_{\text{near}} \le 1.02\,E^{*}_{\text{count}}$ and
+    $B_{\text{near}} \le B_{\text{count}} + 1$ (of 12) at np 16 and 64 (R3).
 - **REJECT** otherwise.
+
+**Noise rule.** Communication-dominated phases vary by up to 15 % between reps
+(`scripts/tuolumne/opt_profile/README.md`, "The acceptance rule"), and 12
+evaluations give a short median. A clause on $E^{*}$ or $P$ is *close* when
+the near/count ratio lies within $\max(0.05, s_{\text{count}}, s_{\text{near}})$
+of the clause's threshold (1.00 or 1.02). Before any verdict, every job with a
+close clause is submitted once more (reps `c`, `d`), and that np is judged on
+the mean of all four reps; that judgement is final. $B$ takes the larger of
+the reps' counts and has no noise rule.
+
+**Comparison script.** `scripts/tuolumne/near_field_balance/compare_weight.py`
+(T3) computes every figure and clause above. `opt_profile.py compare` does
+not fit: it reads only `REPLAY_MEDIAN`, so it cannot form per-evaluation sums,
+setup or max/mean ratios. `compare_weight.py` imports its `KV` pattern and
+`parse_replay` (`scripts/tuolumne/opt_profile/opt_profile.py:47`, `:69-78`)
+through `sys.path` rather than copying them.
+
+### Hand-over note
+
+T5 writes `tasks/handover_near-field-balance.md` in the clone. Its reader is a
+session working in Beatnik that has not read this design. Before writing,
+T5 re-reads each named Beatnik file (read-only) and records Beatnik's
+`git rev-parse HEAD` in the note, so every line number names that commit.
+Anchors in this section were read at Beatnik `035c18a`. Required content,
+in this order:
+
+1. **Header.** What the note is (the Beatnik changes that follow from Canopy's
+   near-field-balance work), the verdict (KEEP, REJECT or VOID), the Canopy
+   branch `opt/near-field-balance` in the clone, the SHAs of every `[NFB-T*]`
+   commit (the `[NFB-T1]` and `[NFB-T2]` ones carry the API Beatnik uses) and
+   of the note's own commit, and the Beatnik HEAD the anchors were read at.
+   The user merges the branch into `develop`.
+   On KEEP: "Apply only when Beatnik's Canopy dependency contains `<last [NFB-T2] SHA>`
+   (`git merge-base --is-ancestor <sha> HEAD` in that Canopy checkout)."
+2. **Canopy API.** `enum class Canopy::PartitionWeight { ParticleCount, NearFieldWork }`
+   (`src/Canopy_TreePartitioner.hpp`); `FmmConfig::partition_weight`, default
+   `ParticleCount`; under `NearFieldWork` setup adds one work repartition and
+   `AdmissibleTopology`'s `RankImbalance` uses the work imbalance. Three
+   sentences at most.
+3. **Evidence.** T4's comparison table ($E^{*}$, $S$, $P$, $B$ per policy, np
+   and weight), the verdict with the deciding clauses, the job IDs, the staged
+   `COMMIT`, and the path `N/results/compare_weight.csv`.
+4. **One section per Beatnik change**, each with: target file (absolute path),
+   anchor and line numbers, the exact edit, and the evidence that motivates it
+   (a pointer to item 3). Sections B1–B8 apply on KEEP. On REJECT and VOID,
+   B1–B7 appear as one line each, "not applied: <reason>", and only B8 has an
+   edit.
+5. **Verification.** How Beatnik checks the change, by its own rules in
+   `CLAUDE.md` and `systems/tuolumne/claude.md` of the Beatnik repository.
+
+Paths below are relative to `/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/`;
+the note spells them absolute.
+
+| § | File, anchor | Edit (KEEP) |
+| --- | --- | --- |
+| B1 | `src/Beatnik_Types.hpp`, after `enum class FmmEmptyLeafPairs` (`:212-224`) | `enum class FmmPartitionWeight { ParticleCount, NearFieldWork };`, documented as mirroring `Canopy::PartitionWeight` (`Canopy_TreePartitioner.hpp`) enumerator for enumerator, held by `FmmParams::partition_weight` and set by `--br-fmm-partition-weight`. One `///` line per enumerator: particle count (Canopy's default); P2P pair work of the leaf. |
+| B2 | `src/Beatnik_Params.hpp`, after `FmmEmptyLeafPairs empty_leaf_pairs` (`:490`) | `FmmPartitionWeight partition_weight = FmmPartitionWeight::NearFieldWork;` with a comment: reaches `FmmConfig::partition_weight`; default `NearFieldWork`, where Canopy's default is `ParticleCount`, by the verdict in this note; example 02 sets it with `--br-fmm-partition-weight count\|near-field`. |
+| B3 | `src/Beatnik_FarFieldInterface.hpp`, `buildConfig`, after the `empty_leaf_pairs` switch (`:1191-1199`) | `switch ( _params.partition_weight )` mapping each enumerator to `Canopy::PartitionWeight`, no `default:` label (so `-Wswitch` catches a new enumerator). |
+| B4 | `examples/02_adaptive_mesh_bubble/InputFile.hpp`: option table after `t["br-fmm-empty-leaf-pairs"]` (`:558-566`); help text after the `--br-fmm-empty-leaf-pairs` lines (`:1183-1186`); knob comment (`:494-504`) | Option `br-fmm-partition-weight`, `parseEnumValue<FmmPartitionWeight>` over `{ "count", ParticleCount }, { "near-field", NearFieldWork }`. Help: `  --br-fmm-partition-weight {count,near-field}` / `ParMETIS leaf weight: particle count` / `or near-field pair work (near-field)`, aligned like its neighbours. Knob comment: five FMM-only knobs have an option, naming `partition_weight`; the partitioner tolerances keep none. |
+| B5 | `examples/02_adaptive_mesh_bubble/profile_bubble.cpp`: `### BEATNIK_PROFILE config` printf (`:316-335`), grammar comment (`:53`), `--help` grammar (`:236`) | `partition_weight=<count\|near_field>` after `empty_leaf_pairs=` in all three. |
+| B6 | `scripts/tuolumne/steve_profiling/parse_profile.py`, `CONFIG_FIELDS` (`:77-78`) | Add `"partition_weight"` (older runs read `unrecorded`). |
+| B7 | `README.md`: config grammar (`:370`); FMM-tunables sentence (`:452-456`); option table after the `--br-fmm-empty-leaf-pairs` row (`:470`); "have a CLI option" sentence (`:497`); `FmmParams` table after the `empty_leaf_pairs` row (`:512`) | Grammar gains `partition_weight=<count\|near_field>`. Both sentences name `--br-fmm-partition-weight` / `partition_weight`. Option row: `` \| `--br-fmm-partition-weight` \| `partition_weight` \| `near-field` \| **No Python counterpart.** ParMETIS constraint-0 weight of a leaf: `count` (particle count, `ParticleCount`) or `near-field` (its P2P pair work, `NearFieldWork`). Any other value is rejected at parse time, naming the option. \| ``. `FmmParams` row: `` \| `partition_weight` \| `NearFieldWork` \| `partition_weight` (`ParticleCount`) \| Leaf weight of Canopy's partition; `NearFieldWork` balances P2P pair work across ranks. Example 02 sets it with `--br-fmm-partition-weight count\|near-field`. \| ``. |
+| B8 | `Optimizations.md`, entry "Balance near-field work, not vertex count, across ranks" (`:65-78`) | KEEP: delete the entry. REJECT: append two sentences: the replay's np 32 and 64 `ex` $E^{*}$ and $P$ for both weights, the verdict and failing clause, the Canopy job IDs, and the reason when R4 applies. VOID: append one sentence giving the `count` arms' $P$ at np ≥ 16 and that the Canopy mode was not adopted. The note gives the exact sentences. |
+| B9 | Beatnik's Canopy dependency (KEEP only) | Move it to a Canopy commit that contains the last `[NFB-T2]` SHA, by Beatnik's own procedure (`systems/tuolumne/claude.md`). |
+
+**Verification section (KEEP).** Build by Beatnik's rules; the build log shows
+no `-Wswitch` warning; `scripts/tuolumne/t4_fmm_vs_direct.flux` passes at
+ranks 1–6 (default `FmmParams`, so `NearFieldWork` at np 2–6); a short
+`profile_bubble` launch with `--br-fmm-partition-weight bogus` fails at parse,
+naming the option and the value, and one with `count` prints
+`partition_weight=count` in its `config` record. Optional: Beatnik's own
+profiling of the 483k bubble with both weights confirms the step-level gain
+(`ff_rev_distribute`). REJECT/VOID: B8's text is present.
 
 ### Build budget
 
-Compiling is the bottleneck. Canopy is header-only, so every test target
-recompiles the whole library; a Beatnik build with `+canopy` takes 10–17 min
-of wall (`../beatnik/tasks/steve-profiling2.md`, T1 "Met."). Each task builds
-the minimum that verifies it.
+Compiling is the bottleneck. Canopy is header-only, so every target
+recompiles the whole library. Each task builds the minimum that verifies it.
 
 | Task | Builds | Runs |
 | --- | --- | --- |
 | T1 | `Canopy_Test_CommunicationPlan_MPI_SERIAL Canopy_Test_TreePartitioner_MPI_SERIAL` (2) | both stems, SERIAL np 1–6 |
 | T2 | `Canopy_Test_MultiSolve_MPI_SERIAL Canopy_Test_MultiSolve_MPI_HIP` (2) | MultiSolve, SERIAL np 1–6 and HIP np 1–4 |
-| T3 | one profiling-env `spack install` (Canopy + Beatnik) | three short smoke jobs |
-| T4j | none (stage copy of T3's install) | twelve submitted jobs |
-| T4 | none | none (analysis on the login node) |
-| T5 KEEP | one dev-env `spack install` | `t4_fmm_vs_direct.flux` at ranks 1–6 |
-| T5 REJECT | none | none |
+| T3 | `maintain_replay` (1) | one smoke job (1 node, three launches at np 4) |
+| T4 | none (stages T3's binary) | four replay jobs (Validation at scale), plus repeats under the noise rule |
+| T5 | none | none |
 
 Rules (Conventions repeats them as checkable rows):
 
@@ -238,37 +360,37 @@ Rules (Conventions repeats them as checkable rows):
   `Known_issues.md`, records the failure and stops for the user.
 - **Reviews do not recompile when the code has not changed.** A reviewing
   session runs `git diff <last implementing commit>..HEAD -- src tests examples CMakeLists.txt cmake`
-  in the Canopy clone (and, for T3 and T5, `-- src examples tests CMakeLists.txt`
-  in the Beatnik checkout). When both are empty it reuses the implementing
-  session's binaries and job outputs, named on the log's `**Commits:**` and
-  `**Jobs:**` lines, and recompiles nothing. It rebuilds only when a diff is
-  non-empty, and then only that task's targets.
+  in the clone. When it is empty it reuses the implementing session's
+  binaries and job outputs, named on the log's `**Commits:**` and `**Jobs:**`
+  lines, and recompiles nothing. It rebuilds only when the diff is non-empty,
+  and then only that task's targets.
 
 ### Conventions
 
 | Convention | Why | Check |
 | --- | --- | --- |
-| Work in the clone `/g/g20/stewartj/research-bridges/canopy-dev/Canopy-near-field-balance`, branch `opt/near-field-balance` off `origin/develop`, build directory `build-tuolumne/` configured by `run_cmake_tuolumne.sh`. `/g/g20/stewartj/spack_envs/tuolumne_beatnik/canopy` is the dev env's Canopy clone and is not used for this work. | Switching the dev clone's branch changes every dev Beatnik build. | `git -C <clone> branch --show-current` |
-| Builds: one `make -j 32` per build naming exactly the task's Build budget targets; never a bare `make`, never a Beatnik `cmake`/`make` (Beatnik builds only by `spack install`). | Build time; `CLAUDE.md` "Builds"; Beatnik's build mode is `spack`. | the `make`/`spack install` lines in the log section |
-| A reviewing session recompiles nothing when `git diff <impl commit>..HEAD -- src tests examples CMakeLists.txt cmake` (Canopy) and `-- src examples tests CMakeLists.txt` (Beatnik) are empty; it reuses the binaries and job outputs on the log's `**Commits:**`/`**Jobs:**` lines. | Compiling is the bottleneck; an unchanged tree rebuilds identical binaries. | the review section quotes both diffs' output |
+| Work in the clone `/g/g20/stewartj/research-bridges/canopy-dev/Canopy-near-field-balance`, branch `opt/near-field-balance` off `origin/develop`, build directory `build-tuolumne/` configured by `run_cmake_tuolumne.sh`, spack env `~/spack_envs/tuolumne_trilinos` (`systems/tuolumne/claude.md` §1). | Keeps the main checkout's build untouched. | `git -C <clone> branch --show-current` |
+| Nothing touches Beatnik: no edit, commit, checkout, build, `spack install` or job in a Beatnik repository or in `~/spack_envs/tuolumne_beatnik*`. Beatnik files are read only, cited by absolute path; Beatnik's side is the hand-over note. | Beatnik's environments and clones belong to other work. | `grep -n tuolumne_beatnik` over the diff and job scripts finds only read-only citations; T5 quotes the Beatnik checkout's `git status --porcelain` before and after |
+| Builds: one `make -j 32` per build naming exactly the task's Build budget targets; never a bare `make`. | Build time; `CLAUDE.md` "Builds". | the `make` lines in the log section |
+| A reviewing session recompiles nothing when `git diff <impl commit>..HEAD -- src tests examples CMakeLists.txt cmake` is empty; it reuses the binaries and job outputs on the log's `**Commits:**`/`**Jobs:**` lines. | Compiling is the bottleneck; an unchanged tree rebuilds identical binaries. | the review section quotes the diff's output |
 | Tests through `scripts/tuolumne/run_ctest_near_field_balance.flux <tag> '<StemA\|StemB>' <serial\|both>`: anchored regexes `^Canopy_Test_(<stems>)_MPI_SERIAL_np_[1-6]$`, and with `both` also `^Canopy_Test_(<stems>)_MPI_HIP_np_[1-4]$` under the HIP environment of `systems/tuolumne/claude.md` §4. | `CLAUDE.md` "Tests"; flux refuses HIP np 5–6. | the script's provenance block in the job log |
 | `ParticleCount` is bit-for-bit the current partition: the two-argument `partition_cells` and three-argument `repartition` produce the same owner map as before (the `owner_map_hash` in the diag line). | Canopy's default and every existing caller must not change. | T1's existing `TreePartitioner` tests pass; `git diff` of the graph/ParMETIS section shows only the `vwgt[l * ncon]` line and the size-check flag |
 | One implementation: both `partition_cells` overloads and both `repartition` overloads call private `_partition_cells(cells, adaptive, const std::vector<std::int64_t>*)`. No `…WithWork`/`…Weighted` names. | Overload, do not near-duplicate. | `grep -nE 'partition_cells_?[A-Z]\|WithWork\|Weighted' src/` empty |
 | `PartitionWeight` is an `enum class`; no `bool` selects the weight. | Type tags over bare flags. | by reading |
 | `leaf_work` is `std::vector<std::int64_t>` indexed like `TreeBuilder::cells()`, `r_t` for listed leaves, −1 otherwise; documented on `p2p_leaf_work` and on the overloads with its unit (particle pairs per evaluation, unscaled). | Units and conventions on declarations. | by reading |
 | Constraint-0 weights are scaled to `K = 2^26` with `std::llround`, floor 1 for an occupied leaf; raw sums are `long long`/`std::int64_t`; no raw `r_t` reaches `idx_t`. | `idx_t` is 32-bit. | `grep -n 'idx_t' ` in the diff shows no assignment from an unscaled work value |
-| Fail loudly: `p2p_leaf_work` on an invalid plan throws `std::logic_error`; a `leaf_work` of the wrong size throws `std::invalid_argument` on every rank after the shared `MPI_Allreduce`. | A lenient path gives a plausible wrong partition. | T1's failure-direction tests |
+| Fail loudly: `p2p_leaf_work` on an invalid plan throws `std::logic_error`; a `leaf_work` of the wrong size throws `std::invalid_argument` on every rank after the shared `MPI_Allreduce`; `maintain_replay --partition-weight <other>` prints `maintain_replay: --partition-weight: unknown value '<v>' (count\|near-field)` on rank 0's stderr and exits 1 before `REPLAY_CONFIG`. | A lenient path gives a plausible wrong partition or a mislabelled run. | T1's failure-direction tests; T3's bogus launch |
 | Every rank calls every collective in the same order: the two weight `MPI_Allreduce`s run on every rank whenever `leaf_work` is given at np > 1, before the `MPI_Comm_split`; the diag `MPI_Allgatherv` runs on every rank under the compile-time `CANOPY_ENABLE_PROFILING` guard, outside the `_rank == 0` branch; `_rank_imbalance`'s `MPI_Allgather` runs on every rank. No collective sits behind a rank-dependent branch or a throw only some ranks reach. | Deadlocks appear only at rank counts the tests may not use. | by reading; T1/T2 pass at np 1–6 |
 | Library code takes `_comm`; no `MPI_COMM_WORLD` in `src/`. No `#ifdef KOKKOS_ENABLE_*` in `src/`. | Toolchain rules. | `git diff origin/develop -- src \| grep -nE 'MPI_COMM_WORLD\|KOKKOS_ENABLE_'` empty |
 | No Kokkos kernel or View is added by T1. T2 adds none either: it reorders existing calls. Any View touched keeps its label and memory space; host reads of device data follow a fence (the existing `Kokkos::fence( "_finish_topology_change: pre-setup" )` pattern). | No allocation in hot paths; fence before the host reads. | `git diff origin/develop -- src \| grep -n 'View<\|parallel_'` empty |
 | New tests are added to existing stems (`tests/tstCommunicationPlan.hpp`, `tests/tstMultiSolve.hpp`) and so carry their labels (`unit`, `regression`) and run at every rank in `Canopy_TEST_MPI_RANKS`; no new stem, no CMake change. | Registration at the right ranks and tier; no extra targets. | `git diff origin/develop -- tests/CMakeLists.txt` empty |
 | New code is warning-free: the build log has no warning naming a changed file, other than HIP `-Wpass-failed` occupancy notes already present. | Project warning flags. | `grep -n warning` on the build log |
-| Comments describe the code as it is; units, sign and ownership on new declarations; math in markdown files as `$...$`; no clang-format, in either repository. | `CLAUDE.md` (both repositories). | `git diff \| grep -niE 'previously\|used to\|no longer\|the old\|\\\\f\$'` empty |
-| `README.md` gains the `partition_weight` row and the rewritten `rebalance_imbalance_tolerance` row in T2; `docs/design.md` "Load Balancing", "The graph", Weights bullet, in T1. Beatnik's `README.md` changes in T3 (option and `FmmParams` rows, `config` grammar) and T5. | README sync rules of both repositories. | `git diff -- README.md docs/design.md` in each task's commits |
-| Beatnik files carry the BSD-3-Clause header with `SPDX-License-Identifier: BSD-3-Clause`; new Beatnik args files copy the header of `profile_exact.args`. | Beatnik `CLAUDE.md`. | `grep -L SPDX` over new files empty |
-| Jobs run from a staged copy: `/p/lustre5/stewartj/beatnik/nfb/stage/` holds `bin/profile_bubble`, `COMMIT` (both repositories' HEADs, the profiling clones' HEADs, `spack find -lv beatnik canopy`, the prefix, the md5s) and the args files; scripts read only from there. | Hours pass between submission and start. | `md5sum` of the staged binary against `COMMIT` |
-| Never `spack install` into the profiling env while any job that reads it (this design's, or steve-profiling2's) is queued or running. | A reinstall under a live job SIGBUS-kills it (Beatnik `CLAUDE.md`). | `flux jobs -a` output quoted in the log before each install |
-| Commits: Canopy commits prefixed `[NFB-T<n>]`, Beatnik commits `feat(fmm): … (near-field-balance T<n>)` or `docs(...)`; design-doc and log edits in their own `docs(tasks)` commits. | T5's revert path reverts by prefix. | `git log --oneline origin/develop..HEAD` |
+| Comments describe the code as it is; units, sign and ownership on new declarations; math in markdown files as `$...$`; no clang-format. | `CLAUDE.md`. | `git diff \| grep -niE 'previously\|used to\|no longer\|the old\|\\\\f\$'` empty |
+| `README.md` gains the `partition_weight` row and the rewritten `rebalance_imbalance_tolerance` row in T2, and the `--partition-weight` argument and its `REPLAY_CONFIG` field in T3; `docs/design.md` "Load Balancing", "The graph", Weights bullet, in T1. | `CLAUDE.md` README sync rule. | `git diff -- README.md docs/design.md` in each task's commits |
+| New scripts under `scripts/tuolumne/near_field_balance/` carry the BSD-3-Clause header with `SPDX-License-Identifier: BSD-3-Clause`, as `opt_profile.py` does. | Repository licensing. | `grep -L SPDX scripts/tuolumne/near_field_balance/*` empty |
+| Jobs that T4 measures run from `N/stage/`: `bin/maintain_replay`, `COMMIT` (`git rev-parse HEAD` at staging), `DIRTY` (`git status --porcelain -- src examples`, empty), `build_config.txt`, `MD5`. The job script echoes those files, never `git rev-parse HEAD` at run time. | Builds may change between submission and start. | `md5sum` of the staged binary against `MD5`; the job log's provenance block |
+| A launch is judged by its `REPLAY_DONE` line, not its exit code. | Multi-node launches segfault at exit after finishing (`Known_issues.md`). | the script's `### launch ... done=` lines |
+| Commits prefixed `[NFB-T<n>]`; design-doc and log edits in their own `docs(tasks)` commits. | T5's revert path reverts by prefix. | `git log --oneline origin/develop..HEAD` |
 
 ### Deliberate deviations
 
@@ -276,8 +398,8 @@ Rules (Conventions repeats them as checkable rows):
   change the ownership, and with it the reduction order and internal-artifact
   hashes, of every Solver-based test at np > 1 (`LaplaceSolve`, `SingleSolve`,
   `CartesianTaylorSolve`, `FarFieldContract`, `DownwardSweep`, `MultiSolve`),
-  and so require their full SERIAL and HIP gate. Beatnik is the consumer that
-  measured the benefit, so T5 flips Beatnik's `FmmParams` default instead.
+  and so require their full SERIAL and HIP gate. The hand-over note proposes
+  the `NearFieldWork` default for Beatnik's `FmmParams` instead.
 - **`_full_setup` repartitions a second time under `NearFieldWork`.** Its
   comment (`src/Canopy_Solver.hpp:1000-1004`) explains why it does not
   re-partition: a second partition can trigger a second large migration. Under
@@ -287,10 +409,13 @@ Rules (Conventions repeats them as checkable rows):
   topology change. T2 rewrites that comment to name the exception.
 - **New leaves get an estimate, not their exact work.** Exact work for a new
   leaf needs a dual-tree traversal of the new tree before ownership exists,
-  about the cost of the traversal inside `comm_plan_build` (1.45 s of the
-  1.96 s np 1 maintain on the bubble). Leaves that survive a topology change
-  get exact lists, and `fallback_leaves` in the diag line measures how many do
-  not (R2).
+  about the cost of the traversal inside `comm_plan_build`. Leaves that survive
+  a topology change get exact lists; on the replay under `ex`, 66–121 of
+  about 18,900 leaves change key per evaluation (R2).
+- **`--partition-weight` names its bad value.** The other enum options of
+  `maintain_replay` set `bad` and print only the usage (`:514-535`); this one
+  also prints the line in Conventions, so T3's failure direction is
+  attributable to the option.
 
 ## Current state
 
@@ -318,18 +443,30 @@ Rules (Conventions repeats them as checkable rows):
   (`:299-300`, `:860`) and the `RankImbalance` decision (`:900-909`).
 - `FmmConfig` (`src/Canopy_Solver.hpp:73-207`) has no weight selector;
   `docs/design.md:43-49` describes constraint 0 as particle work.
-- Beatnik: `FarFieldSolver::buildConfig` (`../beatnik/src/Beatnik_FarFieldInterface.hpp:1160-1201`)
-  copies `FmmParams` into `FmmConfig`; Canopy enums are mirrored in
-  `../beatnik/src/Beatnik_Types.hpp:195-224`; options are parsed in
-  `../beatnik/examples/02_adaptive_mesh_bubble/InputFile.hpp:494-568` with
-  help text at `:1178-1186`; `profile_bubble`'s `config` record is at
-  `../beatnik/examples/02_adaptive_mesh_bubble/profile_bubble.cpp:316-335`;
-  `parse_profile.py` carries config fields named in `CONFIG_FIELDS`
-  (`../beatnik/scripts/tuolumne/steve_profiling/parse_profile.py:76-78`).
-- The profiling env's clones are at Canopy `d6df8a2` and steve-profiling2's
-  Beatnik commit; its staged binaries for steve-profiling2 live in
-  `/p/lustre5/stewartj/beatnik/sp2/stage/`, so reinstalling the env does not
-  change steve-profiling2's runs.
+- `maintain_replay` (`examples/06_maintain_replay/maintain_replay.cpp`, built
+  only in a profiling build) parses options with `getopt_long`: the option
+  enum (`:447-468`), `long_opts` (`:469-496`), the switch (`:499-562`); an
+  unknown enum value sets `bad`, which prints the usage (`:384-419`) and
+  returns 1 (`:563-569`). `REPLAY_CONFIG` is printed at `:594-623`. `measure`
+  (`:216-266`) prints per call a `CANOPY_TIMER <ctx> key=<k> min_s max_s mean_s`
+  line for every timer key plus `drv_call_wall` (fenced wall of the call);
+  `<ctx>` is `run=<label> np=<n> state=<setup|solve|maintain> level=<l>`.
+  `print_medians` (`:271-297`) prints `REPLAY_MEDIAN ... n=12 median_mean_s median_max_s`
+  per state and key at the end, then `REPLAY_DONE`. P2P keys are `p2p_total`,
+  `p2p_ghost_comm`, `p2p_intra_kernel`, `p2p_inter_kernel`
+  (`src/Canopy_Profiling.hpp:172-175`); maintain keys include `repartition`,
+  `rebalance_total`, `comm_plan_build`, `partition` (`:98-187`).
+- Replay measurements on `dense/` (`count`-equivalent, today's code):
+  - `ex` np 4 (`/p/lustre5/stewartj/Canopy/opt_baseline/runs/rep_exact_np04.log`,
+    job `f3pyUehLtCaK`): maintain `drv_call_wall` max 0.303 s, solve 0.586 s,
+    setup 0.572 s; `p2p_total` 0.363 / 0.182; 12 × `Rebalance`/`KeysChanged`,
+    `keys_changed` 66–121, `leaves` ≈ 18,900, `imbalance` ≈ 0.02.
+  - `adm` np 4 (`rep_adm_np04.log`, same job): `p2p_total` 0.475 / 0.245.
+  - `adm` np 16 (`build-tuolumne/maintain_replay/replay_t6_L7_dense_np16.f3po4qi1KLiT.log`
+    in the main checkout): solve `drv_call_wall` 0.687 max / 0.315 mean,
+    maintain 0.070 s, setup 0.748 s; `p2p_total` 0.498 / 0.129; 12 × Migrate.
+- `scripts/tuolumne/opt_profile/opt_profile.py` parses `REPLAY_MEDIAN` lines
+  only (`parse_replay`, `:69-78`) and sums `median_max_s` per state.
 - Known issues that will show up: multi-node launches can segfault at exit
   after their done marker (`Known_issues.md`); HIP solves are not
   bit-reproducible run to run, so bitwise comparisons are SERIAL only.
@@ -349,13 +486,11 @@ entries change a later task's plan.
 > **A review does not recompile when the code is unchanged.** Before building
 > anything, the reviewing session runs
 > `git diff <last commit on the task's **Commits:** line>..HEAD -- src tests examples CMakeLists.txt cmake`
-> in the Canopy clone, and for T3 and T5 also
-> `git diff <commit>..HEAD -- src examples tests CMakeLists.txt` in the Beatnik
-> checkout. When the diffs are empty it reruns nothing that needs a build: it
+> in the clone. When the diff is empty it reruns nothing that needs a build: it
 > reuses the implementing session's binaries and job outputs, which the log's
 > `**Commits:**` and `**Jobs:**` lines name, and judges the exit criterion from
 > them (rerunning a test binary that already exists is allowed). It recompiles
-> only when a diff is non-empty, and then only the task's Build budget targets.
+> only when the diff is non-empty, and then only the task's Build budget targets.
 
 ## Task sequence
 
@@ -367,11 +502,12 @@ Shared definitions:
   from the clone; job log `build-tuolumne/canopy-ctest-nfb.<jobid>.log`, each
   `LastTest.log` copied to `build-tuolumne/ctest-nfb-<tag>-{serial,hip}.<jobid>.LastTest.log`.
   "Gate passes" means every `rc` it prints is 0.
-- **`N`** = `/p/lustre5/stewartj/beatnik/nfb`: `stage/` (bin, `COMMIT`, args,
-  `jobs/`), `logs/`, `smoke/`, `runs/<tag>/`, `results/<arm>/`.
-- **Beatnik** = `/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik` (spack
-  mode); **profiling env** = `~/spack_envs/tuolumne_beatnik_profiling`, clones
-  `canopy/` and `beatnik/` inside it.
+- **`N`** = `/p/lustre5/stewartj/Canopy/opt_near-field-balance/` (Validation
+  at scale).
+- **Replay job** `flux batch N/stage/jobs/run_nfb_replay.n<nodes>.<queue>-<t>m.flux <stage> <run_dir> <np> <policies> <weights> <reps>`
+  (T3 defines the script and writes the copies; the copy's directives carry
+  nodes, queue, limit and bank, and nothing scheduler-related goes on the
+  command line).
 
 ### T1 — Per-leaf P2P work and the work-weighted partition — **NOT STARTED**
 
@@ -379,8 +515,8 @@ Shared definitions:
 
 **Fill in:**
 
-- Clone and `build-tuolumne/` (first task creates them; spack environment per
-  `systems/tuolumne/claude.md` §1).
+- `build-tuolumne/` in the clone, which exists on `opt/near-field-balance`
+  off `develop` (spack environment per `systems/tuolumne/claude.md` §1).
 - `scripts/tuolumne/run_ctest_near_field_balance.flux`: copied from
   `scripts/tuolumne/run_ctest_optimizations1.flux`; `CANOPY_SRC` = the clone,
   `--output` and log names `nfb`; third argument `serial|both` (`serial` skips
@@ -413,8 +549,7 @@ fixture guards), `:46-75` (clustered fixture);
 
 **Do:**
 
-1. `git clone` the repository to the clone path; `git switch -c opt/near-field-balance origin/develop`;
-   configure `build-tuolumne/` with `run_cmake_tuolumne.sh`. Commit the Gate
+1. In the clone, configure `build-tuolumne/` with `run_cmake_tuolumne.sh`. Commit the Gate
    script (`[NFB-T1] docs: ctest runner`).
 2. Implement `p2p_leaf_work` and the weights. Commit `[NFB-T1]`.
 3. Tests, in `tstCommunicationPlan.hpp`:
@@ -514,228 +649,240 @@ failure-direction assertion passing at np 2–6. `git diff <T1 last commit>..HEA
 is empty (otherwise T1's Gate is rerun on the two SERIAL targets and the log
 says why). No warning names a changed file.
 
-### T3 — Beatnik option, profiling-env build, smoke — **NOT STARTED**
+### T3 — Replay option, job script, comparison script, smoke — **NOT STARTED**
 
 **Depends on:** T2.
 
-**Fill in (Beatnik):**
+**Fill in:**
 
-- `src/Beatnik_Types.hpp`: `enum class FmmPartitionWeight { ParticleCount, NearFieldWork }`
-  after `FmmEmptyLeafPairs` (`:212-224`), documented as mirroring
-  `Canopy::PartitionWeight`.
-- `src/Beatnik_Params.hpp`: `FmmPartitionWeight partition_weight = FmmPartitionWeight::ParticleCount;`
-  after `empty_leaf_pairs` (`:490`), its comment naming the `FmmConfig`
-  member, the default and the option.
-- `src/Beatnik_FarFieldInterface.hpp`: a `switch` in `buildConfig` after the
-  `empty_leaf_pairs` one (`:1191-1199`), no `default:` label.
-- `examples/02_adaptive_mesh_bubble/InputFile.hpp`: option
-  `br-fmm-partition-weight` (`count` → `ParticleCount`, `near-field` →
-  `NearFieldWork`, via `parseEnumValue`) after `br-fmm-empty-leaf-pairs`
-  (`:558-566`); the help lines after `:1186`; the knob-count comment
-  (`:494-504`) rewritten to five options.
-- `examples/02_adaptive_mesh_bubble/profile_bubble.cpp`: `partition_weight=<count|near_field>`
-  after `empty_leaf_pairs=` in the `config` record (`:316-335`), its grammar
-  comment (`:50-53`) and `--help` grammar (`:235`).
-- `scripts/tuolumne/steve_profiling/parse_profile.py`: `"partition_weight"` in
-  `CONFIG_FIELDS` (`:77-78`).
-- `scripts/tuolumne/steve_profiling/profile_pw_{ex,adm}_{count,near}.args`:
-  `profile_exact.args` or `profile_admissible.args` plus one
-  `--br-fmm-partition-weight` line, with a header comment naming this design.
-- `README.md`: a row in the FMM option table (`:468` region), the sentence
-  counting the options (`:453`), a `FmmParams` row (`:510` region), and the
-  `config` grammar (`:370`).
+- `examples/06_maintain_replay/maintain_replay.cpp`: `OPT_PARTITION_WEIGHT`
+  after `OPT_EMPTY_PAIRS` in the option enum (`:447-468`); `{ "partition-weight", required_argument, … }`
+  after `"empty-leaf-pairs"` (`:482`); its `case`: `count` →
+  `PartitionWeight::ParticleCount`, `near-field` → `NearFieldWork`, any other
+  value prints the Conventions line on rank 0's stderr and sets `bad`;
+  `partition_weight=count|near-field` after `empty_leaf_pairs=` in
+  `REPLAY_CONFIG` (`:594-623`); a usage line after `--empty-leaf-pairs`
+  (`:401-402`).
+- `README.md`: `[--partition-weight count|near-field (count)]` in the
+  `maintain_replay` synopsis after `--empty-leaf-pairs` (`:401`), and one
+  sentence after `:410` saying what it selects; a sentence naming
+  `scripts/tuolumne/near_field_balance/` after the job-script list (`:425-427`).
+- `scripts/tuolumne/near_field_balance/stage_nfb.sh <build_dir> <stage_dir>`:
+  copies `examples/06_maintain_replay/maintain_replay` into `<stage>/bin/`
+  and writes `COMMIT`, `DIRTY`, `build_config.txt` and `MD5`, as
+  `scripts/tuolumne/opt_profile/stage_opt_profile.sh` does for its three
+  drivers.
+- `scripts/tuolumne/near_field_balance/run_nfb_replay.flux <stage> <run_dir> <np> <policies> <weights> <reps>`:
+  `# flux:` directives `--job-name=canopy-nfb-replay`, `--nodes=1`,
+  `--exclusive`, `--time-limit=15m`, `-q pdebug`, `--bank=unm`,
+  `--output=/p/lustre5/stewartj/Canopy/opt_near-field-balance/logs/{{name}}.{{jobid}}.log`.
+  The `--nodes` it launches on come from `<np>`, so each size runs from a
+  copy whose directives match (Approach, "Validation at scale"). Environment and exports as
+  `scripts/tuolumne/run_maintain_replay_t6_np16.flux`; provenance echoes the
+  stage's `COMMIT`, `DIRTY`, `build_config.txt` and the binary's md5 against
+  `MD5`. `<policies>`, `<weights>` and `<reps>` are comma lists (`ex,adm`;
+  `count,near-field`; `a,b`). For each rep, policy and weight, in that
+  nesting, one launch: `flux run --ntasks=<np> --nodes=<np/4, min 1> --exclusive --gpus-per-task=1 --cores-per-task=8 --setopt=mpibind=verbose:1 <stage>/bin/maintain_replay <policy args> --partition-weight <w> --label <tag> /p/lustre5/stewartj/canopy/replay/deforming_sheet_483k/dense`
+  with stdout and stderr to `<run_dir>/<tag>.log` (weight `near-field` tags as `near`; any other
+  weight tags as itself). After each, `### launch <tag> rc=<rc> done=<0|1>`
+  (`done` = the log has `REPLAY_DONE`); last line `### nfb status=<0|1>`
+  (0 when every launch has `done=1`).
+- `N/stage/jobs/`: the four copies of `run_nfb_replay.flux` in the Jobs
+  table, each differing from the committed script only in the `--nodes`,
+  `-q` and `--time-limit` lines (the 1-node `pdebug` 15 min copy is
+  identical to it).
+- `scripts/tuolumne/near_field_balance/compare_weight.py <run_dir>... [--csv FILE]`:
+  reads every `<tag>.log`, computes the figures of Approach, "Validation at
+  scale", per launch, groups by (policy, np, weight), and prints per
+  (policy, np) both weights' rep means and spreads, $P_{\text{inter}}$,
+  $P_{\text{ghost}}$, the maintain `repartition` and `comm_plan_build`
+  `median_max_s`, the mean `REPLAY ... imbalance=`, each verdict-rule clause
+  that applies to that row as `PASS`, `FAIL` or `CLOSE`, the void check, and a
+  final `VERDICT KEEP|REJECT|VOID|NEEDS-REPEAT <np list>`. `--csv` writes
+  one row per (policy, np, weight). It exits 1, naming the file and the
+  field, when a log lacks `REPLAY_DONE`, or when two logs of one (policy, np)
+  have `REPLAY_CONFIG` records differing in any field but `run` and
+  `partition_weight`. With one rep per arm it prints the spread as `n/a`
+  and marks no clause `CLOSE`. Imports `KV` and `parse_replay` from
+  `scripts/tuolumne/opt_profile/opt_profile.py`.
 
-**Removes:** "the partitioner" from the list of FMM knobs without a CLI option
-(`InputFile.hpp:499-500`) only insofar as the weight now has one; the
-partitioner tolerances keep no option.
+**Removes:** nothing.
 
-**Reference:** `../beatnik/tasks/steve-profiling2.md`, T1 (the same plumbing
-for three Canopy knobs) and T2 (profiling-env install and smoke);
-`../beatnik/systems/tuolumne/claude.md` §3 (install procedure);
-`../beatnik/scripts/tuolumne/sp_run.flux:19-60` (interface).
+**Reference:** `examples/06_maintain_replay/maintain_replay.cpp:445-623`;
+`scripts/tuolumne/run_maintain_replay_t6_np16.flux` (environment, launch
+line); `scripts/tuolumne/opt_profile/stage_opt_profile.sh`,
+`opt_profile.py:47-78`.
 
 **Do:**
 
-1. Write the Beatnik change on the Beatnik checkout's current branch; commit.
-2. Check `flux jobs -a` shows no queued or running job that reads the
-   profiling env. Point the profiling env's `canopy/` clone at the Clone's
-   T2 commit and its `beatnik/` clone at step 1's commit (`git fetch <path> <branch>`,
-   `git checkout --detach <sha>`). Install per Beatnik systems doc §3 (clear
-   `HIPCC_*_FLAGS_APPEND`, `spack concretize -f`, `spack install`), log in
-   `N/logs/install_profiling.T3.log`.
-3. Create `N/stage/` per Conventions (binary copied from the prefix's `bin/`,
-   never the view) with three smoke args files: `t3_count.args`,
-   `t3_near.args` (`profile_pw_ex_{count,near}.args` with `--steps 3`) and
-   `t3_bogus.args` (`--br-fmm-partition-weight bogus`). Three `sp_run.flux`
-   copies in `N/stage/jobs/` (1 node, `pdebug`, `-t 15m`, `--output N/logs/`),
-   np 4, outputs `N/smoke/<tag>/`. Submit and wait (each launch is a few
-   minutes: setup 17.1 s at np 4 in steve-profiling, plus 3 steps).
+1. Implement the option and README; commit `[NFB-T3]`. `make -j 32 maintain_replay`.
+2. Write the three scripts; commit `[NFB-T3] scripts`.
+3. Write the four copies into `N/stage/jobs/`. For each, `diff` against the
+   committed script shows only the `--nodes`, `-q` and `--time-limit` lines,
+   and `bash -n` passes; quote both in the log.
+4. `stage_nfb.sh build-tuolumne N/stage_t3`; submit
+   `flux batch N/stage/jobs/run_nfb_replay.n1.pdebug-15m.flux N/stage_t3 N/runs/t3_smoke 4 ex count,near-field,bogus a`
+   and wait (three launches at np 4, about 3 min).
+5. Run `compare_weight.py N/runs/t3_smoke` after moving `ex_bogus_np04_a.log`
+   aside (to `N/runs/t3_smoke_bogus/`); then copy the smoke directory to
+   `N/runs/t3_theta/`, edit `theta=0.3` to `theta=0.4` in the `near` log's
+   `REPLAY_CONFIG`, and run it on that copy.
 
 **Exit criterion:**
 
-- The `spack install` exits 0, and
-  `zcat <prefix>/.spack/spack-build-out.txt.gz | grep -nE 'profile_bubble.cpp|InputFile.hpp|Beatnik_FarFieldInterface.hpp|Beatnik_Params.hpp|Beatnik_Types.hpp|Canopy_Solver.hpp|Canopy_TreePartitioner.hpp|Canopy_CommunicationPlan.hpp' | grep -i warning`
-  prints nothing beyond Kokkos' `Kokkos_HIP_KernelLaunch.hpp:59` occupancy
-  warnings, and none with `-Wswitch`.
-- `smoke_count` and `smoke_near` end `rc=0 end=done`, with `config` records
-  containing `partition_weight=count` and `partition_weight=near_field`.
-- `smoke_bogus` ends `end=failure` and its launch log contains the parse error
-  naming `br-fmm-partition-weight` and `bogus`, with no `restarted from` line.
+- `make -j 32 maintain_replay` shows no warning naming `maintain_replay.cpp`
+  or a T1/T2 file.
+- The smoke job's log has `### launch ex_count_np04_a rc=0 done=1` and
+  `### launch ex_near_np04_a ... done=1`, and the two launch logs'
+  `REPLAY_CONFIG` lines contain `partition_weight=count` and
+  `partition_weight=near-field`.
+- `### launch ex_bogus_np04_a rc=1 done=0`; its launch log contains
+  `maintain_replay: --partition-weight: unknown value 'bogus' (count|near-field)`
+  and no `REPLAY_CONFIG` line.
+- `compare_weight.py N/runs/t3_smoke` exits 0 and prints an `ex` np 4 row with
+  both weights' $E^{*}$, $S$, $P$ and $B$; on `N/runs/t3_theta` it exits 1
+  naming `theta`. Both outputs are quoted in the log.
 
-### T4j — Stage and submit the twelve profiling runs — **NOT STARTED**
+### T4 — Replay runs at np 4–64 and the verdict — **NOT STARTED**
 
 **Depends on:** T3.
 
-**Fill in:** nothing in either tree. The log records the submissions.
-
-**Submits:**
-
-- `sp_run.flux` copies in `N/stage/jobs/` named `sp_run.n<nodes>.<queue>-<t>m.flux`,
-  each differing from the committed script only in `--nodes`, `-q`, `-t` and
-  `--output N/logs/{{name}}.{{jobid}}.log`; args `N/stage/profile_pw_*.args`;
-  restart the `split4` file; tags and np from Approach, "Validation at scale";
-  outputs `N/runs/<tag>/`.
-- np 4 on 1 node and np 16 on 4 nodes in `pdebug` at `-t 30m`; np 32 on 8 and
-  np 64 on 16 nodes in `pbatch` at `-t 45m`.
-- Expected run time 5–8 min per job: steve-profiling job walls 455.4 s (np 4),
-  318.0 s (np 16), 290.6 s (np 32), 298.9 s (np 64), plus the near-field
-  setup work pass (one repartition and plan build, seconds). Twelve jobs, with
-  np 32 and 64 queueing in `pbatch` for hours, so this is a submit task.
-- Staged directory `N/stage/` (T3's binary and `COMMIT`); job logs `N/logs/`;
-  T4 reads `N/runs/<tag>/<tag>.launch.log`.
+**Fill in:** nothing in the tree. The log records the jobs, the table and the
+verdict; `N/results/` holds the outputs.
 
 **Removes:** nothing.
 
-**Do:** before submitting, confirm and quote in the log: the staged binary's
-md5 equals `COMMIT`'s and the profiling prefix's; `md5sum -c rb/restart/MD5SUMS`
-passes; each staged args file `cmp`-equals its committed copy; `bash -n` passes
-on every job copy and `diff` against `sp_run.flux` shows only the four
-directive lines; `flux jobs -a` shows no profiling-env install pending. Then
-submit all twelve.
-
-**Exit criterion:** `flux jobs` lists twelve accepted jobs, each with its row's
-nodes, queue and limit; the log's `**Jobs:**` line carries each ID with its tag.
-
-### T4 — Audit, compare, verdict — **NOT STARTED**
-
-**Depends on:** T4j.
-
-**Fill in (Beatnik):** `scripts/tuolumne/steve_profiling/compare_weight.py`,
-which imports `plot_profile` as `compare_profile.py` does
-(`compare_profile.py:47-56`) and, for each policy and np, prints and writes
-`N/results/compare_weight.csv` with the steady medians of
-`step_wall_max_s`, `ff_solve` mean/max, `p2p_total` mean/max and max/mean,
-`p2p_inter_kernel` max/mean, `p2p_ghost_comm` max/mean, `ff_rev_distribute`,
-`ff_maintain` and `repartition`, and the steady Migrate/Rebalance/Rebuild
-fractions, for `count` and `near`. It refuses (exit 1, naming the field)
-inputs whose `config` records differ in anything but `partition_weight`.
-
-**Removes:** nothing.
-
-**Reference:** Approach, "Validation at scale" (verdict rule);
-`../beatnik/reports/steve_profiling/README.md`, "Run checks" (the audit
-items) and "Beatnik's share of the step outside `ff_solve`".
+**Reference:** Approach, "Validation at scale" (arms, jobs, figures, verdict
+and noise rules).
 
 **Do:**
 
-1. Audit each run as steve-profiling's "Run checks" does: `done` marker, staged
-   md5 and `COMMIT` echoed, restart md5, 200/200 samples, `fb_count_cap = 0`,
-   `partition_weight` in the `config` record matching the tag. A run that
-   fails the audit is resubmitted once (same job copy); a second failure of
-   the same kind stops the task.
-2. `parse_profile.py --ranks --out-dir N/results/<arm>` per arm (`ex_count`,
-   `ex_near`, `adm_count`, `adm_near`), then `compare_weight.py`.
-3. Apply the verdict rule; record the table, the verdict and the
-   `fallback_leaves` figures from the `[Canopy diag] partition` lines if the
-   runs printed them.
+1. `git diff <T3 last commit>..HEAD -- src examples` is empty (else rebuild
+   `maintain_replay` and say why). `stage_nfb.sh build-tuolumne N/stage`;
+   `DIRTY` is empty; `md5sum N/stage/bin/maintain_replay` equals `MD5`.
+2. Confirm each copy in `N/stage/jobs/` still `diff`s against the committed
+   script in only its three directive lines. Submit the four replay jobs
+   (`<reps>` = `a,b`), with `J` = `N/stage/jobs`:
+   - `flux batch J/run_nfb_replay.n1.pdebug-15m.flux N/stage N/runs/np04 4 ex count,near-field a,b`
+   - `flux batch J/run_nfb_replay.n4.pdebug-20m.flux N/stage N/runs/np16 16 ex,adm count,near-field a,b`
+   - `flux batch J/run_nfb_replay.n8.pbatch-20m.flux N/stage N/runs/np32 32 ex count,near-field a,b`
+   - `flux batch J/run_nfb_replay.n16.pbatch-30m.flux N/stage N/runs/np64 64 ex,adm count,near-field a,b`
+
+   Record each job ID on the log's `**Jobs:**` line with its queue wait and
+   run time, and wait for all four.
+3. Audit: each job ends `### nfb status=0`; every launch log's `REPLAY_CONFIG`
+   matches its tag (policy, np, `partition_weight`) and every `REPLAY_MEDIAN`
+   has `n=12`. A job that fails the audit is resubmitted once unchanged; a
+   second failure of the same kind stops the task.
+4. `compare_weight.py N/runs/np04 N/runs/np16 N/runs/np32 N/runs/np64 --csv N/results/compare_weight.csv | tee N/results/compare_weight.txt`.
+   If it prints `NEEDS-REPEAT`, resubmit those np's jobs with `<reps>` = `c,d`
+   into the same run directories, then rerun the comparison.
+5. Apply the verdict. On VOID, record it and stop for the user.
 
 **Exit criterion:** the log's `## T4` section holds the comparison table and
-exactly one of VOID, KEEP or REJECT, each justified against every clause of
-the verdict rule: the void check (`count` arms' `p2p_total` max/mean ≥ 1.5 at
-np ≥ 16, or the failing value), and for KEEP/REJECT each inequality with both
-numbers. `compare_weight.py` exits 1 when given two runs whose `config`
-records differ in `theta` (run once on `ex_count_np04` against a copy of
-`ex_near_np04`'s results with `theta` edited; output quoted).
+exactly one of VOID, KEEP or REJECT, matching `compare_weight.py`'s final
+`VERDICT` line (no `NEEDS-REPEAT` left), each clause stated with both numbers:
+the void check ($P$ of every `count` arm at np ≥ 16, or the failing value), and
+for KEEP/REJECT every $E^{*}$, $P$ and $B$ clause with its PASS/FAIL. Every
+job's ID, nodes, queue, limit and run time is on the `**Jobs:**` line.
 
-### T5 — Settle: Beatnik default on KEEP, removal on REJECT — **NOT STARTED**
+### T5 — Settle: hand-over note, revert on REJECT — **NOT STARTED**
 
 **Depends on:** T4.
 
 **Fill in:**
 
-- **KEEP.** Beatnik: `FmmParams::partition_weight` defaults to
-  `NearFieldWork` (`src/Beatnik_Params.hpp`, the field added in T3) and its
-  comment, help default (`InputFile.hpp`) and README rows say so; the entry
-  "Balance near-field work, not vertex count, across ranks" is deleted from
-  `../beatnik/Optimizations.md`. Canopy: open the PR of
-  `opt/near-field-balance` into `develop` (the user merges), and after merge
-  point the dev env's Canopy clone at the merged `develop`.
-- **REJECT.** Revert the `[NFB-T1]`, `[NFB-T2]` Canopy commits and the T3/T4
-  Beatnik code commits (keep the args files, `compare_weight.py` and the
-  logs). Extend the `../beatnik/Optimizations.md` entry with the T4 table's
-  np 32 and 64 figures and the verdict, citing this design's T4.
-- **VOID** never reaches T5: T4 stops for the user.
+- `tasks/handover_near-field-balance.md` (new), per Approach, "Hand-over
+  note", for the T4 verdict.
+- **KEEP.** Nothing else in the tree. The user merges `opt/near-field-balance`
+  into `develop`.
+- **REJECT.** `git revert` of every `[NFB-T1]`, `[NFB-T2]` and `[NFB-T3]`
+  commit, newest first; an `Optimizations.md` entry "Balance near-field P2P
+  work across ranks" stating the T4 np 32 and 64 `ex` figures, the failing
+  clause, the job IDs and this design's T4, with R2 or R4 named when the T4
+  table points to it. The user merges the branch, which carries the record
+  and the note into `develop`.
+- **VOID.** The note only. The Canopy code stays on the branch, unmerged, for
+  the user's decision.
 
-**Removes:** KEEP: the `../beatnik/Optimizations.md` entry. REJECT:
-`PartitionWeight`, `FmmConfig::partition_weight`, `p2p_leaf_work`, the work
-overloads, the work pass, the work branch of `_rank_imbalance`, their tests and
-README/design rows, and Beatnik's `FmmPartitionWeight`, `FmmParams::partition_weight`,
-the option, the `config` field and their README rows.
+**Removes:** KEEP: nothing. REJECT: `PartitionWeight`,
+`FmmConfig::partition_weight`, `p2p_leaf_work`, the work overloads, the work
+pass, the work branch of `_rank_imbalance`, the diag additions, their tests,
+`--partition-weight`, `scripts/tuolumne/near_field_balance/`,
+`scripts/tuolumne/run_ctest_near_field_balance.flux`, and their README and
+`docs/design.md` text (all by the reverts). VOID: nothing.
 
-**Do (KEEP):** dev `spack install` (Beatnik systems doc §3; dev env's Canopy
-clone at the merged commit), then
-`flux batch scripts/tuolumne/t4_fmm_vs_direct.flux` (ranks 1–6, default
-`FmmParams`, so `NearFieldWork` at np 2–6).
+**Reference:** Approach, "Hand-over note"; the Beatnik files it names, read
+only.
+
+**Do:**
+
+1. Read each Beatnik file the note names, read only, and record
+   `git -C /g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik rev-parse HEAD`.
+   Re-anchor every line number to that commit.
+2. Write the note; commit `docs(tasks): near-field-balance hand-over note`.
+3. Apply the verdict's tree changes and commit them on `opt/near-field-balance`.
 
 **Exit criterion:**
 
-- KEEP: the dev `spack install` exits 0 with the T3 warning grep clean;
-  `t4_fmm_vs_direct.flux`'s log shows `Beatnik_Test_FmmVsDirect` passing at
-  each of ranks 1–6; `grep -n 'Balance near-field work' ../beatnik/Optimizations.md`
-  is empty.
-- REJECT: `git diff <pre-T1 develop>..HEAD -- src tests` in the Clone and
-  `git diff <pre-T3 commit>..HEAD -- src examples` in Beatnik are empty
-  (nothing to rebuild: both trees equal code that passed before), and the
-  Optimizations.md entry carries the T4 figures.
+- The note is committed on `opt/near-field-balance` (`git log --oneline origin/develop..HEAD`
+  lists its commit), names the verdict, the branch, the Canopy SHAs and the
+  Beatnik HEAD, holds T4's table, and has sections B1–B9 each naming an
+  absolute Beatnik path and an anchor that `grep -n` finds in that file at
+  the recorded HEAD (each `grep` quoted in the log). On KEEP B1–B9 carry
+  edits; on REJECT and VOID only B8 does.
+- `git -C /g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik status --porcelain`
+  is identical before and after the session (both quoted in the log).
+- KEEP: `git log --oneline origin/develop..HEAD` lists every `[NFB-T1]`,
+  `[NFB-T2]` and `[NFB-T3]` commit and the note's, and no revert. REJECT:
+  `git log --oneline origin/develop..HEAD` lists a revert of each `[NFB-T*]`
+  code commit; `git diff <pre-T1 origin/develop>..HEAD -- src tests examples scripts README.md docs`
+  is empty; `grep -n 'Balance near-field P2P work' Optimizations.md` finds
+  the entry, committed on the branch.
 
 ## Known risks
 
 - **R1 — Scaled weights lose the small leaves.** With $K = 2^{26}$ a leaf
-  far below the mean rounds to its floor of 1. Presents as a near-field arm
-  whose `p2p_total` max/mean improves less than the `[nfb]` work imbalance
-  predicts. Check the diag's constraint-0 max/mean against the measured
-  `p2p_inter_kernel` max/mean; if they disagree only at high np, raise $K$
-  (the bound is `INT32_MAX` minus one per leaf).
-- **R2 — Stale or estimated work.** Under `ExactTopology` the Beatnik bubble
-  repartitions often (`repartition` 0.080–0.257 s per step), and each time
-  new leaves take $n_t \rho$. Presents as a high `fallback_leaves` fraction
-  in the diag with a `p2p_total` max/mean that stays well above the
-  constraint-0 max/mean. If the fallback fraction exceeds about 20 % of
-  occupied leaves, the exact-work traversal (Out of scope) is the next step;
-  record it in `Optimizations.md`.
+  far below the mean rounds to its floor of 1. Presents as a `near` arm whose
+  $P_{\text{inter}}$ stays well above its `REPLAY ... imbalance=` (the work
+  imbalance the partition targeted). If they disagree only at high np, raise
+  $K$ (the bound is `INT32_MAX` minus one per leaf).
+- **R2 — Stale or estimated work.** Under `ex` every evaluation repartitions,
+  and new leaves take $n_t \rho$. On `dense/` 66–121 of about 18,900 leaves
+  change key per evaluation, so the fallback covers under 1 % of leaves.
+  Presents as `ex` `near` with $P$ well above `adm` `near` at the same np
+  (under `adm` the tree is kept, so every leaf's work is exact after the setup
+  work pass). The replay has no diag lines; the exact-work traversal (Out of
+  scope) is the next step if this shows, recorded in `Optimizations.md`.
 - **R3 — Particle imbalance under a work partition.** P2M, L2P and memory
-  scale with particle count, which `NearFieldWork` no longer balances.
+  scale with particle count, which `NearFieldWork` does not balance.
   Presents as `upward_total`/`l2p` max rising in the `near` arm, or as more
-  `AdmissibleTopology` Rebalances. Distinguish by the T4 table's
-  Rebalance fraction and the per-phase max: a work metric that drifts after
-  each Migrate (counts move, lists stay) raises `RankImbalance` Rebalances,
-  whereas a P2M/L2P shift raises those phases' max without more Rebalances.
+  `AdmissibleTopology` Rebalances. Distinguish by $B$ and the per-phase max: a
+  work metric that drifts after each Migrate (counts move, lists stay) raises
+  `RankImbalance` Rebalances, whereas a P2M/L2P shift raises those phases' max
+  without more Rebalances.
 - **R4 — The slow rank is slow for another reason.** `p2p_total` includes
-  `p2p_ghost_comm`. If the `count` arm's `p2p_total` max/mean is driven by
-  ghost communication (`p2p_ghost_comm` max/mean high, `p2p_inter_kernel`
-  max/mean near 1), work weights will not help; T4 reports it and the verdict
-  is REJECT with that reason recorded in `../beatnik/Optimizations.md`.
+  `p2p_ghost_comm`. If the `count` arm's $P$ is driven by ghost communication
+  ($P_{\text{ghost}}$ high, $P_{\text{inter}}$ near 1), work weights will not
+  help; the verdict is REJECT with that reason in `Optimizations.md` and the
+  note.
 - **R5 — ParMETIS cannot meet the tolerance.** With a few very heavy leaves
   (dense surface folds) a 5 % tolerance on constraint 0 is infeasible;
   ParMETIS returns a partition anyway and may trade band balance for it.
-  Presents in T1 as `near` above 1.10 at high np with `count` well above 1.20,
-  or in the diag as band constraints above `1 + imbalance_tolerance`. Do not
-  loosen the assertion: record the measured values and stop for the user.
-- **R6 — Shared profiling env.** steve-profiling2 uses the same env.
-  Reinstalling while one of its jobs runs SIGBUS-kills it (rc 135). Presents
-  as an rc-135 sp2 run. The `flux jobs -a` check before every install
-  prevents it.
+  Presents in T1 as `near` above 1.10 at high np with `count` well above 1.20.
+  Do not loosen the assertion: record the measured values and stop for the
+  user.
+- **R6 — The replay is not Beatnik's step.** The replay measures Canopy's
+  evaluation on 12 consecutive levels; Beatnik's step adds its own phases and
+  the wait in `ff_rev_distribute`, which the slowest-rank $E$ stands in for.
+  A KEEP here is a Canopy verdict; the note's verification section lets
+  Beatnik confirm the step-level effect in its own pipeline.
 - **R7 — Setup work pass cost.** One extra repartition, migration and plan
-  build per `setup()`/`rebuild()`. Presents as a larger `setup` time in the
-  `near` arms (steve-profiling: 12.9–17.1 s at np 4–64). Accept it unless it
-  exceeds the setup time again; then record it.
+  build per `setup()`/`rebuild()`. Presents as a larger $S$ in the `near` arms
+  (today 0.57 s at np 4, 0.75 s at np 16). $E^{*}$ carries it at 1/200 per
+  evaluation; if $S_{\text{near}}$ exceeds $2 S_{\text{count}}$, record it in
+  the log and `Optimizations.md`.
+- **R8 — Queue wait in `pbatch`.** The np 32 and 64 jobs (8 and 16 nodes) may
+  wait hours, and T4 waits on them in-session because each runs well under 20
+  minutes. If a session cannot wait, it records the submitted IDs on
+  `**Jobs:**` and stops; the next session on T4 resumes at the audit.

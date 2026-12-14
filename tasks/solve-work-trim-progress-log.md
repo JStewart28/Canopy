@@ -17,9 +17,9 @@ covers more than one task, name them all; if it belongs to no task, name the
 topic.
 
 **Begin each implementing section with `**Commits:**`** — the SHAs or the
-range the task produced (in both repos, for S1 and T2). A reviewer finds the
-task's diff from this line; without it, the diff has to be guessed from file
-history, and a guess that includes a neighbor's commit reviews the wrong code.
+range the task produced, all in Canopy (no task commits in Beatnik). A
+reviewer finds the task's diff from this line; without it, the diff has to
+be guessed from file history, and a guess that includes a neighbor's commit reviews the wrong code.
 **Follow it with `**Jobs:**`** when jobs verified the exit criterion — each
 job's ID, script, output path, and the direction it showed — and the build
 directory or install the binaries live in, so a review can verify the task

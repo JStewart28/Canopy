@@ -18,8 +18,10 @@ after the opt-ilist-build and optimizations1 designs. Each costs Beatnik's
 End state: each optimization has landed in its own commits on branch
 `opt/downward-sweep-opt2`, one profiling suite run (V1) has judged X1, W1 and
 R1 against this design's baseline (T1), T2's replay pair has judged E1, every
-rejected one is reverted, and Beatnik's `Optimizations.md` (Far-field section)
-carries only what is left.
+rejected one is reverted, and `tasks/handover_downward-sweep-opt2.md` states
+the edits that leave Beatnik's `Optimizations.md` (Far-field section) carrying
+only what is left, for a session working in Beatnik to apply. This design
+writes nothing in the Beatnik repository.
 
 **Out of scope, because another design owns the code:**
 - Batching the per-pair fallback on the device and fusing the per-depth M2L
@@ -31,7 +33,7 @@ carries only what is left.
   cell: `tasks/opt-sweep-comm.md` T2. This design does not edit those two
   functions.
 - Raising Beatnik's `FmmParams::m2l_op_count_cap` default:
-  `beatnik/tasks/ff-evaluate-overheads.md` (Beatnik repository). E1 only
+  `/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/tasks/ff-evaluate-overheads.md`. E1 only
   stops a cap overflow from rebuilding operators the cache already holds; it
   does not change which pairs the cap refuses.
 - The Canopy `Optimizations.md` entries of `tasks/optimizations1.md`, unless
@@ -41,9 +43,9 @@ carries only what is left.
 
 ### Where the work happens and how it is measured
 
-All work happens in a clone, `$CLONE` =
+All work happens in the existing clone `$CLONE` =
 `/g/g20/stewartj/research-bridges/canopy-dev/Canopy-downward-sweep-opt2`,
-branch `opt/downward-sweep-opt2` off `develop` (`d6df8a2`), build directory
+already on branch `opt/downward-sweep-opt2` off `develop`, build directory
 `$CLONE/build-tuolumne/` configured by `run_cmake_tuolumne.sh` (RelWithDebInfo,
 HIP, testing and examples on, profiling level 2). Suite output root
 `D=/p/lustre5/stewartj/Canopy/opt_downward-sweep-opt2/`. `S` =
@@ -54,7 +56,7 @@ The suite (`scripts/tuolumne/opt_profile/README.md`) runs twelve launches in
 13–18 min (jobs `f3pyUehLtCaK` 17.5 min, `f3qLZq5fkxWT` 12 min 43 s), so T1
 and V1 wait for it in-session. The shared baseline under `opt_baseline/` is
 from `5c0363b`, before three designs merged, so T1 takes this design's own
-baseline at `d6df8a2` plus T1's instrumentation, under `$D/baseline/`.
+baseline at the branch point from `develop` plus T1's instrumentation, under `$D/baseline/`.
 Nothing is written under `opt_baseline/`.
 
 The replay configs (`rep_*`) replay `deforming_sheet_483k/dense`, the
@@ -283,23 +285,24 @@ commits, newest first.
 
 | Convention | Why | Check |
 |---|---|---|
-| One prefix per commit (`[T1-instr]`, `[E1]`, `[X1]`, `[W1]`, `[R1]`, `[docs]`); docs and scripts only in `[docs]` commits | V1 reverts by prefix | `git log --oneline d6df8a2..HEAD` |
+| One prefix per commit (`[T1-instr]`, `[E1]`, `[X1]`, `[W1]`, `[R1]`, `[docs]`); docs and scripts only in `[docs]` commits | V1 reverts by prefix | `git log --oneline origin/develop..HEAD` |
 | Timer keys are added only in T1, as `static constexpr const char* TIMER_<NAME>` in `src/Canopy_Profiling.hpp`, used only through the constant, each with a row in `ilist_phase_entries()` (`:360`); no later task adds, renames or rescopes a key, and a task that moves timed work keeps a scope around the work that replaces it | `opt_profile.py compare` reports a key missing from either run as `ERROR` | `git diff <T1's last [T1-instr] commit> -- src/Canopy_Profiling.hpp` empty after T1 |
 | Results unchanged except under W1: E1's table is bitwise the clear-and-refill table; X1's exchanges carry the same bytes in the same order; R1 changes cost only. W1 changes which pairs take the fallback, so its fields differ in rounding only | Every optimization but W1 is a cost change | `LaplaceSolve.bitForBitArtifacts`; `DownwardSweepCaching.deviceOpTableAssemblyBitwise`; T2's and T4's replay field checks |
 | Builds: one `make -j 32` naming exactly the task's targets from the Build budget table; never a bare `make` | Build time dominates; `CLAUDE.md`, Builds | the `make` lines in the task's log section |
 | **A reviewing session does not recompile when the code is unchanged.** It runs `git diff <the task's last commit>..HEAD -- src tests examples CMakeLists.txt cmake`; if empty, it reuses the binaries and job outputs on the log's `**Commits:**`/`**Jobs:**` lines (the Gate's provenance block gives each binary's md5) and rebuilds nothing. It rebuilds the task's targets only when that diff is non-empty | The bottleneck is compiling; a re-run of an unchanged binary verifies nothing new | the review section's first lines record the diff command and its (empty) output |
 | No build to learn whether a failure predates the task | Build time; the prior sweeps record the stems passing | the log section |
 | Tests through the Gate script with anchored regexes: SERIAL np 1–6, then HIP np 1–4 | `CLAUDE.md`, Tests; flux refuses HIP np 5–6 | the script's provenance block |
-| Kernels are `KOKKOS_LAMBDA` capturing local copies of members; no `this`, `[=]`, `[&]` or `KOKKOS_CLASS_LAMBDA` in a kernel; kernels live in public members (HIP forbids extended lambdas in private ones, `run_m2l_fused` comment) or `detail::` free functions | A captured `this` is a host pointer on the GPU | `git diff d6df8a2 -- src \| grep -nE 'KOKKOS_CLASS_LAMBDA\|\[=\]\|\[&\]\|this->'` shows no kernel hit |
+| Kernels are `KOKKOS_LAMBDA` capturing local copies of members; no `this`, `[=]`, `[&]` or `KOKKOS_CLASS_LAMBDA` in a kernel; kernels live in public members (HIP forbids extended lambdas in private ones, `run_m2l_fused` comment) or `detail::` free functions | A captured `this` is a host pointer on the GPU | `git diff origin/develop...HEAD -- src \| grep -nE 'KOKKOS_CLASS_LAMBDA\|\[=\]\|\[&\]\|this->'` shows no kernel hit |
 | Functions called in kernels are `KOKKOS_INLINE_FUNCTION`; kernel math uses `Kokkos::` functions | HIP refuses host functions in device code | the HIP build |
 | Every new View names its memory space and carries a label; Views are allocated only on a dirty or growth path, never per solve or per depth | No allocation in hot paths | by reading; `grep -n 'View<' ` in the diff |
 | Host reads of device output follow a fence or a `deep_copy`; every new timer scope ends with `execution_space().fence()` or a host copy | Timers do not fence (`src/Canopy_Profiling.hpp:545-547`) | by reading each scope's last statement |
 | Shared writes are single-writer or atomic; T1's counters are a `parallel_reduce` over one struct, as `FallbackBreakdown` (`:1292`) is | No unsynchronized `+=` | by reading |
 | Profiling-only code stays under `#ifdef CANOPY_ENABLE_PROFILING` and feeds nothing into the solve; new accessors return `-1` when unavailable, as the fallback-breakdown accessors do (`:1555-1590`) | Profiling builds must not change results | by reading |
-| No `#ifdef KOKKOS_ENABLE_*`; no `MPI_COMM_WORLD` in `src/`; no new collective; every rank builds the same exchange lists from the same plan | One source per backend; collectives in the same order on every rank | `git diff d6df8a2 -- src \| grep -nE 'KOKKOS_ENABLE_\|MPI_COMM_WORLD\|MPI_Allreduce\|MPI_Bcast'` empty |
+| No `#ifdef KOKKOS_ENABLE_*`; no `MPI_COMM_WORLD` in `src/`; no new collective; every rank builds the same exchange lists from the same plan | One source per backend; collectives in the same order on every rank | `git diff origin/develop...HEAD -- src \| grep -nE 'KOKKOS_ENABLE_\|MPI_COMM_WORLD\|MPI_Allreduce\|MPI_Bcast'` empty |
 | Fail loudly: `_evict_m2l_op_cache_to` throws `std::logic_error` if a kept key's column is not below `_m2l_op_cache_size`; `_sync_m2l_op_cache_device`'s out-of-step `std::logic_error` (`:1263-1272`) stays; a basis without `m2l_key_offset_max` fails to compile | A lenient path gives a plausible wrong field | by reading; the `FarFieldContract` build |
-| Comments say what the code does now; units, ownership and memory space on new members; no "used to", "previously", "no longer"; math in markdown as `$...$`; no clang-format | `CLAUDE.md` | `git diff d6df8a2 \| grep -niE 'previously\|used to\|no longer\|the old\|\\\\f\$'` empty |
-| `README.md` edits only where an API or option text changes (T4: the `dense_key_classify` row's slot formula, `README.md:64`); Canopy `Optimizations.md` only by T5 and V1; Beatnik's `Optimizations.md` only by V1 | `CLAUDE.md` keeps README in sync; verdicts settle the lists | `git diff d6df8a2 -- README.md Optimizations.md` |
+| Comments say what the code does now; units, ownership and memory space on new members; no "used to", "previously", "no longer"; math in markdown as `$...$`; no clang-format | `CLAUDE.md` | `git diff origin/develop...HEAD \| grep -niE 'previously\|used to\|no longer\|the old\|\\\\f\$'` empty |
+| `README.md` edits only where an API or option text changes (T4: the `dense_key_classify` row's slot formula, `README.md:64`); Canopy `Optimizations.md` only by T5 and V1 | `CLAUDE.md` keeps README in sync; verdicts settle the lists | `git diff origin/develop...HEAD -- README.md Optimizations.md` |
+| Nothing is written in the Beatnik repository (`/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik`) and nothing is built, installed or run in a Beatnik spack environment; Beatnik files are read only. V1 writes the Beatnik changes into `tasks/handover_downward-sweep-opt2.md` | A session working in Beatnik owns its repository and applies the note | `git status --porcelain` and `git log -1 --format=%H` in the Beatnik repository are the same before and after the task |
 | New code is warning-free: no warning in the build log naming a changed file other than the HIP `-Wpass-failed` occupancy notes | Project warning flags | `grep -n warning` on the build log |
 
 ### Deliberate deviations
@@ -322,7 +325,7 @@ commits, newest first.
   shared M2L deltas apart from the inherited locals, which changes every
   shared cell's rounding and breaks `LaplaceSolve.bitForBitArtifacts`; its
   gain is bounded by `m2l_allreduce`, 12–13 % of the O10 remainder at Beatnik
-  np 4 (`beatnik/tasks/canopy_profiling-progress-log.md`, `## O6`), most of it
+  np 4 (`/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/tasks/canopy_profiling-progress-log.md`, `## O6`), most of it
   waiting on the slowest rank.
 - **There is no "skip unoccupied depths" change.** `execute()`'s loop already
   stops at the deepest occupied depth: `_max_depth` comes from
@@ -336,8 +339,8 @@ commits, newest first.
 
 ## Current state
 
-- `develop` is at `d6df8a2`. The clone, its build directory and `$D` do not
-  exist; T1 creates them.
+- The clone exists on `opt/downward-sweep-opt2`. Its build directory and
+  `$D` do not exist; T1 creates them.
 - `opt-m2l-kernel` and `opt-sweep-comm` are NOT STARTED: their branches
   `origin/opt/m2l-kernel` and `origin/opt/sweep-comm` carry only a docs commit
   on top of `5c0363b`, and their line references predate `d6df8a2`.
@@ -419,9 +422,9 @@ Shared definitions:
   a `rep_exact_np01` replay is about 1 min of measured calls plus input
   reading.
 
-### T1 — Clone, instrument, run the baseline — **NOT STARTED**
+### T1 — Instrument, run the baseline — **NOT STARTED**
 **Depends on:** none
-**Fill in:** the clone and branch; `src/Canopy_Profiling.hpp` (one constant
+**Fill in:** `build-tuolumne/`; `src/Canopy_Profiling.hpp` (one constant
 and one `ilist_phase_entries()` row per new scope); `src/Canopy_DownwardSweep.hpp`
 (`build_interaction_list_device`'s untimed regions; the range-guard split in
 both branches' fallback breakdown; a `RangeGuardBreakdown` struct and its
@@ -433,9 +436,8 @@ and `scripts/tuolumne/run_replay_pair_dso2.flux` (new).
 **Reference:** Approach, "R1" and "W1"; `tasks/optimizations1.md` T1 (the
 same baseline procedure); the per-pair key arithmetic at `:2420-2472` (hash branch) and `:2847-2900` (dense branch).
 **Do:**
-1. `git clone` to `$CLONE`; `git switch -c opt/downward-sweep-opt2
-   origin/develop` (HEAD `d6df8a2`). Configure `build-tuolumne/` with
-   `run_cmake_tuolumne.sh`.
+1. In `$CLONE` (already on `opt/downward-sweep-opt2`), configure
+   `build-tuolumne/` with `run_cmake_tuolumne.sh`.
 2. **Untimed regions.** Give each region listed under R1 its own level-2
    scope (`CANOPY_SCOPED_TIMER_DETAILED`), names `ilist_<stage>_<what>` (for
    example `ilist_s0_head`, `ilist_s3_setup`, `ilist_s4_missing_scan`,
@@ -589,8 +591,8 @@ the literal `32` standing for it in `tests/tstDownwardSweep.hpp:2010`,
 **Reference:** Approach, "W1"; T1's log section, item (b).
 **Additional information needed:** $W$, from T1's $R$, $R_{off}(64)$,
 $R_{off}(128)$ by the decision rule. If neither qualifies, mark T4 **NOT
-TAKEN**, record the numbers and stop; V1 then leaves the Beatnik entry
-pointing at opt-m2l-kernel's O-FB.
+TAKEN**, record the numbers and stop; V1's hand-over note then points the
+Beatnik range-guard entry at opt-m2l-kernel's O-FB.
 **Do:**
 1. Apply the decision rule; record $W$ and the numbers.
 2. Add the trait to all three bases; make the sweep read it. Check every test
@@ -633,23 +635,10 @@ and `LaplaceSolve.bitForBitArtifacts` included (both fail on a changed list).
 ### V1 — Run the suite, judge X1, W1, R1, settle the lists — **NOT STARTED**
 **Depends on:** T2, T3, T4, T5 (each **DONE** or **NOT TAKEN**)
 **Fill in:** `git revert` of rejected optimizations; Canopy `Optimizations.md`;
-`../beatnik/Optimizations.md` (the Beatnik repository, Far-field section).
-**Removes:** per verdict. In Beatnik's `Optimizations.md`:
-- E1 KEEP: the clause "or *[Canopy-side]* eviction in place of a full clear"
-  of the "Raise `FmmParams::m2l_op_count_cap`'s default" entry (nothing if
-  that entry is already gone).
-- X1 KEEP: the "Downward-sweep communication and the per-depth loop at np > 1"
-  entry is rewritten to what remains: the shared-cell snapshot and Allreduce
-  host copies, owned by `canopy/tasks/opt-sweep-comm.md` T2; deleted if that
-  task has landed on `develop`.
-- W1 KEEP: the "range-guard M2L fallback" entry, rewritten to the `|dd|`
-  refusals and the remaining offset refusals with their measured counts and a
-  pointer to opt-m2l-kernel O-FB; W1 NOT TAKEN or REJECT: that entry gains
-  one sentence with the measurement and the same pointer.
-- R1 KEEP: the "Untimed `dn_build_ilist` remainder" entry.
-- Each REJECT: the optimization's prefixed commits (by `git revert`).
+`tasks/handover_downward-sweep-opt2.md` (new).
+**Removes:** per verdict: each REJECT's prefixed commits (by `git revert`).
 **Reference:** `scripts/tuolumne/opt_profile/README.md`, "Comparing" and "The
-acceptance rule".
+acceptance rule"; read only: `/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/Optimizations.md`, Far-field section.
 **Do:**
 1. `git status --porcelain -- src examples` empty. One `make -j 32
    scaling_breakdown scaling_breakdown_ct maintain_replay`.
@@ -668,20 +657,50 @@ acceptance rule".
    W1, R1 from `compare`. Revert each REJECT, one revert commit per commit,
    newest first. After a revert, rebuild only the reverted task's stems and
    run the Gate with tag `v1` on them.
-7. Edit the lists per **Removes**. Commit Canopy changes `[docs]` in the
-   clone; commit `../beatnik/Optimizations.md` in the Beatnik repository as
-   one docs commit. Record the compare output, the second run if any, and the
-   `ct_*` `dn_build_ilist` change beside R1's metric. Tell the user that
-   `beatnik/tasks/canopy_profiling.md` O3 and O10 are covered by this design's
-   verdicts, so that design can be reconciled.
+7. Settle Canopy `Optimizations.md` per the verdicts. Record the compare
+   output, the second run if any, and the `ct_*` `dn_build_ilist` change
+   beside R1's metric.
+8. Write `tasks/handover_downward-sweep-opt2.md`, a note a session working in
+   Beatnik applies without reading this design. Its sections, in order:
+   - **Header:** that the note lists Beatnik edits following from Canopy's
+     downward-sweep-opt2 verdicts, to be applied in Beatnik; the Canopy
+     branch `opt/downward-sweep-opt2` and the full SHAs of its kept commits
+     (and revert commits, if any); and that Beatnik picks the code change up
+     at its next Canopy pull and `spack install` once that branch is on
+     Canopy `develop`.
+   - **One section per Beatnik edit**, each naming the target file
+     (`/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/Optimizations.md`, Far-field section) and entry by its bold first
+     line, the exact edit (the text to delete quoted, or the full replacement
+     or added text), and the evidence (verdict, metric, base and new values,
+     improvement, job IDs, Canopy commits). The edits, per verdict:
+     - E1 KEEP: delete the clause "or *[Canopy-side]* eviction in place of a
+       full clear" of the "Raise `FmmParams::m2l_op_count_cap`'s default"
+       entry (no section if that entry is gone).
+     - X1 KEEP: rewrite the "Downward-sweep communication and the per-depth
+       loop at np > 1" entry to what remains: the shared-cell snapshot and
+       Allreduce host copies, owned by Canopy's `tasks/opt-sweep-comm.md` T2;
+       delete it instead if that task has landed on Canopy `develop`.
+     - W1 KEEP: rewrite the "range-guard M2L fallback" entry to the `|dd|`
+       refusals and the remaining offset refusals with their measured counts,
+       W1's `ops_max` (R2), and a pointer to Canopy's opt-m2l-kernel O-FB; W1
+       NOT TAKEN or REJECT: add one sentence to that entry with the
+       measurement and the same pointer.
+     - R1 KEEP: delete the "Untimed `dn_build_ilist` remainder" entry.
+     - E1, X1, R1 REJECT: add to the entry it targets one sentence with the
+       measured improvement and job ID.
+   - **Reconciliation:** that `/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/tasks/canopy_profiling.md` O3 and O10 are
+     covered by these verdicts, so that design can be reconciled.
+9. Commit Canopy changes, the hand-over note included, `[docs]` in the clone.
 **Exit criterion:** `compare` ran against `$D/baseline/runs` with exactly the
 DONE optimizations' metrics and no `ERROR`; each of E1, X1, W1, R1 has KEEP,
-REJECT or NOT TAKEN with its number in the log; `git log` and both
-`Optimizations.md` files agree with the verdicts (kept: commits present,
-entry gone or rewritten; rejected: revert commits present, entry carrying the
-measured sentence and job ID); no kept optimization has an attributable
+REJECT or NOT TAKEN with its number in the log; `git log`, Canopy
+`Optimizations.md` and `tasks/handover_downward-sweep-opt2.md` agree with the
+verdicts (kept: commits present, the note's edit deletes or rewrites the
+entry; rejected: revert commits present, the note's edit adds the measured
+sentence and job ID), and every verdict that step 8 maps to a Beatnik edit
+has its own section in the note naming its entry; no kept optimization has an attributable
 `drv_call_wall` regression of 5 % or more; Gate `v1` passes if step 6
-reverted anything.
+reverted anything; the Beatnik repository is unchanged (Conventions).
 
 ## Known risks
 
@@ -696,8 +715,8 @@ call to call.
 `fb_cap > 0` in T4's pair. At the replay's cap (262144) that means the wider
 key set is very large: record `ops_max` and stop T4 as NOT TAKEN rather than
 raising the cap. At Beatnik's default cap 32768 the sibling Beatnik design
-decides the cap; V1's Beatnik entry states W1's `ops_max` so that design can
-size it.
+decides the cap; V1's hand-over note states W1's `ops_max` for the Beatnik
+range-guard entry so that design can size it.
 
 **R3 — W1's larger dense table costs more than the refusals it removes.**
 Presents as `rep_exact_*` `dn_build_ilist` or `ct_*` warmB `dn_build_ilist`
