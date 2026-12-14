@@ -243,8 +243,9 @@ criterion's "15 done markers" read 13.
 
 ## T2
 
-**Commits:** the `[docs]` commit that marks T2 DONE (design doc and this
-section). T2 changes no code.
+**Commits:** `af04a78` ([docs]: marks T2 DONE; design doc, this
+section, `Known_issues.md`) and the follow-up that fills in this SHA. T2
+changes no code.
 **Jobs:** both run `scripts/tuolumne/opt_profile/run_scale_profile.flux` on
 the system queue (pbatch, 16 nodes; the loop's 1-node allocation could not
 hold them), from the stage `$D/stage_T1`. Job logs are in
