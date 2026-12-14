@@ -45,10 +45,20 @@
 
 ## Near-field balance (`tasks/near-field-balance.md`)
 
-- **Avoid the second ParMETIS solve under `NearFieldWork`.** When
-  `AdaptiveRepart` misses `ubvec` on constraint 0, `_partition_cells`
-  (`src/Canopy_TreePartitioner.hpp`) reruns `PartKway`. That costs a second
-  solve and a migration away from the current owners. A lower `itr`, or a
-  start that is already work-weighted, might let `AdaptiveRepart` meet the
-  tolerance by itself. In T1's fixture it missed at np 2 (1.069) and np 6
-  (1.152). Observed in T1 (progress log `## T1`).
+- **Balance near-field P2P work across ranks.** Weighting ParMETIS
+  constraint 0 by each leaf's P2P pair work instead of its particle count was
+  tried and rejected; the code is not in the tree. In the `maintain_replay`
+  `ex` runs the near-field weight lowered the P2P imbalance $P$ (near/count
+  0.9629 at np 32, 0.9766 at np 64) but raised the slowest-rank evaluation
+  wall $E^{*}$: 0.6316/0.5778 = 1.0932 at np 32 and 0.8032/0.7089 = 1.1329 at
+  np 64, failing the clause $E^{*}_{\text{near}} < E^{*}_{\text{count}}$ at
+  both (jobs `f3qxmmNctALf`, `f3qxp2TPh8iT`, `f3qxmmemrLSb`, `f3qy7GocYGZV`).
+  The P2P inter-kernel time does not follow pair work: in every `near-field`
+  arm, np 4 included, $P_{\text{inter}}$ stays at 2.0–7.4 while the work
+  imbalance the partition targeted is 0.06–0.11. Under `adm` the work weight
+  also adds `RankImbalance` Rebalances (2 at np 16 and 8 at np 64, against 0
+  for `count`). The work-weighted repartition also needed a `PartKway` rerun
+  when `AdaptiveRepart` missed `ubvec` on constraint 0 (progress log `## T1`).
+  A further attempt should first find what the per-rank inter-kernel time
+  tracks. Observed in this design's T4 (`tasks/near-field-balance.md`,
+  progress log `## T4`).
