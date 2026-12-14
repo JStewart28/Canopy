@@ -867,7 +867,7 @@ job's ID, nodes, queue, limit and run time is on the `**Jobs:**` line.
   reps a–d), `f3qxmmNctALf` and `f3qxp2TPh8iT` (np 32, reps a–d), and
   `f3qxmmemrLSb` and `f3qy7GocYGZV` (np 64, reps a–d).
 
-### T5 — Settle: hand-over note, revert on REJECT — **NOT STARTED**
+### T5 — Settle: hand-over note, revert on REJECT — **DONE**
 
 **Depends on:** T4.
 
@@ -920,6 +920,22 @@ only.
   code commit; `git diff <pre-T1 origin/develop>..HEAD -- src tests examples scripts README.md docs`
   is empty; `grep -n 'Balance near-field P2P work' Optimizations.md` finds
   the entry, committed on the branch.
+
+**Met.** REJECT branch (log `## T5`).
+- `git log --oneline origin/develop..HEAD` lists the 12 reverts
+  (`7ac4ddb` … `acb069a`), one per `[NFB-T*]` code commit, the
+  `Optimizations.md` commit `c4604e3`, the note's commit `c448b49` and its
+  follow-up `f38eb6e`.
+- `git diff d5fe89d..HEAD -- src tests examples scripts README.md docs` is
+  empty (0 bytes); the `git grep` for `PartitionWeight`, `partition_weight`,
+  `p2p_leaf_work`, `partition-weight` and `near_field_balance` there finds
+  nothing.
+- `grep -n 'Balance near-field P2P work' Optimizations.md` finds `:48`.
+- `tasks/handover_near-field-balance.md` names REJECT, the branch, every
+  Canopy SHA and Beatnik HEAD `b70cfa6`, holds T4's tables and has B1–B9;
+  each anchor was found by `grep -nF` in its absolute Beatnik path at that
+  HEAD, and only B8 carries an edit.
+- Beatnik's `git status --porcelain` is identical before and after.
 
 ## Known risks
 

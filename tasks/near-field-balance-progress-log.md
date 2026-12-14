@@ -889,3 +889,119 @@ Checks made by reading:
    `**Status:** NOT STARTED` with T1–T4 DONE; the sweep sets the final status.
 
 **Affects:** none
+
+## T5
+
+**Commits:** reverts, newest code commit first: `7ac4ddb` (of `3b9a373`),
+`1152e19` (`9ac0492`), `207bc07` (`abb7c6b`), `0e30bc7` (`f3ba289`),
+`8267a28` (`8497283`), `27f4b70` (`c364a41`), `bb4aa60` (`095e77c`),
+`c16b91a` (`1d21387`), `a5cf32a` (`e4933ce`), `b348e00` (`bb89405`),
+`bdb9586` (`96cfa46`), `acb069a` (`77e0061`); `c4604e3` (`[NFB-T5]`
+`Optimizations.md`); `c448b49` (hand-over note); `f38eb6e` (note records its
+own commit).
+
+**Verdict applied:** REJECT (log `## T4`, passed in `## T4 review`). Nothing
+was built, compiled or submitted.
+
+**Beatnik `git -C /g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik status --porcelain`,
+first thing in the session** (HEAD `b70cfa63b1738de640f9d45f8c3944b3fa9870ef`):
+
+```
+ M tasks/ff-evaluate-overheads.md
+?? commands.sh
+?? "paper/From PME to FMM_ A Modern Approach to Long-Range Force Calculation in GROMACS - 478900c474.pdf"
+?? reports/rising_bubble_python_beatnik/
+?? reports/steve_large_rollup/
+?? reports/steve_profiling/
+?? reports/steve_profiling2/
+?? scripts/tuolumne/kchg_probe.flux
+?? tasks/ff-evaluate-overheads_T3a.md
+?? tuolumne1031-profile_bubble-273321.core
+?? tuolumne1043-profile_bubble-3161656.core
+```
+
+**Same command, last thing before the closing commit:** identical, line for
+line (the eleven lines above). Beatnik was touched only by `grep`, `Read`,
+`git rev-parse` and `git status --porcelain` (and one `git diff --quiet HEAD`
+over the named files, which printed nothing and confirmed they match HEAD).
+
+**Branch check:** `git log --format='%h %s' origin/develop..HEAD` before the
+reverts listed exactly the 12 `[NFB-T*]` code commits the prompt named.
+`origin/develop` is `d5fe89dcdd0ab1d31ff5123e6d49cab1748798aa`, equal to
+`git merge-base origin/develop HEAD`, so it is `<pre-T1 origin/develop>`.
+
+**Reverts:** `git revert --no-edit <sha>` once per commit, newest first; all
+12 applied without conflict.
+- `git diff d5fe89d..HEAD -- src tests examples scripts README.md docs`:
+  empty (0 bytes).
+- `git grep -n 'PartitionWeight\|partition_weight\|p2p_leaf_work\|partition-weight\|near_field_balance' -- src tests examples scripts README.md docs`:
+  empty, rc=1.
+- `grep -n 'Balance near-field P2P work' Optimizations.md`:
+  `48:- **Balance near-field P2P work across ranks.** Weighting ParMETIS`.
+
+**B1–B9 anchors** (`grep -nF`, at Beatnik `b70cfa6`; `$B` =
+`/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik`):
+
+| § | Command | Output |
+| --- | --- | --- |
+| B1 | `grep -nF 'enum class FmmEmptyLeafPairs' $B/src/Beatnik_Types.hpp` | `233:enum class FmmEmptyLeafPairs` |
+| B2 | `grep -nF 'FmmEmptyLeafPairs empty_leaf_pairs' $B/src/Beatnik_Params.hpp` | `516:    FmmEmptyLeafPairs empty_leaf_pairs = FmmEmptyLeafPairs::All;` |
+| B3 | `grep -nF 'switch ( _params.empty_leaf_pairs )' $B/src/Beatnik_FarFieldInterface.hpp` | `1195:        switch ( _params.empty_leaf_pairs )` |
+| B4 | `grep -nF 't["br-fmm-empty-leaf-pairs"]' $B/examples/02_adaptive_mesh_bubble/InputFile.hpp` | `558:    t["br-fmm-empty-leaf-pairs"] = {` |
+| B5 | `grep -nF 'empty_leaf_pairs=<all\|near_occupied>' $B/examples/02_adaptive_mesh_bubble/profile_bubble.cpp` | `53: *       complete_octants=<0\|1> empty_leaf_pairs=<all\|near_occupied>` |
+| B6 | `grep -nF 'CONFIG_FIELDS = (' $B/scripts/tuolumne/steve_profiling/parse_profile.py` | `77:CONFIG_FIELDS = ("theta", "ncrit", "maintain_policy", "complete_octants",` |
+| B7 | ``grep -nF '\| `--br-fmm-empty-leaf-pairs`' $B/README.md`` | ``470:\| `--br-fmm-empty-leaf-pairs` \| `empty_leaf_pairs` \| `all` \| **No Python counterpart.** …`` |
+| B8 | `grep -nF 'Balance near-field work, not vertex count' $B/Optimizations.md` | `50:- **Balance near-field work, not vertex count, across ranks.** Strong scaling of` |
+| B9 | `grep -nF 'canopy@develop +profiling profiling_level=2' $B/systems/tuolumne/spack.yaml` | `16:  - canopy@develop +profiling profiling_level=2 amdgpu_target=gfx942 …` |
+
+**Beatnik anchors that moved since `035c18a`** (the design keeps its
+`035c18a` numbers; the note uses these):
+- B1 `enum class FmmEmptyLeafPairs`: `:212` → `:233`.
+- B2 `FmmEmptyLeafPairs empty_leaf_pairs`: `:490` → `:516`.
+- B3 `empty_leaf_pairs` switch in `buildConfig`: `:1191-1199` → `:1195`
+  (`buildConfig` at `:1152`).
+- B4 help text `:1183-1186` → `:1184`; knob comment `:494-504` → `:497`;
+  the option table entry stays at `:558`.
+- B5 `### BEATNIK_PROFILE config` printf `:316-335` → `:319`; the grammar
+  comment (`:53`) and `--help` grammar (`:236`) did not move.
+- B6 `CONFIG_FIELDS` did not move (`:77-78`).
+- B7 FMM-tunables sentence `:452-456` → `:454`; `:370`, `:470`, `:497` and
+  `:512` did not move.
+- B8 the entry "Balance near-field work, not vertex count, across ranks":
+  `:65-78` → `:50-62`.
+- B9 had no line anchor in the design; its anchor is the `canopy` spec line
+  `systems/tuolumne/spack.yaml:16` (the env's `develop:` entry for `canopy`
+  is `:36-37`).
+
+**Decisions:**
+- Set by the prompt: the **Do** steps ran in the order reverts →
+  `Optimizations.md` → note, not note → tree changes, because the note's
+  header lists the revert and `Optimizations.md` SHAs. A commit cannot hold
+  its own SHA, so the follow-up `docs(tasks)` commit `f38eb6e` adds the
+  note's SHA (`c448b49`) to its header. No exit criterion changed.
+- Set by the prompt: reverts by `git revert --no-edit`, one commit each,
+  git's default `Revert "[NFB-T…] …"` messages.
+- Set by the prompt: the `Optimizations.md` entry replaces the bullet
+  "Avoid the second ParMETIS solve under `NearFieldWork`" (it named
+  `_partition_cells`, which the reverts remove, and was added by the
+  `docs(tasks)` commit `8e1091f`, so no revert touched it). The entry names
+  neither R2 nor R4, and names the R1 signature at every np and R3's extra
+  `RankImbalance` Rebalances, plus one sentence on T1's PartKway rerun.
+- Mine: the entry and the note give the $P_{\text{inter}}$ range over every
+  `near-field` arm as 2.0–7.4, not the prompt's 2.0–7.2. 7.2 is the `ex`
+  maximum (7.24 at np 64); the `adm` np 64 arm has 7.39, and the sentence
+  covers every arm. The targeted work imbalance range 0.06–0.11 covers both
+  policies.
+- Mine: the entry closes with one sentence saying a further attempt should
+  first find what the per-rank inter-kernel time tracks.
+- Mine: anchors are quoted as `grep -nF` (fixed string) because B5 and B6
+  contain `|` and `(`.
+- Mine: B9's anchor is in `systems/tuolumne/spack.yaml` rather than
+  `systems/tuolumne/claude.md`, since the spack.yaml line is the dependency
+  spec itself.
+- The B8 sentences are given in the note as a quoted block, to be appended
+  after `:62` of Beatnik's `Optimizations.md`. Beatnik itself was not edited.
+- The 1536 untracked `tuolumne*-maintain_replay-*.core` files in the clone's
+  root were left alone.
+
+**Affects:** none
