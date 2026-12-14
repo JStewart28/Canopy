@@ -52,7 +52,8 @@ import re
 import statistics
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+sys.dont_write_bytecode = True
+sys.path.insert(0,os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "opt_profile"))
 from opt_profile import KV, parse_replay  # noqa: E402
 
