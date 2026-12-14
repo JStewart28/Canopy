@@ -933,3 +933,54 @@ Decisions (made before this session, recorded here):
 No bug surfaced from running. Nothing bears on R4 beyond what V0 measures.
 
 **Affects:** none
+
+## T4 review
+
+**Verdict:** Passed
+**Reviewed:** `6bb48e7^..f003603`, T4's commits only: `6bb48e7` (the code
+and the bitwise test) and the [docs] commits `b5c1972`, `c98a0bf`, `bc98f50`,
+`f003603`. `4f48f4b`, `8b01feb`, `8c8221d` (T4a) and `7a67e4f` (T5) in that
+range are not T4's. `git diff 6bb48e7..HEAD -- src tests examples cmake
+CMakeLists.txt` is empty, so nothing was recompiled; the review reused
+`build-tuolumne/` and the Gate output.
+**Evidence:** implementing session's job `f3qyBK6EoW2K`, output read —
+`scripts/tuolumne/run_ctest_mncs.flux t4 '^Canopy_Test_CartesianTaylor_SERIAL$' -
+'OMP_NUM_THREADS=8 ./tests/Canopy_Test_CartesianTaylor_SERIAL
+--gtest_filter=cartesian_taylor.m2l_operators_parallel_bitwise
+--kokkos-num-threads=8'`, job log
+`$D/logs/canopy-ctest-mncs.f3qyBK6EoW2K.log`, `LastTest.log` copy
+`build-tuolumne/ctest-mncs-t4-serial.f3qyBK6EoW2K.LastTest.log`. Flux:
+COMPLETED, rc 0, queue wait 1 s, run 26.9 s. Provenance: HEAD `bc98f50`
+echoed (no `src`/`tests` change after `6bb48e7`), empty `git status
+--porcelain -- src tests`, binary md5 `1e827640…`, timestamped after the
+`6bb48e7` commit. `build-tuolumne/build_T4.log` builds only
+`Canopy_Test_CartesianTaylor_SERIAL`, `make rc=0`, no warning. Results: ctest
+1 of 1 passed, 13 gtest cases `[ OK ]`, the bitwise case at concurrency 1
+with 0 differing entries, `rc_serial=0`. The extra command printed `1368 keys,
+35 x 35 entries each, host concurrency 8, 0 differing entries` and `[  PASSED  ]
+1 test.`, `rc_extra=0`, `### gate status=0`. Failure direction: the reference
+is a plain serial `m2l_operator_block` loop in the test that never calls
+`build_m2l_operators`, compared with `==` on every entry, so a race or shared
+scratch would show at concurrency 8, the run the job made. The 8-thread
+start-up crash that blocked the first attempt (`f3qxfLTk3tNK`) is T4a's,
+reviewed Passed.
+`review_checks.py` over `6bb48e7` reported no candidates (no
+`compile_commands.json`, so clang-tidy was skipped).
+
+Reading: `build_m2l_operators` (`src/Canopy_CartesianTaylorBasis.hpp:1189-1261`)
+keeps the softening guard, then checks the two per-key guards in one serial
+loop with unchanged `Kokkos::abort` texts, so an abort happens on the calling
+thread. The `parallel_for` over `RangePolicy<DefaultHostExecutionSpace>` uses
+a `[&]` lambda. Each iteration declares its own `op[m2l_op_entries]` and writes
+only column `j` of `ops`, and a host fence follows. Nothing is shared between
+iterations except read-only `keys`, `unit_w` and `b`. The only caller
+(`src/Canopy_DownwardSweep.hpp:3233`) still makes one call per missing set,
+from host code outside any parallel region, under the
+`ilist_s4_op_table_build` timer. **Removes** holds: no serial per-key build
+loop remains, and no guard is duplicated in the lambda. The diff touches only
+the two **Fill in** files. It adds no timer key, `MPI_COMM_WORLD`,
+`KOKKOS_CLASS_LAMBDA`, `[=]` or `this->`, and no history wording. The rewritten
+header comment describes the parallel build as it is. No prompt file
+`tasks/multinode-comm-scaling_T4.md` remains. No finding.
+
+**Affects:** none
