@@ -934,7 +934,7 @@ an unsupported order.
 
 ---
 
-### C8 — Gradient-only solve — **DONE**
+### C8 — Gradient-only solve — **REJECTED** (measured, reverted)
 
 **Depends on:** none.
 
@@ -965,12 +965,13 @@ enum, a `Gradient`-only solve leaves `potential()` zero-extent, and the full
 `unit` + `regression` suites build and pass at ranks 1–6 with no remaining
 `bool` overload in the tree.
 
-**Met.** By T1 of `tasks/solve-work-trim.md` (log `## T1` in
-`tasks/solve-work-trim-progress-log.md`), which implemented this task as
-`Canopy::SolveOutputs` (`Potential`, `Gradient`, `PotentialAndGradient`) with
-no `bool` overload. Its exit criterion replaces this one: the full suites were
-not run. The mechanical call-site edits were compiled, and LaplaceSolve,
-CartesianTaylorSolve and P2P were run (that design's Deliberate deviations).
+**Rejected.** T1 of `tasks/solve-work-trim.md` implemented this task on
+branch `opt/solve-work-trim` as `Canopy::SolveOutputs` (`Potential`,
+`Gradient`, `PotentialAndGradient`). Its V1 measured the gradient-only mode
+against both outputs on the 483k replay: `rep_exact_*:solve:p2p_total+l2p`
+−0.12 % (jobs `f3qxhkbWrXnX`, `f3qxjPRqMzwZ`), so the acceptance rule
+rejects it and the branch is not merged into `develop` (log `## V1` in
+`tasks/solve-work-trim-progress-log.md`). `solve` keeps its `bool`.
 
 ---
 

@@ -854,11 +854,16 @@ or dropping fences between independent launches, would cut it.
 
 ### A gradient-only solve
 
-`Solver::solve(particles, SolveOutputs::Gradient)` skips the potential's
-allocation, zeroing, P2P accumulation and L2P store. Both bases'
-`l2p_evaluate` still compute the L2P potential. Whether the gradient-only mode
-saves time is not measured yet: task V1 of `tasks/solve-work-trim.md`
-measures it on `examples/06_maintain_replay` (`--solve-outputs gradient`).
+`Solver::solve(particles, bool compute_gradient)` always allocates and zeroes
+the potential, and P2P (`phi[c] += qj * inv_r` in `src/Canopy_P2P.hpp`) and
+both bases' `l2p_evaluate` always accumulate it. A caller that needs only the
+gradient pays for it anyway. Replacing the `bool` with an enum (potential,
+gradient, both) lets each phase skip what is not asked for. This is task C8
+of `tasks/canopy0.md`, not implemented: measured with no gain. Branch
+`opt/solve-work-trim` implemented it (`Canopy::SolveOutputs`, T1 of
+`tasks/solve-work-trim.md`) and measured `rep_exact_*:solve:p2p_total+l2p` on
+the 483k replay at −0.12 % (jobs `f3qxhkbWrXnX`, `f3qxjPRqMzwZ`), so it was
+reverted and is not merged into `develop`.
 
 ### Per-cell source radius in the MAC
 
