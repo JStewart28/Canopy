@@ -487,3 +487,88 @@ recorded in the T2 section. No prompt file `tasks/multinode-comm-scaling_T2.md`
 remains. No finding.
 
 **Affects:** none
+
+## T3
+
+**Commits:** `f6265ac` ([T3]: send marks over owned cells), `4467377` and
+`b4b245e` ([docs]: the Gate script, then its job-ID fix), and the [docs]
+commit that marks T3 DONE (this section, the design doc).
+**Jobs:** both through `scripts/tuolumne/run_ctest_mncs.flux t3
+'^Canopy_Test_CommunicationPlan_MPI_SERIAL_np_[1-6]$' -` on pdebug, 1 node,
+about 1 min each.
+- `f3qxV9RYQKXd` (at `b4b245e`) is the exit-criterion run. Log
+  `/p/lustre5/stewartj/Canopy/opt_multinode_comm_scaling/logs/canopy-ctest-mncs.f3qxV9RYQKXd.log`,
+  `LastTest.log` copied to
+  `build-tuolumne/ctest-mncs-t3-serial.f3qxV9RYQKXd.LastTest.log`. Flux
+  COMPLETED rc 0; np 1–6 Passed; `rc_serial=0`, `### gate status=0`. The
+  three TESTs each have 21 `[ OK ]` lines (one per rank over np 1–6) and no
+  `FAILED`. Pass direction, with the `nprocs > 1` non-empty-traffic assertion
+  (`tests/tstCommunicationPlan.hpp:699`) exercised at np 2–6.
+- `f3qxUS6Byg6b` (at `4467377`) passed identically with the same binary md5,
+  but its provenance printed `jobid: nojob` and its copy is
+  `build-tuolumne/ctest-mncs-t3-serial.nojob.LastTest.log`: inside a
+  `flux batch` instance `FLUX_JOB_ID` is unset. `b4b245e` reads the ID from
+  `flux getattr jobid` (as f58), and the rerun above shows it.
+
+Build: `build-tuolumne/`, one `make -j 32
+Canopy_Test_CommunicationPlan_MPI_SERIAL`, output in
+`build-tuolumne/build_T3.log`, rc 0, `grep -ci warning` = 0. Binary
+`build-tuolumne/tests/Canopy_Test_CommunicationPlan_MPI_SERIAL` md5
+`ecaeb3d2ee5059f3b0be37dcc2daff7a`. Keep these outputs: the review reuses them.
+`.clang-tidy` and `compile_commands.json` do not exist, so clang-tidy was not
+run.
+
+**Decisions (settled before this session):**
+- The Gate takes `<tag> '<serial regex>' '<hip regex or ->' ['<extra command>']`,
+  full anchored regexes; `-` skips HIP.
+- `_owned_slot` is a `std::vector<int>`, `_n_owned` an `int`, both filled in
+  `build_index_tables`'s `_cell_owner` loop.
+- The `std::logic_error` for a −1 slot is checked at both send-mark sites.
+
+**Decisions (this session):**
+- `_owned_slot` numbers owned cells in cell-list order (`_n_owned++` as the
+  loop meets them). The marks are indexed `slot * _nprocs + rank`, sized
+  `_n_owned * _nprocs` as `std::size_t`.
+- The Gate's part order is SERIAL ctest, then the extra command, then HIP.
+  The extra command runs whatever the SERIAL rc, so a regeneration (T6
+  step 7) is not skipped by an expected SERIAL failure; it runs before the HIP
+  exports, i.e. in the SERIAL environment, with the script's
+  `OMP_NUM_THREADS=8` (a command may override it, as T4's does).
+- The provenance lists binaries from `ctest -N -R <regex>` inside the job,
+  stripping `_np_<n>`, so a non-MPI stem (T4's
+  `Canopy_Test_CartesianTaylor_SERIAL`) is found too.
+- The script is committed without the executable bit (the loop's guard
+  refused `chmod +x`). `flux batch` and the wrapper do not need it.
+- Cosmetic doc fixes: Approach's emitter ranges and the Conventions/Approach
+  precedent `:1083-1087` → `:1088-1092` (shifted by 5 lines of new members and
+  comment). The Problem section's `:369-378`/`:1401-1405` describe the
+  pre-T3 state and were left.
+
+**Gate interface (for T4, T6, V0):** `flux batch
+scripts/tuolumne/run_ctest_mncs.flux <tag> '<serial regex>' '<hip regex or ->'
+['<extra command>']`, or the loop wrapper with the same arguments after `--`.
+It echoes `rc_serial`, then `rc_extra` if an extra command was given, then
+`rc_hip` unless the HIP regex is `-`, and ends `### gate status=<0|1>`; the
+job exits 1 if any echoed rc is non-zero. `LastTest.log` copies are
+`build-tuolumne/ctest-mncs-<tag>-{serial,hip}.<jobid>.LastTest.log`; the job
+log is `$D/logs/canopy-ctest-mncs.<jobid>.log`. Walltime 20 min: a
+multi-stem SERIAL+HIP run (T6, V0) may need more; raise `--time-limit` in the
+script if so. This matches the design's Shared definitions; the only
+additions are the `### gate status=` line and the part order above.
+
+**Mark sizes at T2's scale.** T2's step 4 table gives `2 × cells × np` =
+756,224 / 1,512,448 / 3,024,896 B at np 16 / 32 / 64 (cells = 23,632). Now
+the two send marks are `2 × n_owned × np` B. `n_owned` was not recorded per
+rank; with about 23.1k non-shared cells split over np ranks (T2/T6 reference)
+it is about 23.1k / np on average, so `2 × n_owned × np` ≈ 46 kB at every np
+(more on a rank above the average). The two `O(cells)` receive/ghost marks
+add `2 × 23,632` B unchanged.
+
+**Optimizations:** none noticed beyond what T2 recorded.
+
+**Affects:**
+- T4, T6, V0: the Gate exists with the interface above; the extra command
+  runs regardless of the SERIAL rc and before the HIP pass. A run that needs
+  more than 20 min must raise the script's `--time-limit`.
+- V0: T3's metric (`commplan_dtt_traversal`) compares a build with these
+  marks against `$D/runs_T2`.

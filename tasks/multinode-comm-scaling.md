@@ -183,9 +183,9 @@ total over a run falls.
 - **T3: send marks over owned cells.** In both emitters a send mark is
   touched only for a cell this rank owns:
   - `emit_m2l_pair_indexed` reaches `_m2l_send_mark` only when
-    `os == _rank` (`:1339-1347`);
+    `os == _rank` (`:1347-1361`);
   - `emit_p2p_pair_indexed` reaches `_p2p_send_mark` only for an owned
-    target `t` (`:1358-1384`).
+    target `t` (`:1370-1402`).
 
   `OWNER_SHARED` is never `_rank`. So the marks are indexed by a compact
   owned slot (`_owned_slot[i]`, −1 for a cell this rank does not own) times
@@ -198,7 +198,7 @@ total over a run falls.
   `KOKKOS_INLINE_FUNCTION`) of one key, written to its own column.
   - The loop becomes a `Kokkos::parallel_for` over
     `Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>`, in the precedent
-    style of `src/Canopy_CommunicationPlan.hpp:1083-1087`.
+    style of `src/Canopy_CommunicationPlan.hpp:1088-1092`.
   - The per-key guards (`max_d` range, `unit_w[max_d] > 0`) move to a serial
     pass before the parallel loop, so an abort happens on the calling thread
     with its message intact.
@@ -288,7 +288,7 @@ Rules (the Conventions table repeats them as checkable rows):
 | `comm_wait` is placed only where every rank of that component's `_comm` arrives on every call: function entry, or a block every rank enters (the M2M Allreduce block is entered on all ranks because the shared-cell list is replicated). It is never placed inside a branch on rank-local data. | A barrier some rank skips deadlocks the job. | by reading; T1 lists each site's reachability argument in the log |
 | The wait switch, like `set_reporting`, must be set identically on every rank. It is a no-op without `CANOPY_ENABLE_PROFILING`, and with it off no barrier is called. | Collective precondition; profiling must not change production. | by reading `comm_wait` |
 | Results unchanged. T3's plan lists equal the hash-driven build's. T4's columns are bitwise equal to a serial per-key `m2l_operator_block` loop. T6 changes the partition at np ≥ 2 on small graphs: it is judged by `TreePartitioner`, by `LaplaceSolve`'s `crossRankAgreement` and `matchesDirectSum`, and by the regenerated np 2 `bitForBitArtifacts` records. | Every change here is cost-only except T6's partition. | `testIndexedMatchesLegacy*`; T4's bitwise case; T6's Gate |
-| Host-parallel loops use `Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>` with a `[&]` lambda; each iteration writes only its own column; no shared scratch outside the lambda. | Precedent (`src/Canopy_CommunicationPlan.hpp:1083-1087`); a hoisted `op[]` buffer is a race. | by reading; T4's bitwise case at 8 threads |
+| Host-parallel loops use `Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>` with a `[&]` lambda; each iteration writes only its own column; no shared scratch outside the lambda. | Precedent (`src/Canopy_CommunicationPlan.hpp:1088-1092`); a hoisted `op[]` buffer is a race. | by reading; T4's bitwise case at 8 threads |
 | Device kernels (T5/T6 only): `KOKKOS_LAMBDA` capturing local copies; no `this`, `[=]` or `KOKKOS_CLASS_LAMBDA`; functions called in kernels are `KOKKOS_INLINE_FUNCTION`. | A captured `this` is a host pointer on the GPU. | `git diff origin/develop...HEAD -- src \| grep -nE 'KOKKOS_CLASS_LAMBDA\|\[=\]\|this->'` empty |
 | Every View names its memory space and is labelled. Host reads of device data follow a fence or `deep_copy`. Each new timer scope ends with a fence or host copy. No View construction per call outside a capacity check. | Timers do not fence on their own; no hot-path allocation. | by reading |
 | MPI: only `_comm` of the owning component, never `MPI_COMM_WORLD` in `src/`. Every request completes (`MPI_Waitall`) before its buffer is reused or freed. GPU-aware sends use buffers that are fenced before the call. | Correct collectives and GPU-aware hand-offs. | `git diff origin/develop...HEAD -- src \| grep -n MPI_COMM_WORLD` empty; by reading |
@@ -340,9 +340,11 @@ Rules (the Conventions table repeats them as checkable rows):
   `ilist_s4_op_table_build` (`src/Canopy_DownwardSweep.hpp:3196-3197`) and
   builds only the keys missing from the cache (`:3168-3243`).
 - `build_all_interaction_lists_indexed` assigns `_m2l_send_mark` and
-  `_p2p_send_mark` at `n * _nprocs` on every build
-  (`src/Canopy_CommunicationPlan.hpp:1401-1405`). `n` is the full cell list's
-  size.
+  `_p2p_send_mark` at `_n_owned * _nprocs` on every build
+  (`src/Canopy_CommunicationPlan.hpp:1420-1424`). They are indexed by
+  `_owned_slot[cell] * _nprocs + rank`; `build_index_tables` fills
+  `_owned_slot` (−1 for a cell this rank does not own) and `_n_owned` beside
+  `_cell_owner`. The receive and ghost marks stay `O(cells)`.
 - Steady maintenance under `ExactTopology` rebalances on every evaluation. It
   calls `_finish_topology_change`, which repartitions, rebuilds the comm plan
   and invalidates the interaction list (`src/Canopy_Solver.hpp:1047-1083`).
@@ -524,7 +526,7 @@ np 16 to 64. The log, `## T2`, has the step 3 table (five comm keys × np 16,
 task with the metric `rep_exact_np64:maintain:repartition` against
 `$D/runs_T2`.
 
-### T3 — Send marks over owned cells — **NOT STARTED**
+### T3 — Send marks over owned cells — **DONE**
 **Depends on:** T1
 **Fill in:**
 - `src/Canopy_CommunicationPlan.hpp`:
@@ -560,6 +562,16 @@ bytes".
   of sends and receives (`tests/tstCommunicationPlan.hpp:699`, the `nprocs > 1`
   block of `testIndexedMatchesLegacy`). A mis-indexed mark that dropped or
   doubled a send would therefore fail it, not pass vacuously.
+
+**Met.** Gate job `f3qxV9RYQKXd` (`t3`, HEAD `b4b245e`, binary md5
+`ecaeb3d2…`) ends `rc_serial=0`, `### gate status=0`: SERIAL np 1–6 of
+`CommunicationPlan` all passed. Its `LastTest.log` has 21 `[ OK ]` lines (one
+per rank, 1+…+6) and no `FAILED` for each of `testIndexedMatchesLegacyDeep`,
+`testIndexedMatchesLegacyBasic` and `liveSetIndexedMatchesLegacy`, so every
+np run ran all three, and the np > 1 non-empty-traffic assertion ran at
+np 2–6. `build-tuolumne/build_T3.log` (one `make -j 32
+Canopy_Test_CommunicationPlan_MPI_SERIAL`, rc 0) has no warning. No send-mark
+index or assign remains over the full cell count.
 
 ### T4 — S4 over host threads — **NOT STARTED**
 **Depends on:** T1
