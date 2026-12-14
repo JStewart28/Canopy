@@ -40,7 +40,7 @@ off its distinct-key list. It does not build a set.
 `TIMER_ILIST_S3_INSTRUMENTATION`, and `dense_key_classify` defaults to `true`
 in Canopy (`src/Canopy_Solver.hpp:170`) and in Beatnik
 (`/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/src/Beatnik_Params.hpp:532`). That landed as opt-ilist-build T2
-(commit `0e34dc4`). Its V1 measured `lap_*,ct_*:warmB:ilist_s3_instrumentation`
+(`fee4db3`, the squash merge of PR #26; `0e34dc4` on the pre-squash branch). Its V1 measured `lap_*,ct_*:warmB:ilist_s3_instrumentation`
 at 6.093e-03 s before and 4.41e-06 s after, +99.9 %
 (`tasks/opt-ilist-build-progress-log.md`, `## T2` and the V1 compare at line
 950). The 11–33 % figure in Beatnik's entry was measured before that change.
@@ -341,7 +341,7 @@ these fields:
 - The demanded-key count is O(1) on the default dense path
   (`src/Canopy_DownwardSweep.hpp:2968-2981`). Beatnik's `Optimizations.md`
   carries the pre-opt-ilist-build 11–33 % entry (`/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/Optimizations.md:145-149`).
-- `tasks/handover_solve-work-trim.md` does not exist.
+- `tasks/handover_solve-work-trim.md` holds its header and `## B1` (S1).
 
 ## Progress log
 
@@ -362,7 +362,16 @@ binaries and job outputs named on the implementing section's `**Commits:**` and
 
 ## Task sequence
 
-### S1 — Hand over the deletion of Beatnik's stale demanded-key entry — **NOT STARTED**
+### S1 — Hand over the deletion of Beatnik's stale demanded-key entry — **DONE**
+
+**Met.** `grep -n "std::unordered_set<M2LKey" src/Canopy_DownwardSweep.hpp`
+finds one set, at `:2612`, inside `if ( !_dense_key_classify )` (`:2351`,
+closing at `:2759`); the dense path's count is at `:2968-2981`. Both
+`dense_key_classify` defaults read `true` (`src/Canopy_Solver.hpp:170`,
+Beatnik `Beatnik_Params.hpp:532`). `tasks/handover_solve-work-trim.md` has
+the four header lines and `## B1`; the hand-over grep counts 5 fields for 1
+section. Beatnik read at `035c18a`. Nothing was built or run, and nothing
+under `/g/g20/stewartj/spack_envs/` was written. See the log's `## S1`.
 
 **Depends on:** none.
 
@@ -374,7 +383,7 @@ section `## B1 — Delete the stale demanded-key Optimizations.md entry`.
 **Reference:** `src/Canopy_DownwardSweep.hpp:2968-2981` (count off the
 distinct list), `src/Canopy_Solver.hpp:170` and
 `/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/src/Beatnik_Params.hpp:532` (dense path default on both sides),
-`tasks/opt-ilist-build-progress-log.md` `## T2` (commit `0e34dc4`) and its V1
+`tasks/opt-ilist-build-progress-log.md` `## T2` (`fee4db3`, the squash merge of PR #26; `0e34dc4` on the pre-squash branch) and its V1
 compare (+99.9 % on `ilist_s3_instrumentation`). The entry is
 `/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/Optimizations.md:145-149`. The file format is Approach, "The hand-over
 file".
@@ -390,14 +399,14 @@ file".
    - **Target:** `/g/g20/stewartj/spack_envs/tuolumne_beatnik/beatnik/Optimizations.md`,
      lines 145-149 at the recorded Beatnik commit, the bullet beginning
      "**Profiling builds' demanded-key set costs 11–33 % of stage 3.**".
-   - **Applies when:** now. Canopy `develop` already contains `0e34dc4`.
+   - **Applies when:** now. Canopy `develop` already contains `fee4db3`.
    - **Edit:** delete that whole bullet (quote it).
    - **Evidence:** the dense stage-3 path reads the count off its distinct-key
      list and builds no set (`src/Canopy_DownwardSweep.hpp:2968-2981`, quoted:
      `_m2l_demanded_op_count = min( n_distinct, M2L_DEMAND_COUNT_CAP )`);
      `dense_key_classify` defaults to `true` in Canopy
      (`src/Canopy_Solver.hpp:170`) and Beatnik (`Beatnik_Params.hpp:532`);
-     opt-ilist-build T2, commit `0e34dc4`, measured
+     opt-ilist-build T2, in `develop` as `fee4db3`, measured
      `ilist_s3_instrumentation` 6.093e-03 s → 4.41e-06 s (+99.9 %). The
      entry's 11–33 % predates that commit.
    - **Verify:** `grep -n "demanded-key set" Optimizations.md` in Beatnik
