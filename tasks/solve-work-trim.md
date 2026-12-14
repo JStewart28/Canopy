@@ -326,6 +326,10 @@ these fields:
 - No `SolveOutputs` type exists. `maintain_replay` has no `--solve-outputs`
   option (usage at `examples/06_maintain_replay/maintain_replay.cpp:384-419`)
   and calls `solve( particles, true )` (`:671-673`).
+- `Canopy_Test_P2P_*` does not compile: `tests/tstP2P.hpp:449-450` passes a
+  three-element bounding-box tolerance to a `TreeBuilder` constructor that
+  takes six (`Known_issues.md`, "The `P2P` `unit` test target does not
+  compile"). T1 repairs it.
 - `README.md:843-850` has the Future Optimizations entry "A gradient-only
   solve", which points at canopy0 C8 (NOT STARTED).
 - Beatnik, read at commit `035c18a`: `Impl::solve( aosoa_type& )` (decl
@@ -436,7 +440,8 @@ file".
 `src/Canopy_P2P.hpp` (`execute` and its comment at `:225-244`), every caller in
 the Callers table except Beatnik, `examples/06_maintain_replay/maintain_replay.cpp`
 (`--solve-outputs`), `README.md`, `tests/tstLaplaceSolve.hpp`,
-`tests/tstCartesianTaylorSolve.hpp`, `tasks/canopy0.md` (C8),
+`tests/tstCartesianTaylorSolve.hpp`, `tests/tstP2P.hpp` (its `TreeBuilder`
+construction at `:449`), `Known_issues.md`, `tasks/canopy0.md` (C8),
 `scripts/tuolumne/run_ctest_swt_T1.flux` (new).
 
 **Removes:** the `bool compute_gradient` parameter of `Solver::solve`,
@@ -444,7 +449,8 @@ the Callers table except Beatnik, `examples/06_maintain_replay/maintain_replay.c
 every comment describing it (`src/Canopy_DownwardSweep.hpp:103-106`,
 `:296-303`; `src/Canopy_P2P.hpp:229-243`). The `bool compute_gradient` locals
 in `example_full_fmm.cpp:201` and `gravity_solve.cpp:176`. The
-`compute_gradient` spellings in `README.md:116-121` and `:219`.
+`compute_gradient` spellings in `README.md:116-121` and `:219`. The
+`Known_issues.md` entry "The `P2P` `unit` test target does not compile".
 
 **Reference:** Approach, "The enum" and "Callers". The gradient branch's
 zero-extent pattern is at `src/Canopy_Solver.hpp:451-460`. P2P's guarded
@@ -455,6 +461,14 @@ gradient stores are at `src/Canopy_P2P.hpp:1220-1236`.
    Approach states.
 2. Update every caller found by the Callers grep. Map `true` →
    `PotentialAndGradient` and `false` → `Potential`.
+   `tests/tstP2P.hpp:449-450` passes `std::array<double, 3>` to the
+   `TreeBuilder` constructor, which takes `std::array<double, 6>`
+   (`src/Canopy_TreeBuilder.hpp:373-374`), so `Canopy_Test_P2P_*` does not
+   compile. Change it to the six-element form the file's other constructions
+   use (`:116-117`), fix any further compile error from the same signature
+   drift, and delete the `Known_issues.md` entry. A P2P case that then fails
+   for a reason T1 did not cause is recorded in `Known_issues.md`, and the
+   session stops for the user rather than fixing it.
 3. `maintain_replay`: add `--solve-outputs both|gradient` (default `both`) to
    the option table, `print_usage` and the file-header comment. The `solve`
    lambda passes the chosen value. `--gradient-out`/`--gradient-ref` work in
