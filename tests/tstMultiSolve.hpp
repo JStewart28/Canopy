@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -212,7 +213,10 @@ struct MaintenanceDispatch;
 // after the loop gives ilist_builds[num_steps]. reason is the
 // MaintenanceReport::Reason as an int. setup_pruned_leaves is setup()'s
 // num_pruned_leaves; first_grad (rank 0 only) is the first solve's gradient,
-// 3 per particle, indexed by GlobalId.
+// 3 per particle, indexed by GlobalId. setup_imbalance is setup()'s
+// rank_imbalance; setup_work_imbalance is the work imbalance after setup()
+// computed by the test (max over ranks of the owned leaves' summed
+// p2p_leaf_work / mean - 1, 0 when the sum is 0).
 struct MaintainTrace
 {
     std::vector<int> action;
@@ -222,6 +226,8 @@ struct MaintainTrace
     std::vector<double> imbalance;
     std::vector<int> ilist_builds;
     int setup_pruned_leaves = 0;
+    double setup_imbalance = 0.0;
+    double setup_work_imbalance = 0.0;
     std::vector<double> first_grad;
 };
 
@@ -286,13 +292,17 @@ inline void testMultiStepGravity(
     // trace: if non-null, filled per step (see MaintainTrace), identically
     //   on every rank.
     // empty_leaf_pairs: FmmConfig::empty_leaf_pairs.
+    // partition_weight, rebalance_imbalance_tolerance: the FmmConfig fields.
     bool clustered = false, double mac_theta_override = 0.0,
     long long* out_max_fallback_total = nullptr,
     double probe_field_tol = 0.0, bool complete_octants = false,
     Canopy::MaintainPolicy maintain_policy =
         Canopy::MaintainPolicy::ExactTopology,
     double max_leaf_occupancy_factor = 2.0, MaintainTrace* trace = nullptr,
-    Canopy::EmptyLeafPairs empty_leaf_pairs = Canopy::EmptyLeafPairs::All )
+    Canopy::EmptyLeafPairs empty_leaf_pairs = Canopy::EmptyLeafPairs::All,
+    Canopy::PartitionWeight partition_weight =
+        Canopy::PartitionWeight::ParticleCount,
+    double rebalance_imbalance_tolerance = 0.10 )
 {
     using namespace MultiSolveTest;
 
@@ -466,11 +476,36 @@ inline void testMultiStepGravity(
     cfg.maintain_policy = maintain_policy;
     cfg.max_leaf_occupancy_factor = max_leaf_occupancy_factor;
     cfg.empty_leaf_pairs = empty_leaf_pairs;
+    cfg.partition_weight = partition_weight;
+    cfg.rebalance_imbalance_tolerance = rebalance_imbalance_tolerance;
     Solver_t solver( MPI_COMM_WORLD, cfg );
     solver.template setup<Position, Charge>( particles,
                                              num_particles_per_rank );
     if ( trace )
+    {
         trace->setup_pruned_leaves = solver.last_maintenance().num_pruned_leaves;
+        trace->setup_imbalance = solver.last_maintenance().rank_imbalance;
+        long long local_work = 0;
+        for ( const std::int64_t w :
+              solver.comm_plan().p2p_leaf_work( solver.builder().cells() ) )
+            if ( w > 0 )
+                local_work += w;
+        std::vector<long long> all_work( nprocs, 0 );
+        MPI_Allgather( &local_work, 1, MPI_LONG_LONG, all_work.data(), 1,
+                       MPI_LONG_LONG, MPI_COMM_WORLD );
+        long long max_work = 0;
+        long long sum_work = 0;
+        for ( const long long w : all_work )
+        {
+            max_work = std::max( max_work, w );
+            sum_work += w;
+        }
+        trace->setup_work_imbalance =
+            sum_work > 0 ? static_cast<double>( max_work ) * nprocs /
+                                   static_cast<double>( sum_work ) -
+                               1.0
+                         : 0.0;
+    }
     if ( complete_octants && rank == 0 )
     {
         std::printf( "[t2-multisolve] case %s nprocs %d setup cells %d "
@@ -1755,7 +1790,10 @@ TEST( MultiSolve, AutoRebalance )
 //---------------------------------------------------------------------------//
 inline void testAutoAdmissibleArm(
     const char* label, double factor, MaintainTrace& trace, int counts[3],
-    Canopy::EmptyLeafPairs empty_leaf_pairs = Canopy::EmptyLeafPairs::All )
+    Canopy::EmptyLeafPairs empty_leaf_pairs = Canopy::EmptyLeafPairs::All,
+    Canopy::PartitionWeight partition_weight =
+        Canopy::PartitionWeight::ParticleCount,
+    double rebalance_imbalance_tolerance = 0.10 )
 {
     testMultiStepGravity( MultiSolveTest::Mode::Auto, label,
                           /*npp=*/200, /*nsteps=*/8,
@@ -1769,7 +1807,8 @@ inline void testAutoAdmissibleArm(
                           /*probe_field_tol=*/1.9e-6,
                           /*complete_octants=*/true,
                           Canopy::MaintainPolicy::AdmissibleTopology, factor,
-                          &trace, empty_leaf_pairs );
+                          &trace, empty_leaf_pairs, partition_weight,
+                          rebalance_imbalance_tolerance );
 }
 
 // Rank 0 prints one line per arm: the action counts, each step's
@@ -1869,6 +1908,106 @@ TEST( MultiSolve, AutoAdmissible )
                 t.reason[s] == static_cast<int>( Reason::LeafOccupancy );
         EXPECT_GT( occupancy, 0 )
             << "a factor of 1.0001 never rejected the tree for occupancy";
+    }
+}
+
+//---------------------------------------------------------------------------//
+// NearFieldWorkPartition: FmmConfig::partition_weight = NearFieldWork.
+// Exact arm: AutoMaintain's configuration and trajectory bounds on the
+// clustered fixture; the bounds compare against brute force and do not depend
+// on the partition. Admissible arm: AutoAdmissible's factor-2 arm; every
+// rank_imbalance is finite, RankImbalance does not reject every step, and at
+// np >= 2 setup()'s rank_imbalance is the work imbalance the test computes
+// from p2p_leaf_work. Failure direction (np >= 2): the same arm with
+// rebalance_imbalance_tolerance 0 rejects at least one step for
+// RankImbalance, so the work metric is live.
+//---------------------------------------------------------------------------//
+TEST( MultiSolve, NearFieldWorkPartition )
+{
+    using namespace MultiSolveTest;
+    using Solver_t =
+        Solver<TEST_MEMSPACE, TEST_EXECSPACE, double, P_ORDER, /*NComps=*/1>;
+    using Reason = Solver_t::MaintenanceReport::Reason;
+    const auto work = Canopy::PartitionWeight::NearFieldWork;
+
+    int rank, nprocs;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+
+    auto rank_imbalance_steps = []( const MaintainTrace& t ) {
+        int n = 0;
+        for ( int r : t.reason )
+            n += r == static_cast<int>( Reason::RankImbalance );
+        return n;
+    };
+    auto print_work = [&]( const char* label, const MaintainTrace& t ) {
+        if ( rank == 0 )
+        {
+            std::printf( "[nfb-t2] arm %s nprocs %d setup_imbalance %.6f "
+                         "setup_work_imbalance %.6f rank_imbalance_steps %d "
+                         "of %zu\n",
+                         label, nprocs, t.setup_imbalance,
+                         t.setup_work_imbalance, rank_imbalance_steps( t ),
+                         t.reason.size() );
+            std::fflush( stdout );
+        }
+    };
+
+    // ---- exact arm ----
+    {
+        int counts[3] = { 0, 0, 0 };
+        testMultiStepGravity( Mode::Auto, /*case=*/"NearFieldWork",
+                              /*npp=*/200, /*nsteps=*/5,
+                              /*dt=*/1.0e-3, /*drift_multiplier=*/5.0,
+                              /*ncrit=*/16, /*max_depth=*/6,
+                              /*tree_tol=*/0.1, /*repl_depth=*/2,
+                              // AutoMaintain's bounds.
+                              /*pos_tol=*/4.5e-4, /*vel_tol=*/1.3e-3, counts,
+                              /*clustered=*/true, /*mac_theta_override=*/0.0,
+                              /*out_max_fallback_total=*/nullptr,
+                              /*probe_field_tol=*/0.0,
+                              /*complete_octants=*/false,
+                              Canopy::MaintainPolicy::ExactTopology,
+                              /*max_leaf_occupancy_factor=*/2.0,
+                              /*trace=*/nullptr, Canopy::EmptyLeafPairs::All,
+                              work );
+        if ( rank == 0 )
+            EXPECT_GT( counts[0] + counts[1] + counts[2], 0 )
+                << "auto_maintain was never called";
+    }
+
+    // ---- admissible arm ----
+    {
+        MaintainTrace t;
+        int counts[3] = { 0, 0, 0 };
+        testAutoAdmissibleArm( "factor2-work", 2.0, t, counts,
+                               Canopy::EmptyLeafPairs::All, work );
+        printAdmissibleTrace( "[nfb-t2]", "factor2-work", t, counts );
+        print_work( "factor2-work", t );
+        for ( std::size_t s = 0; s < t.imbalance.size(); ++s )
+            EXPECT_TRUE( std::isfinite( t.imbalance[s] ) ) << "step " << s;
+        EXPECT_LT( rank_imbalance_steps( t ),
+                   static_cast<int>( t.reason.size() ) )
+            << "RankImbalance rejected every step";
+        if ( nprocs >= 2 )
+            EXPECT_LE( std::abs( t.setup_imbalance - t.setup_work_imbalance ),
+                       1e-12 * std::abs( t.setup_work_imbalance ) )
+                << "setup rank_imbalance " << t.setup_imbalance
+                << " is not the work imbalance " << t.setup_work_imbalance;
+    }
+
+    // ---- failure direction: tolerance 0 ----
+    if ( nprocs >= 2 )
+    {
+        MaintainTrace t;
+        int counts[3] = { 0, 0, 0 };
+        testAutoAdmissibleArm( "factor2-work-tol0", 2.0, t, counts,
+                               Canopy::EmptyLeafPairs::All, work,
+                               /*rebalance_imbalance_tolerance=*/0.0 );
+        printAdmissibleTrace( "[nfb-t2]", "factor2-work-tol0", t, counts );
+        print_work( "factor2-work-tol0", t );
+        EXPECT_GT( rank_imbalance_steps( t ), 0 )
+            << "a tolerance of 0 never rejected the tree for RankImbalance";
     }
 }
 
