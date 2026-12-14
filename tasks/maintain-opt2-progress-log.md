@@ -206,3 +206,58 @@ Diff: every touched file is in Fill in; the `tstP2P.hpp:449` constructor fix is 
 1. [follow-up] `src/Canopy_P2P.hpp:677-680` — `build_exchange_plan` still fills `_ghost_leaf_key_to_idx` on every setup, but after O2 only the hash-driven branch (`:796`) reads it. On an indexed plan it is unused work (one hash insert per ghost leaf, small next to the removed per-pair lookups). Not dead code (the hash path reads it); an optimization for V1 to list beside the `key_to_idx` note in `## T3`.
 
 **Affects:** none
+
+## V1
+
+**Commits:** the `[V1]` commit that adds this section (`README.md`, `Optimizations.md`, `tasks/handover_maintain-opt2.md`, the design doc, this log). No revert commits.
+**Jobs:** suite `f3qy3VEYuYVV`, `scripts/tuolumne/opt_profile/run_opt_profile.flux /p/lustre5/stewartj/Canopy/opt_maintain-opt2/stage_d4b9ae6 /p/lustre5/stewartj/Canopy/opt_maintain-opt2/runs_d4b9ae6`, job log `/p/lustre5/stewartj/Canopy/opt_logs/canopy-opt-profile.f3qy3VEYuYVV.log`: **criterion met**. Flux `COMPLETED` rc 0. It was submitted 15:13:36 and started 15:27:55 (14.3 min queue wait), then ended 15:36:41 (8.8 min run). The log's `commit: d4b9ae6998cb0b749205235fdb802241e73749f2` with empty `uncommitted:` equals `stage_d4b9ae6/COMMIT` (`DIRTY` empty). It ends `### suite status=0` with all twelve launches `done` (the four 16-rank launches `rc=139`, the known issue). `runs_d4b9ae6/JOBID` and `runs_d4b9ae6/summary.csv` were written beside the logs; compare CSV `/p/lustre5/stewartj/Canopy/opt_maintain-opt2/compare_d4b9ae6.csv`.
+
+Build: `make -j 32 scaling_breakdown scaling_breakdown_ct maintain_replay` in `build-tuolumne/` from HEAD `d4b9ae6` (code identical to `a918351`), log `build-tuolumne/make-v1.log`, rc 0. The only warnings are the HIP `-Wpass-failed` occupancy notes. Staged md5: `maintain_replay` `0607b483a4884bd9720a006e80db68a2`, `scaling_breakdown` `247861a66aa891af7b3dbba53c64f649`, `scaling_breakdown_ct` `da9e37d9a05f83fcce0348fdd1118af9`.
+
+`compare` (verbatim, rc 0):
+
+```
+$ python3 scripts/tuolumne/opt_profile/opt_profile.py compare $D/baseline/runs $D/runs_d4b9ae6 \
+      --csv $D/compare_d4b9ae6.csv \
+      --metric 'rep_exact_*:maintain:commplan_finalize_m2l' \
+      --metric 'rep_exact_*:maintain:maint_p2p_setup'
+KEEP rep_exact_*:maintain:commplan_finalize_m2l: base 4.968469e-01 s  new 5.054215e-04 s  improvement +99.9% (threshold 0%)
+KEEP rep_exact_*:maintain:maint_p2p_setup: base 1.491779e-01 s  new 2.249679e-02 s  improvement +84.9% (threshold 0%)
+```
+
+Verdicts:
+- **O1 KEEP.** `commplan_finalize_m2l` 496.8 → 0.51 ms (+99.9 %). Both are far outside ±10 % (R1), so no second run was needed.
+- **O2 KEEP.** `maint_p2p_setup` 149.2 → 22.5 ms (+84.9 %).
+- **O3 NOT TAKEN** (T1), so it has no metric.
+
+Step 4: no `drv_call_wall` row of any config and state is at or below −5 %. The lowest rows are `lap_np04` `warmB` −3.6 %, `ct_np01` `warmA` −1.7 %, `rep_adm_np0{1,4}` `solve` −1.8 / −1.9 % and `lap_np04` `warmA` −1.5 %. All are solve states that run neither the plan build nor `P2P::setup`, within noise. Every `maintain` and `setup` row improved by 40–65 %.
+
+Per-key, `rep_exact_np01` / `np04` `maintain` (`median_max_s`, ms, base → new):
+
+| Key | np01 | np04 |
+|---|---|---|
+| `drv_call_wall` | 733.7 → 309.3 | 284.4 → 133.7 |
+| `comm_plan_build` | 558.5 → 242.1 | 197.6 → 71.2 |
+| `commplan_finalize_m2l` | 356.2 → 0.005 | 140.6 → 0.50 |
+| `commplan_m2l_group` / `_sort` | 124.8 / 231.5 → ≈ 0 / ≈ 0 | 23.2 / 118.2 → ≈ 0 / ≈ 0 |
+| `commplan_finalize_p2p` | 100.7 → 147.3 | 23.1 → 37.0 |
+| `commplan_p2p_lists` | 100.7 → 147.3 | 21.9 → 36.3 |
+| `commplan_dtt_traversal` | 98.1 → 91.7 | 32.1 → 30.2 |
+| `maint_sweep_setup` | 130.5 → 25.8 | 39.7 → 16.4 |
+| `maint_p2p_setup` | 119.3 → 15.2 | 29.8 → 7.3 |
+| `p2p_setup_nbr_lists` | 116.9 → 12.7 | 26.9 → 4.1 |
+| `maint_up_setup` / `maint_dn_setup` | 7.9 / 3.1 → 7.5 / 2.9 | 7.2 / 3.6 → 6.7 / 3.1 |
+| `maint_compare_build` | 24.1 → 23.4 | 17.4 → 15.6 |
+| `repartition` | 14.0 → 12.5 | 25.7 → 27.5 |
+
+**`commplan_finalize_p2p` regressed** by 46.3 % / 60.2 % (+46.6 / +13.9 ms), all of it in `commplan_p2p_lists`. That is code O2 changed: `finalize_p2p_plan_indexed` sorts each group's source indices by `cells[s].key`, a gather per comparison, where the baseline sorted the keys directly. It is not O2's target metric, and the acceptance rule's guard is on `drv_call_wall`, which improved. O2's net effect on the maintain call (`commplan_finalize_p2p + maint_p2p_setup`) is 220.0 → 162.5 ms at np01 and 52.9 → 44.3 ms at np04. Recorded in Canopy `Optimizations.md` ("Sort the P2P finalizer's groups on a contiguous key array") and in the README entry's options.
+
+Decisions:
+- Revert units were O1 = `6dd04c3` and O2 = `a918351`. Nothing was reverted, so the `tstP2P.hpp:449` contingency and gate `v` did not arise.
+- README "Rebuild the communication plan incrementally, or into flat arrays" stays, because it covers more than O1. Its figures and M2L-finalizer description are replaced with this run's numbers and O1's measured sentence. It keeps the traversal, the P2P finalizer (now with its indirect sort) and its map as candidates, and adds the reason an incremental plan is not pursued (repartition on every `Rebalance`). That reason was in the design but not in the README. The opt-exact-maintain O2 sentence stays.
+- `Optimizations.md`: "Drop the host sum of list sizes in stage 1" is deleted (O1 kept). A new `## Maintenance round 2` section records the P2P finalizer's indirect sort (this V1), the cell-key hash `P2P::setup` keeps for `build_exchange_plan` together with the `_ghost_leaf_key_to_idx` fill only the hash path reads (`## T3`, `## T3 review`), and the element-by-element host copy of the five neighbour-list uploads (`## T3`).
+- Hand-over: every taken optimization is kept, so the Beatnik `Optimizations.md` edit is "delete the entry". The progress-log text carries R5's note.
+
+Beatnik repository: before the task `git log -1` was `22d1e93948259c25c41326d298a38bad1ccb12c7` (porcelain md5 `36afce43…`, 10 lines). After it, `3303afa95e688d73a3c889aa3fd236da5e42819e` (porcelain md5 `fa46ee65…`). The change is two commits by a concurrent Beatnik session (ff-evaluate-overheads T3a): `b70cfa6` at 15:08 and `3303afa` at 15:33. Its porcelain differences are that session's untracked files. This session only read Beatnik files and wrote nothing there. Neither commit touches the O11 `Optimizations.md` entry, and `p2pPairCountLocal` still reads `p2p_plan().neighbor_lists` (`Beatnik_FarFieldInterface.hpp:1503`), so the hand-over stays valid.
+
+**Affects:** Sweep: O1 and O2 kept with no reverts; the sweep reviews `0abe343`, `6dd04c3`, `a918351` and this `[V1]` commit. The `commplan_finalize_p2p` regression is recorded, not fixed.

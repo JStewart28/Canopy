@@ -784,16 +784,26 @@ once per `setup()`, `rebuild()` or escape. Building the mirrors on the first
 
 Under `ExactTopology` any change of cell keys rebuilds the communication plan
 in full, on the host, on every rank (`CommunicationPlan::build`, called from
-`Solver::_finish_topology_change`). It is the largest term of
-`auto_maintain`: on the same trajectory `comm_plan_build` is 483 / 150 / 42 /
-24 / 14 ms per evaluation at np 1 / 4 / 16 / 32 / 64, of 653 ms for the whole
-call at np 1. Its largest part is `commplan_finalize_m2l` (256 ms at np 1),
-which pushes each target's sources into a
-`std::unordered_map<MortonKey, std::vector<…>>` and sorts every list; the
-dual-tree traversal is 126 ms and `commplan_finalize_p2p` 97 ms. Options:
-emit flat index arrays in place of the key-hashed lists, build in parallel or
-on the device, or update the plan for only the cells whose keys changed.
-`AdmissibleTopology` avoids the build on a kept tree, but is off by default.
+`Solver::_finish_topology_change`). It is the largest term of the
+maintenance call: on the 483k-particle deforming-sheet replay
+(`rep_exact_np01` / `np04`, `maintain`, slowest rank's median)
+`comm_plan_build` is 242.1 / 71.2 ms of a 309.3 / 133.7 ms call. The
+`Solver`'s indexed plan keeps only the M2L emissions
+(`M2LListStorage::EmissionsOnly`), so `commplan_finalize_m2l` is 0.005 /
+0.50 ms against 356.2 / 140.6 ms for a plan that materializes and sorts the
+per-target lists, an improvement of 99.9 % (flux job `f3qy3VEYuYVV` against
+baseline `f3qwQR98PP7m`, `tasks/maintain-opt2.md` O1). What remains is the
+dual-tree traversal (`commplan_dtt_traversal`, 91.7 / 30.2 ms) and
+`commplan_finalize_p2p` (147.3 / 37.0 ms), which sorts each target's sources
+by key through an index indirection and fills the key-hashed
+`P2PPlan::neighbor_lists` that Beatnik (`p2pPairCountLocal`) and
+`maintain_replay` read beside the index CSR that `P2P::setup` walks. Options:
+sort the P2P groups on a contiguous key array, drop the map once its readers
+use the CSR, or build in parallel or on the device. Updating the plan for
+only the cells whose keys changed is not pursued: every `Rebalance`
+repartitions, and `ParMETIS_V3_AdaptiveRepart` can move cell ownership
+anywhere in the tree. `AdmissibleTopology` avoids the build on a kept tree,
+but is off by default.
 A presorted, parallel finalize of the indexed plan (task O2 of
 `tasks/opt-exact-maintain.md`) lowers `comm_plan_build` of the replay's
 maintenance, summed over np 1 and 4, from 759.8 to 697.5 ms (+8.2 %), but

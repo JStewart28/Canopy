@@ -24,10 +24,6 @@
   configs (V1, job `f3qLZq5fkxWT`). On host backends `sort_by_key` allocates
   its permutation on every build, and rocThrust probably its temporary storage
   on HIP. Observed in T5 (progress log `## T5`, `## V1`).
-- **Drop the host sum of list sizes in stage 1.** The pair-count check walks
-  every target's interaction list on the host once per build to sum the list
-  sizes; the plan could record the total when it finalizes the lists.
-  Observed in T5 (progress log `## T5`).
 - **Grow the stage-3 debug-only host mirrors only under debug.**
   `_s3_entry_target_idx_h` and `_s3_pair_source_h`
   ([src/Canopy_DownwardSweep.hpp](src/Canopy_DownwardSweep.hpp)) are grown
@@ -42,3 +38,27 @@
   remove the allocations, provided no reader relies on each rebuild handing
   out new Views (the design keeps them fresh per rebuild, `tasks/optimizations1.md`,
   Conventions). Observed in V1 (progress log `## V1`).
+
+## Maintenance round 2 (`tasks/maintain-opt2.md`)
+
+- **Sort the P2P finalizer's groups on a contiguous key array.**
+  `finalize_p2p_plan_indexed` (`src/Canopy_CommunicationPlan.hpp`) sorts each
+  target's source indices by `cells[s].key`, a gather through the cell list on
+  every comparison. On the replay (`rep_exact_np01` / `np04`, `maintain`)
+  `commplan_finalize_p2p` is 147.3 / 37.0 ms against 100.7 / 23.1 ms for a
+  sort of the keys themselves (baseline `f3qwQR98PP7m`); the P2P setup saves more than that
+  (`maint_p2p_setup` 119.3 → 15.2 ms at np 1). Sorting (key, index) pairs, or
+  ranking the cells by key once per build and sorting by rank, would remove
+  the indirection. Observed in V1 (progress log `## V1`, job `f3qy3VEYuYVV`).
+- **Hand the P2P exchange plan cell indices instead of keys.** `P2P::setup`
+  (`src/Canopy_P2P.hpp`) still hashes every cell key (`key_to_idx`) so that
+  `build_exchange_plan` can resolve send cells and `setup` can resolve ghost
+  leaves; an indexed plan already knows both as cell indices. On an indexed
+  plan `build_exchange_plan` also fills `_ghost_leaf_key_to_idx`, which only
+  the hash-driven branch of `build_neighbor_lists_device` reads. Observed in
+  T3 (progress log `## T3`, `## T3 review`).
+- **Upload the P2P neighbour lists without a host copy.** `P2P::setup` copies
+  each of its five `std::vector` lists element by element into a fresh host
+  mirror before the `deep_copy`; an unmanaged host View over the vector, as
+  `_d_ghost_leaf_cell` uses, skips that copy. Observed in T3 (progress log
+  `## T3`).

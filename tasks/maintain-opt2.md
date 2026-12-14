@@ -619,7 +619,22 @@ and `DownwardSweep::setup`'s device→host mirror of `_device_cells`
 `LaplaceSolve.bitForBitArtifacts`; and the step 4 run fails a `DownwardSweep`
 test on a field or list comparison.
 
-### V1 — Run the suite, judge each optimization, settle the lists — **NOT STARTED**
+### V1 — Run the suite, judge each optimization, settle the lists — **DONE**
+**Met.** Suite job `f3qy3VEYuYVV` (stage `$D/stage_d4b9ae6`, runs
+`$D/runs_d4b9ae6`) ends `### suite status=0` with every launch `done`; its
+`commit:` line `d4b9ae6998cb0b749205235fdb802241e73749f2` equals the staged
+`COMMIT` (`DIRTY` empty). `compare` against `$D/baseline/runs`, with exactly
+the two taken metrics, gives `commplan_finalize_m2l` 496.8 → 0.51 ms
+(+99.9 %, O1 **KEEP**) and `maint_p2p_setup` 149.2 → 22.5 ms (+84.9 %, O2
+**KEEP**). Both are outside ±10 %, so no second run was needed. No
+`drv_call_wall` row is at or below −5 % (worst −3.6 %, `lap_np04` `warmB`).
+Nothing was reverted, so gate `v` did not run. README "Rebuild the
+communication plan incrementally, or into flat arrays" carries the measured
+sentence, and `Optimizations.md` drops "Drop the host sum of list sizes in
+stage 1" and gains a maintain-opt2 section. `tasks/handover_maintain-opt2.md`
+gives "delete the entry" for the Beatnik `canopy_profiling O11` entry. This
+session changed nothing in the Beatnik repository; another session committed
+there during the task (log, `## V1`).
 **Depends on:** T2, and T3 and T4 each DONE or NOT TAKEN
 **Fill in:** `$D/stage_<sha>`, `$D/runs_<sha>`; Canopy `README.md` Future
 Optimizations "Rebuild the communication plan incrementally, or into flat
