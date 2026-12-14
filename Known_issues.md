@@ -5,7 +5,8 @@ current feature work — they reproduce on the pre-existing baseline.
 
 ## HIP solves are not bit-reproducible run to run; the cell partition is
 
-`TreePartitioner` partitions cells with ParMETIS on the host
+`TreePartitioner` partitions cells on the host, with ParMETIS, or with
+serial METIS on rank 0 below its vertices-per-rank threshold
 (`docs/design.md`, "Load Balancing"), and that partition reproduces: two
 passes of `MultiSolve` at SERIAL np 2-6 and HIP np 2-4 give the identical
 ownership-map hash on every partition and every refresh (the profiling-build

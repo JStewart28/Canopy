@@ -367,8 +367,13 @@ Rules (the Conventions table repeats them as checkable rows):
   `src/Canopy_P2P.hpp:285-288`). The M2M and M2L shared-locals Allreduces use
   fresh device Views per call (`src/Canopy_UpwardSweep.hpp:612-630`).
 - `migrate_particles` discovers peers with an `MPI_Alltoall` of counts
-  (`src/Canopy_TreePartitioner.hpp:947`). `partition_cells` runs ParMETIS
-  (`:611-661`) after building its graph (`:429`).
+  (`src/Canopy_TreePartitioner.hpp`). `partition_cells` builds its graph,
+  then partitions it inside the `partition_parmetis` timer scope: with fewer
+  than `_serial_partition_vertices_per_rank × comm_size` vertices (default 512
+  per rank, set by `set_serial_partition_vertices_per_rank`, 0 disables),
+  rank 0 holds the whole graph and calls serial `METIS_PartGraphKway`;
+  otherwise ParMETIS (`ParMETIS_V3_PartKway` / `ParMETIS_V3_AdaptiveRepart`).
+  Either way the parts reach every rank through one `MPI_Allgatherv` (T6).
 - Multi-node launches of both drivers exit with rc 139 after their done marker
   (`Known_issues.md`, "Multi-node HIP runs of `scaling_breakdown` segfault at
   exit"). A launch is judged by its marker.

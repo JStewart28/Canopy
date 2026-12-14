@@ -984,3 +984,107 @@ header comment describes the parallel build as it is. No prompt file
 `tasks/multinode-comm-scaling_T4.md` remains. No finding.
 
 **Affects:** none
+
+## T6
+
+**Commits:** `df9ad20` ([T6]: the serial METIS path and
+`testSerialPartitionPath`), `3355508` ([T6]: the regenerated np 2
+`LaplaceSolve` records), and the [docs] commits of this section, the design
+doc and `Known_issues.md`. `docs/design.md` (Fill in: one paragraph on the
+serial path) is outside the loop's writable paths; the paragraph waits on the
+user's path approval and is not yet written.
+**Jobs:** both through `scripts/tuolumne/run_ctest_mncs.flux` on pdebug,
+1 node; logs under `/p/lustre5/stewartj/Canopy/opt_multinode_comm_scaling/logs/`.
+- `f3qyHTsgQvyM`, tag `t6pre`, at `df9ad20`:
+  `t6pre '^Canopy_Test_LaplaceSolve_MPI_SERIAL_np_[12]$' -` plus the extra
+  command `mkdir -p $D/regen_T6 && CANOPY_LAPLACE_SOLVE_REGENERATE=$D/regen_T6 ctest --output-on-failure -R '^Canopy_Test_LaplaceSolve_MPI_SERIAL_np_[12]$'`.
+  Log `canopy-ctest-mncs.f3qyHTsgQvyM.log`, `LastTest.log` copy
+  `build-tuolumne/ctest-mncs-t6pre-serial.f3qyHTsgQvyM.LastTest.log`.
+  Failure direction: np 1 Passed; np 2 Failed with only
+  `LaplaceSolve.bitForBitArtifacts` failing (9 other TESTs pass), `nops`
+  462/393 → 438/406 and the `locals`/`optab`/`keys` hashes differ;
+  `rc_serial=8`. The extra command (regeneration) ran both np Passed,
+  `rc_extra=0`; `### gate status=1` as expected. The parts are in
+  `$D/regen_T6/`.
+- `f3qyJbXg4DWP`, tag `t6`, at `3355508`: the exit-criterion Gate
+  `t6 '^Canopy_Test_(TreePartitioner|LaplaceSolve)_MPI_SERIAL_np_[1-6]$' '^Canopy_Test_(TreePartitioner|LaplaceSolve)_MPI_HIP_np_[1-4]$'`.
+  Log `canopy-ctest-mncs.f3qyJbXg4DWP.log`, copies
+  `build-tuolumne/ctest-mncs-t6-{serial,hip}.f3qyJbXg4DWP.LastTest.log`.
+  Pass: SERIAL 12/12 Passed `rc_serial=0`, HIP 8/8 Passed `rc_hip=0`,
+  `### gate status=0`, flux exit 0. `testSerialPartitionPath` has 21 `[ OK ]`
+  lines in the SERIAL copy (np 1–6). Well within the 20 min walltime; the
+  script was not changed.
+
+Build: `build-tuolumne/`, one `make -j 32 Canopy_Test_TreePartitioner_MPI_SERIAL
+Canopy_Test_TreePartitioner_MPI_HIP Canopy_Test_LaplaceSolve_MPI_SERIAL
+Canopy_Test_LaplaceSolve_MPI_HIP`, output `build-tuolumne/build_T6.log`,
+rc 0. Its only warnings are the HIP `-Wpass-failed` occupancy note on
+`DownwardSweep::run_m2l_fallback_at_depth` (Kokkos header, already present
+before T6); none names a changed file. md5s: TreePartitioner SERIAL
+`5b9780d0e176ccff89494a3cafe06ecd`, HIP `2eac3d540ba25e55a2b2a78ad564fc89`;
+LaplaceSolve SERIAL `3871ce99fbad0e7393c8f365014d30fc`, HIP
+`50b926b96a83f8c6d0b1a6c1038c5456`. Both Gates print these. No rebuild
+after the code commit.
+
+**Reference data:** `git diff df9ad20^ -- tests/data/laplace_solve_P6.txt`
+changes 8 lines, all inside the `set 2 0` and `set 2 1` records (`locals`,
+`optab`, `nops`, `keys`); `fallback` and `atable` are unchanged. The
+regenerated np 1 part is byte-identical (`cmp`) to the committed lines
+94–747 (the `(1,0)` record, `initial` and `field`), so it was not written.
+The header's provenance paragraph still names the earlier regeneration;
+it was left as is (it states the np 1 records' origin, which did not move).
+
+**Decisions (settled before this session):** the serial predicate
+`_comm_size > 1 && threshold > 0 && n < threshold * _comm_size`, default 512,
+0 disables, negative throws `std::invalid_argument`; rank 0 supplies every
+vertex (`supplier[m] = 0` overrides both the block and the adaptive rule) so
+`vtxdist`, the graph build and `MPI_Allgatherv` are unchanged; serial METIS
+for `adaptive` false and true (R8 accepted, judged by V0's metric);
+`METIS_SetDefaultOptions`, `SEED = 15`, `NUMBERING = 0`, same `tpwgts`,
+`ubvec`, `ncon`, `nparts = _comm_size`, vertex and edge weights; regeneration
+through ctest as the Gate's extra command.
+
+**Decisions (this session):**
+- `_comm_size > 1` is implicit: `partition_cells` returns before the
+  vertex-count check at np 1, so the predicate is computed only at np ≥ 2.
+- The serial branch skips `MPI_Comm_split` and leaves `n_keep` at 0; every
+  rank still reaches the `pm_failed` Allreduce and the `MPI_Allgatherv`.
+  Ranks other than 0 have `n_local = 0` and do not call METIS. `vsize` is
+  `nullptr` (METIS's default, unused for edge-cut).
+- The ParMETIS block was re-indented into an `else`; its content is
+  unchanged.
+- The failure message names `METIS_PartGraphKway`,
+  `ParMETIS_V3_AdaptiveRepart` or `ParMETIS_V3_PartKway`; the part-range
+  error says "the partitioner returned part". Both checks are unchanged.
+- The profiling-only `[Canopy diag] partition method=` line reports
+  `PartGraphKway` on the serial path (nothing parses it). The class header
+  comment names both partitioners.
+- The regeneration ran in the same job as `t6pre` (as its extra command),
+  so a single job showed the failure direction and wrote the parts; the
+  records were committed only after the failure direction was confirmed.
+- Test shape: 10000 particles per rank, ncrit 32, max depth 15,
+  replication depth 3, giving 935 (np 1) to 5063 (np 6) non-shared vertices;
+  the test asserts ≥ 300. It sets the threshold before each of four
+  `partition_cells` calls after an initial `partition()` that fills the
+  adaptive starting owners.
+
+**Vertices where the serial path was taken** (`[Canopy diag]` lines, t6pre
+and t6): `LaplaceSolve` at np 2 has 83 and 90 vertices (all 9 partitions of
+each run take PartGraphKway); np 3–6 likewise 83/90 plus the other tests'
+trees. `TreePartitioner`'s small tests take it too (np 2: 71–681; np 6:
+357–2374); `testBasicPartition`-size trees (16k vertices) stay on ParMETIS.
+
+**Out-of-scope comment contradicted:** `tests/tstLaplaceSolve.hpp:166`
+("n_unique_ops … 121-400 per rank at np 2-6"): np 2 now realizes 438 and 406.
+The data file header (line 23, "393/462 at np=2") is likewise stale. Neither
+was edited (task constraint).
+
+**Optimizations:** none noticed.
+
+**Affects:**
+- V0: its MultiSolve Gate and `rep_exact_np64:maintain:repartition` metric
+  now run with the serial path on small graphs (np 64 of the replay at
+  ~360 vertices per rank). R8's remainder check applies.
+- V2: deletes `README.md`'s "Partition cost on small trees" entry if V0
+  keeps T6; the stale np 2 counts in `tests/tstLaplaceSolve.hpp:166` and the
+  data header line 23 are candidates for its cleanup.
