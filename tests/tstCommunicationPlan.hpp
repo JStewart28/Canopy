@@ -1144,6 +1144,252 @@ void testOccupiedOutsideLive()
 }
 
 //---------------------------------------------------------------------------//
+// Near-field (P2P) leaf work and the work-weighted partition.
+//---------------------------------------------------------------------------//
+namespace LeafWorkTest
+{
+using namespace CommunicationPlanTest;
+using Builder = TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE>;
+using Partitioner = TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE>;
+using Plan = CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE>;
+
+bool owner_map_agrees_across_ranks(
+    const std::unordered_map<MortonKey, int>& owners )
+{
+    const uint64_t h = owner_map_hash( owners );
+    uint64_t hmin = h, hmax = h;
+    MPI_Allreduce( MPI_IN_PLACE, &hmin, 1, MPI_UINT64_T, MPI_MIN,
+                   MPI_COMM_WORLD );
+    MPI_Allreduce( MPI_IN_PLACE, &hmax, 1, MPI_UINT64_T, MPI_MAX,
+                   MPI_COMM_WORLD );
+    return hmin == hmax;
+}
+
+// p2p_leaf_work recomputed from the plan's neighbour lists and the counts of
+// `cells`: n_t * sum n_s for each leaf of `cells` with a list, a listed
+// neighbour absent from `cells` contributing 0; -1 elsewhere. missing counts
+// the listed neighbours absent from `cells`.
+std::vector<std::int64_t> brute_leaf_work( const Plan& plan,
+                                           const std::vector<CellInfo>& cells,
+                                           long long& missing )
+{
+    std::unordered_map<MortonKey, int> idx;
+    for ( std::size_t i = 0; i < cells.size(); i++ )
+        idx[cells[i].key] = static_cast<int>( i );
+    const auto& lists = plan.p2p_plan().neighbor_lists;
+    std::vector<std::int64_t> work( cells.size(), -1 );
+    missing = 0;
+    for ( std::size_t i = 0; i < cells.size(); i++ )
+    {
+        auto it = lists.find( cells[i].key );
+        if ( !cells[i].is_leaf || it == lists.end() )
+            continue;
+        std::int64_t n_near = 0;
+        for ( MortonKey s : it->second )
+        {
+            auto si = idx.find( s );
+            if ( si == idx.end() )
+                missing++;
+            else
+                n_near += cells[si->second].global_count;
+        }
+        work[i] = std::int64_t( cells[i].global_count ) * n_near;
+    }
+    return work;
+}
+
+// max/mean over ranks of the summed non-negative p2p_leaf_work entries
+// (each rank's owned leaves under plan). 0 when the total is 0.
+double work_imbalance( const Plan& plan, const std::vector<CellInfo>& cells )
+{
+    int nprocs;
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+    long long mine = 0;
+    for ( std::int64_t w : plan.p2p_leaf_work( cells ) )
+        if ( w >= 0 )
+            mine += w;
+    std::vector<long long> all( nprocs );
+    MPI_Allgather( &mine, 1, MPI_LONG_LONG, all.data(), 1, MPI_LONG_LONG,
+                   MPI_COMM_WORLD );
+    long long mx = 0, sum = 0;
+    for ( long long v : all )
+    {
+        mx = std::max( mx, v );
+        sum += v;
+    }
+    return sum > 0 ? double( mx ) * nprocs / double( sum ) : 0.0;
+}
+} // namespace LeafWorkTest
+
+/**
+ * p2p_leaf_work equals a brute recomputation from the neighbour lists, on
+ * the tree the plan was built for and on a tree rebuilt from 60% of the
+ * local particles (listed neighbours that vanish contribute 0). An unbuilt
+ * plan throws std::logic_error.
+ */
+void testP2PLeafWork()
+{
+    using namespace LeafWorkTest;
+    int rank;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    constexpr int npp = 4000;
+    const double tol = 0.1;
+
+    AoSoA_t particles( "particles", npp );
+    Builder builder( MPI_COMM_WORLD, 32, 10,
+                     std::array<double, 6>{ tol, tol, tol, tol, tol, tol },
+                     tol );
+    Partitioner partitioner( MPI_COMM_WORLD, 2 );
+    auto plan = build_plan<TEST_MEMSPACE, TEST_EXECSPACE>(
+        builder, partitioner, particles, npp, rank );
+
+    long long missing = 0;
+    {
+        const auto& cells = builder.cells();
+        const auto work = plan.p2p_leaf_work( cells );
+        const auto expect = brute_leaf_work( plan, cells, missing );
+        ASSERT_EQ( work.size(), cells.size() );
+        EXPECT_EQ( missing, 0 );
+        long long listed = 0;
+        for ( std::size_t i = 0; i < cells.size(); i++ )
+        {
+            EXPECT_EQ( work[i], expect[i] ) << "cell " << i;
+            listed += ( work[i] >= 0 );
+            if ( cells[i].is_leaf && cells[i].global_count > 0 &&
+                 partitioner.cell_owner( cells[i].key ) == rank )
+                EXPECT_GT( work[i], 0 ) << "owned occupied leaf " << i;
+        }
+        EXPECT_EQ( listed,
+                   static_cast<long long>( plan.p2p_plan().neighbor_lists.size() ) );
+    }
+
+    const int num_local = partitioner.num_local_particles();
+    auto positions = Cabana::slice<Position>( particles );
+    builder.build( positions, num_local * 3 / 5 );
+    {
+        const auto& cells = builder.cells();
+        const auto work = plan.p2p_leaf_work( cells );
+        const auto expect = brute_leaf_work( plan, cells, missing );
+        ASSERT_EQ( work.size(), cells.size() );
+        for ( std::size_t i = 0; i < cells.size(); i++ )
+            EXPECT_EQ( work[i], expect[i] ) << "rebuilt cell " << i;
+    }
+    MPI_Allreduce( MPI_IN_PLACE, &missing, 1, MPI_LONG_LONG, MPI_SUM,
+                   MPI_COMM_WORLD );
+    EXPECT_GT( missing, 0 ) << "the rebuilt tree drops no listed neighbour";
+
+    Plan unbuilt( MPI_COMM_WORLD );
+    EXPECT_THROW( unbuilt.p2p_leaf_work( builder.cells() ), std::logic_error );
+}
+
+/**
+ * NearFieldWork balances P2P pair work where ParticleCount does not. The
+ * clustered fixture (generate_test_particles, 48000 particles in total) with
+ * set_near_softening( 0.01, 4.0 ) gives the cluster's leaves far more P2P
+ * neighbours than the background's. The replication depth equals max_depth,
+ * so every vertex is a leaf and no band constraint is kept: with bands, the
+ * cluster's deep cells form their own band, which spreads the cluster evenly
+ * under either weight. A leaf_work one entry short throws
+ * std::invalid_argument on every rank (np 1 checks only this).
+ */
+void testNearFieldWorkBalance()
+{
+    using namespace LeafWorkTest;
+    int rank, nprocs;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
+    constexpr int num_global = 48000;
+    constexpr int max_depth = 10;
+    const int npp = num_global / nprocs;
+    const double tol = 0.1;
+
+    AoSoA_t particles( "particles", npp );
+    generate_test_particles( particles, npp, rank );
+    auto positions = Cabana::slice<Position>( particles );
+    Builder builder( MPI_COMM_WORLD, 32, max_depth,
+                     std::array<double, 6>{ tol, tol, tol, tol, tol, tol },
+                     tol );
+    builder.build( positions, npp );
+    Partitioner partitioner( MPI_COMM_WORLD, max_depth, 0.05 );
+
+    {
+        std::vector<std::int64_t> short_work( builder.cells().size() - 1, 0 );
+        bool threw = false;
+        try
+        {
+            partitioner.partition_cells( builder.cells(), false, short_work );
+        }
+        catch ( const std::invalid_argument& )
+        {
+            threw = true;
+        }
+        EXPECT_TRUE( threw ) << "rank " << rank;
+        EXPECT_EQ( MPI_Barrier( MPI_COMM_WORLD ), MPI_SUCCESS );
+    }
+    if ( nprocs == 1 )
+        return;
+
+    partitioner.partition( builder, particles, npp );
+    auto make_plan = [&]()
+    {
+        Plan p( MPI_COMM_WORLD );
+        p.set_near_softening( 0.01, 4.0 );
+        p.build( builder.cells(), partitioner.ownership(),
+                 partitioner.cell_owner_map(),
+                 partitioner.replication_depth() );
+        return p;
+    };
+    const auto& cells = builder.cells();
+    auto count_leaves = [&]()
+    {
+        int mine = 0;
+        for ( const auto& c : cells )
+            mine += c.is_leaf && partitioner.cell_owner( c.key ) == rank;
+        MPI_Allreduce( MPI_IN_PLACE, &mine, 1, MPI_INT, MPI_MIN,
+                       MPI_COMM_WORLD );
+        return mine;
+    };
+
+    const Plan count_plan = make_plan();
+    const double count_imb = work_imbalance( count_plan, cells );
+    const auto leaf_work = count_plan.p2p_leaf_work( cells );
+    long long fallback = 0;
+    for ( std::size_t i = 0; i < cells.size(); i++ )
+        fallback += cells[i].is_leaf && cells[i].global_count > 0 &&
+                    partitioner.cell_owner( cells[i].key ) == rank &&
+                    leaf_work[i] < 0;
+    MPI_Allreduce( MPI_IN_PLACE, &fallback, 1, MPI_LONG_LONG, MPI_SUM,
+                   MPI_COMM_WORLD );
+    const int count_min_leaves = count_leaves();
+    if ( rank == 0 )
+        std::printf( "[nfb-fixture] np %d ParticleCount work max/mean %.4f, min "
+                     "leaves per rank %d\n",
+                     nprocs, count_imb, count_min_leaves );
+    ASSERT_GE( count_imb, 1.20 )
+        << "fixture: ParticleCount leaves too little work imbalance";
+    ASSERT_GE( count_min_leaves, 50 ) << "fixture: a rank has under 50 leaves";
+
+    partitioner.repartition( builder, particles,
+                             partitioner.num_local_particles(), leaf_work );
+    const Plan near_plan = make_plan();
+    const double near_imb = work_imbalance( near_plan, cells );
+    if ( rank == 0 )
+        std::printf( "[nfb] np %d work max/mean count %.4f near %.4f "
+                     "fallback %lld\n",
+                     nprocs, count_imb, near_imb, fallback );
+    EXPECT_LE( near_imb, 1.10 );
+    EXPECT_LT( near_imb, count_imb );
+    EXPECT_GE( count_leaves(), 50 );
+    EXPECT_TRUE( owner_map_agrees_across_ranks( partitioner.cell_owner_map() ) );
+    for ( const auto& c : cells )
+        if ( c.is_leaf )
+        {
+            const int r = partitioner.cell_owner( c.key );
+            EXPECT_TRUE( r >= 0 && r < nprocs ) << "leaf " << c.key << " owner " << r;
+        }
+}
+
+//---------------------------------------------------------------------------//
 // RUN TESTS
 //---------------------------------------------------------------------------//
 
@@ -1247,6 +1493,10 @@ TEST( CommunicationPlan, liveSetIndexedMatchesLegacy )
 }
 
 TEST( CommunicationPlan, occupiedOutsideLive ) { testOccupiedOutsideLive(); }
+
+TEST( CommunicationPlan, p2pLeafWork ) { testP2PLeafWork(); }
+
+TEST( CommunicationPlan, nearFieldWorkBalance ) { testNearFieldWorkBalance(); }
 
 //---------------------------------------------------------------------------//
 
