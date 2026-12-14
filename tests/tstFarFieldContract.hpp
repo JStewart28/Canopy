@@ -48,7 +48,7 @@
 //     sorts target entries by (depth, target_idx) and keeps the traversal's
 //     push order within an entry (src/Canopy_DownwardSweep.hpp:1231-1290), and
 //     that push order IS the vector order of
-//     comm_plan.m2l_plan().interaction_lists[target_key]
+//     comm_plan.m2l_interaction_lists()[target_key]
 //     (src/Canopy_CommunicationPlan.hpp:481). So the reference iterates that
 //     vector as-is.
 //
@@ -103,8 +103,8 @@
 // ---------------------------------------------------------------------------
 // THE DIAGNOSTIC SURFACE THIS USES, AND THE ONE IT DOES NOT
 //
-// The reference reads comm_plan.m2l_plan().interaction_lists, which is public
-// (src/Canopy_CommunicationPlan.hpp:96, :219) and which
+// The reference reads comm_plan.m2l_interaction_lists(), a public accessor
+// of a Materialized plan (src/Canopy_CommunicationPlan.hpp), which
 // tests/tstDownwardSweep.hpp:831 already establishes as the route a test takes
 // to the interaction lists. The eight CSR views the sweep actually walks
 // (_m2l_ns_csr_*, _m2l_sh_csr_*, src/Canopy_DownwardSweep.hpp:402-411) are
@@ -121,8 +121,8 @@
 // unconditionally. At this test's configuration np=1 has shared cells at
 // depths 0, 1 and 2 just as np=2 does. The reference above therefore makes no
 // distinction: D(a) is defined globally (the communication plan puts
-// interaction_lists[a] on exactly one rank — a's owner, or rank 0 when a is
-// shared), is summed across ranks by one MPI_Allreduce of exact zeros, and the
+// m2l_interaction_lists()[a] on exactly one rank — a's owner, or rank 0 when
+// a is shared), is summed across ranks by one MPI_Allreduce of exact zeros, and the
 // same telescoping runs at every rank count. Nothing here is designed on the
 // premise that np=1 is insulated from the shared-cell path.
 //
@@ -434,8 +434,8 @@ void testLocalsMatchHostReference( int num_particles_per_rank, int ncrit,
     // ----------------------------------------------------------------------
     // D(a): the per-cell M2L delta, in the sweep's summation order.
     //
-    // The communication plan puts interaction_lists[a] on exactly one rank
-    // (src/Canopy_CommunicationPlan.hpp:477-486: a's owner, or rank 0 when a
+    // The communication plan puts m2l_interaction_lists()[a] on exactly one
+    // rank (src/Canopy_CommunicationPlan.hpp:477-486: a's owner, or rank 0 when a
     // is shared), so every entry of this array is written by at most one rank
     // and the Allreduce that follows adds exact zeros to it. That is why a
     // SUM over ranks here is bit-exact rather than a reassociation.
@@ -452,7 +452,7 @@ void testLocalsMatchHostReference( int num_particles_per_rank, int ncrit,
     long long n_pairs_local = 0;
     std::size_t n_targets_local = 0;
 
-    for ( const auto& kv : fix.comm_plan.m2l_plan().interaction_lists )
+    for ( const auto& kv : fix.comm_plan.m2l_interaction_lists() )
     {
         const MortonKey target_key = kv.first;
         auto tit = key_to_idx.find( target_key );

@@ -388,6 +388,10 @@ class Solver
 
         // How the communication plan is built; routed the same way.
         _comm_plan.set_indexed_build( cfg.indexed_comm_plan );
+        // The solve reads the indexed plan's emissions only.
+        _comm_plan.set_m2l_list_storage( cfg.indexed_comm_plan
+                                             ? M2LListStorage::EmissionsOnly
+                                             : M2LListStorage::Materialized );
         _comm_plan.set_empty_leaf_pairs( cfg.empty_leaf_pairs );
 
         // How stage 3 of the interaction-list build de-duplicates M2L keys.

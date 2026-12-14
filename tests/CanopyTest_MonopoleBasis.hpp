@@ -750,7 +750,7 @@ struct MonopoleBasis
     // The operator set is reached only through op_idx, so the sweep never
     // indexes it. The accumulation runs in the order the sweep walks the
     // target's CSR slice, which is the push order of
-    // comm_plan.m2l_plan().interaction_lists[target_key]; the host reference
+    // comm_plan.m2l_interaction_lists()[target_key]; the host reference
     // in tests/tstFarFieldContract.hpp iterates that same vector as-is, and
     // goes through m2l_accumulate, which is why the comparison is exact.
     //
