@@ -400,6 +400,8 @@ static void print_usage( const char* prog )
         "                             (default 0.10)\n"
         "  --empty-leaf-pairs all|near-occupied\n"
         "                             empty_leaf_pairs (default all)\n"
+        "  --partition-weight count|near-field\n"
+        "                             partition_weight (default count)\n"
         "  --replication-depth R      (default 3)\n"
         "  --imbalance-tolerance X    ParMETIS imbalance (default 0.10)\n"
         "  --softening E              Plummer softening length "
@@ -456,6 +458,7 @@ int main( int argc, char* argv[] )
             OPT_OCCUPANCY,
             OPT_REBAL_IMBALANCE,
             OPT_EMPTY_PAIRS,
+            OPT_PARTITION_WEIGHT,
             OPT_REPL_DEPTH,
             OPT_IMBALANCE,
             OPT_SOFTENING,
@@ -480,6 +483,8 @@ int main( int argc, char* argv[] )
             { "rebalance-imbalance-tolerance", required_argument, nullptr,
               OPT_REBAL_IMBALANCE },
             { "empty-leaf-pairs", required_argument, nullptr, OPT_EMPTY_PAIRS },
+            { "partition-weight", required_argument, nullptr,
+              OPT_PARTITION_WEIGHT },
             { "replication-depth", required_argument, nullptr, OPT_REPL_DEPTH },
             { "imbalance-tolerance", required_argument, nullptr,
               OPT_IMBALANCE },
@@ -533,6 +538,23 @@ int main( int argc, char* argv[] )
                     cfg.empty_leaf_pairs = Canopy::EmptyLeafPairs::NearOccupied;
                 else
                     bad = true;
+                break;
+            case OPT_PARTITION_WEIGHT:
+                if ( std::strcmp( optarg, "count" ) == 0 )
+                    cfg.partition_weight =
+                        Canopy::PartitionWeight::ParticleCount;
+                else if ( std::strcmp( optarg, "near-field" ) == 0 )
+                    cfg.partition_weight =
+                        Canopy::PartitionWeight::NearFieldWork;
+                else
+                {
+                    if ( rank == 0 )
+                        std::fprintf( stderr,
+                                      "maintain_replay: --partition-weight: "
+                                      "unknown value '%s' (count|near-field)\n",
+                                      optarg );
+                    bad = true;
+                }
                 break;
             case OPT_REPL_DEPTH:
                 cfg.replication_depth = std::atoi( optarg );
@@ -599,7 +621,7 @@ int main( int argc, char* argv[] )
                 "quantize_root=%d complete_octants=%d tree_balance=off "
                 "maintain_policy=%s max_leaf_occupancy_factor=%g "
                 "rebalance_imbalance_tolerance=%g empty_leaf_pairs=%s "
-                "replication_depth=%d "
+                "partition_weight=%s replication_depth=%d "
                 "imbalance_tolerance=%g softening=%g "
                 "near_softening_factor=%g m2l_op_count_cap=%d "
                 "exec_space=%s\n",
@@ -616,6 +638,9 @@ int main( int argc, char* argv[] )
                 cfg.empty_leaf_pairs == Canopy::EmptyLeafPairs::NearOccupied
                     ? "near-occupied"
                     : "all",
+                cfg.partition_weight == Canopy::PartitionWeight::NearFieldWork
+                    ? "near-field"
+                    : "count",
                 cfg.replication_depth,
                 cfg.imbalance_tolerance, cfg.softening,
                 cfg.near_softening_factor, cfg.m2l_op_count_cap,
