@@ -436,3 +436,54 @@ the largest single cold cost no task targets.
   kept plus T2's attribution to H1/H3/H4. B5's NBX bullet takes "not taken"
   with the step 4 numbers. The M2M Allreduce first-call cost goes into
   `Optimizations.md`.
+
+## T2 review
+
+**Verdict:** Passed
+**Reviewed:** `af04a78^..aa7e428` (both `[docs]`; they touch only `tasks/`
+and `Known_issues.md`). T2 changes no code:
+`git diff 627f09f..HEAD -- src tests examples cmake CMakeLists.txt scripts`
+is empty, so nothing was recompiled and `review_checks.py` had no code to
+scan.
+**Evidence:** implementing session's jobs, output read.
+- `f3qxAuRVT3VH` (`scripts/tuolumne/opt_profile/run_scale_profile.flux`,
+  `$D/logs/canopy-scale-profile.f3qxAuRVT3VH.log`, `$D/runs_T2_retry/`).
+  Flux: COMPLETED, rc 0, queue wait 25.9 min, run 5.54 min. Provenance
+  commit `627f09f245ca…` equals `$D/stage_T1/COMMIT`, uncommitted empty,
+  md5s `c096db46…`/`39a4b5c6…` match T1. All 13 configs print `done`
+  markers (rc 139 after the marker, the known exit segfault), and the log
+  ends `### suite status=0`. This meets the first exit-criterion bullet.
+- `f3qwTC68KD1q` (`$D/runs_T2/`, the metric baseline). Flux: FAILED, rc 1,
+  queue wait 79.7 min, run 5.57 min, same provenance. 12 of 13 markers;
+  `rep_exact_np64_hl` is `FAILED rc=134 (no done marker)` and the log ends
+  `### suite status=1`, as the T2 section records. The suite's failure
+  direction works: a launch without its marker fails the job.
+- Tables re-derived from `$D/runs_T2/summary.csv` (`median_max_s`): the
+  reproduction figures (`p2p_ghost_comm` `first_solve` 34.6 → 223.7 ms;
+  `l2l_comm` 451.3 → 301.0), the step 3 excess for all five keys at np 16
+  and `m2l_comm` at np 64, the skew of `l2l_comm`/`m2l_allreduce` at np 16
+  and 64, the `ct_np16` `m2l_comm` process-once/per-Solver/per-setup
+  (−2.2 / 9.6 / 1.8), the step 4 `repartition`, `partition_graph`,
+  `partition_parmetis` and `commplan_dtt_traversal` at np 32 and 64, and
+  `drv_call_wall` 1264.9 ms at np 64 `first_solve` (T5's threshold). Every
+  checked figure matches the log.
+- Reproduction check (failure direction): recorded with its numbers;
+  `p2p_ghost_comm` grows ×6.5, so the "neither grows 3×" stop did not apply.
+
+Reading: T5 is NOT TAKEN by step 5's rule (largest H2/H5/H6 component
+9.6 ms against a 126.5 ms threshold). T6 names `partition_parmetis` as the
+np 32 → 64 growth (91.6 of 93.3 ms) and is a fine-grained task with Fill
+in, Do, Exit criterion, a failure direction, targets and the metric
+`rep_exact_np64:maintain:repartition` against `$D/runs_T2`. Its anchors were
+spot-checked against the tree: `partition_cells` at
+`src/Canopy_TreePartitioner.hpp:415`, the vertex check at `:494-501`,
+`supplier` at `:509-522`, the ParMETIS timer scope from `:611`,
+`MPI_Comm_split` at `:616`, `MPI_Allgatherv` at `:677`, the accessors at
+`:156-160`, `testRefreshKeepsPartition` at `tests/tstTreePartitioner.hpp:1158`,
+the regeneration recipe at `tests/tstLaplaceSolve.hpp:56-66`, "Load
+Balancing" at `docs/design.md:13`, and `libmetis.so` on the drivers' link
+lines. The T6 → T3 dependency, R8 and the `Known_issues.md` entry are
+recorded in the T2 section. No prompt file `tasks/multinode-comm-scaling_T2.md`
+remains. No finding.
+
+**Affects:** none
