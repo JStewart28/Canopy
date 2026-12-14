@@ -105,7 +105,7 @@ other than communication.
 | ID | Hypothesis | Signature | Separated by |
 |---|---|---|---|
 | H1 | **Rank skew.** The key absorbs a peer's slower preceding cold work: S4, which differs per rank; the cold M2L kernel, 150 ms cold against 11 ms steady at np 64. The M2L shared-locals Allreduce follows `run_m2l_all` directly (`src/Canopy_DownwardSweep.hpp:4441-4466`). | `<key>_wait` carries the excess when the wait split is on | T1's wait split |
-| H2 | **Lazy connection set-up** to each new peer in Cray MPICH/OFI. | excess grows with distinct off-node peers; it falls under `MPICH_OFI_STARTUP_CONNECT=1` while launch time rises | env variant in T2 |
+| H2 | **Lazy connection set-up** to each new peer in Cray MPICH/OFI. | excess grows with distinct off-node peers | np 16→64 growth in T2 (the `MPICH_OFI_STARTUP_CONNECT` variant is dropped, log T1) |
 | H3 | **First GPU-aware MPI call** in the process (GTL initialization). | present at np 1 (M2M Allreduce 39.1 ms); absent in rep 1 of `scaling_breakdown_ct` | rep 0 − rep 1 |
 | H4 | **Lazy HIP code-object loading** on a kernel's first launch. | the cold M2L kernel excess falls under `HIP_ENABLE_DEFERRED_LOADING=0` | env variant in T2 |
 | H5 | **Per-`Solver` first use:** the `RegisteredBufferPool` first `reserve` and its NIC registration (`src/Canopy_RegisteredBufferPool.hpp:14-46`); first allocations. | present in rep 1's cold solve, absent in its warmA | rep 1 cold − warmA |
@@ -120,7 +120,7 @@ total over a run falls.
 
 - **Wait split.** `Canopy::Profiling::set_comm_wait_split(bool)` /
   `comm_wait_split_enabled()` is a run-time switch, default off, shaped like
-  `set_reporting` (`src/Canopy_Profiling.hpp:44-68`). It exists, and does
+  `set_reporting` (`src/Canopy_Profiling.hpp:44-70`). It exists, and does
   nothing, without `CANOPY_ENABLE_PROFILING`. When it is on,
   `Canopy::Profiling::comm_wait( MPI_Comm, const char* key )` times an
   `MPI_Barrier` into `key`. That call is placed immediately **before** each of
@@ -128,15 +128,17 @@ total over a run falls.
 
   | Wait key | Placed before | Site |
   |---|---|---|
-  | `m2m_allreduce_wait` | the `TIMER_M2M_ALLREDUCE` scope | `src/Canopy_UpwardSweep.hpp:647-653` |
-  | `m2l_comm_wait` | `exchange_multipoles_for_m2l`'s first statement | `src/Canopy_DownwardSweep.hpp:3787` |
-  | `m2l_allreduce_wait` | the `TIMER_M2L_ALLREDUCE` scope | `src/Canopy_DownwardSweep.hpp:4199-4204` |
-  | `l2l_comm_wait` | `exchange_locals_after_l2l_at_depth`'s first statement | `src/Canopy_DownwardSweep.hpp:4232` |
-  | `p2p_ghost_comm_wait` | `gather_ghost_particles`' first statement | `src/Canopy_P2P.hpp:791` |
-  | `repartition_wait` | each `TIMER_REPARTITION` scope in `_finish_topology_change` | `src/Canopy_Solver.hpp:1049`, `:1063` |
+  | `m2m_allreduce_wait` | the `TIMER_M2M_ALLREDUCE` scope | `src/Canopy_UpwardSweep.hpp:647-656` |
+  | `m2l_comm_wait` | `exchange_multipoles_for_m2l`'s first statement | `src/Canopy_DownwardSweep.hpp:3788-3790` |
+  | `m2l_allreduce_wait` | the `TIMER_M2L_ALLREDUCE` scope | `src/Canopy_DownwardSweep.hpp:4201-4208` |
+  | `l2l_comm_wait` | `exchange_locals_after_l2l_at_depth`'s first statement | `src/Canopy_DownwardSweep.hpp:4236-4238` |
+  | `p2p_ghost_comm_wait` | `gather_ghost_particles`' first statement | `src/Canopy_P2P.hpp:791-793` |
+  | `repartition_wait` | each `TIMER_REPARTITION` scope in `_finish_topology_change` | `src/Canopy_Solver.hpp:1049-1051`, `:1065-1067` |
 
-  The new key constants sit in `src/Canopy_Profiling.hpp` beside their parents
-  (`:96-157`). A barrier perturbs what follows it: a run with the split on is
+  The six wait-key constants and the switch sit together in
+  `src/Canopy_Profiling.hpp:73-115`, outside `#ifdef CANOPY_ENABLE_PROFILING`,
+  so the unconditional call sites compile in a build without profiling. The
+  parent keys are at `:139-237`, and `comm_wait`'s profiling body at `:284`. A barrier perturbs what follows it: a run with the split on is
   for attribution only, and no metric run turns it on.
 - **Re-setup state.** `scaling_breakdown -S` calls `setup` a second time on
   the same `Solver` after warmA, then solves. This records states `resetup`
@@ -149,9 +151,9 @@ total over a run falls.
   - the scaling driver's warm-up rep (rep id ≤ 0), as `<state>_w0`, e.g.
     `cold_w0`.
 
-  `parse_replay` reads only `REPLAY_MEDIAN` lines today (`opt_profile.py:69-79`),
-  and `parse_scaling` drops warm-up reps, so neither cold quantity can
-  otherwise be named in a metric.
+  These are the only names for the two cold quantities in a metric: a
+  replay's `solve` state is the median over the later levels, and a scaling
+  log's plain states are its measured reps (`opt_profile.py:50-89`).
 - **The scale suite.** `scripts/tuolumne/opt_profile/run_scale_profile.flux`
   is new, a sibling of `run_opt_profile.flux` with the same arguments, `launch`
   helper and done-marker rule. It runs on 16 nodes, pbatch, `-t 45m`. Its
@@ -163,13 +165,15 @@ total over a run falls.
   | `ct_np{16,32,64}_wt` | same | the same plus `-W` | — |
   | `rep_exact_np{16,32,64}` | same | `maintain_replay --label exact_np<n> <dense>` | — |
   | `rep_exact_np{16,32,64}_wt` | same | the same plus `--comm-wait-split` | — |
-  | `ct_np64_sc`, `rep_exact_np64_sc` | 64 | as `ct_np64`, `rep_exact_np64` | `MPICH_OFI_STARTUP_CONNECT=1` |
   | `rep_exact_np64_hl` | 64 | as `rep_exact_np64` | `HIP_ENABLE_DEFERRED_LOADING=0` |
 
   `<dense>` is `/p/lustre5/stewartj/canopy/replay/deforming_sheet_483k/dense`.
   `-q` matches Beatnik's quantized root. An env variant whose variable T1
   finds undocumented on the system is dropped from the script, and the
-  log says so.
+  log says so. T1 dropped `ct_np64_sc`/`rep_exact_np64_sc`
+  (`MPICH_OFI_STARTUP_CONNECT=1`): Cray MPICH 9.0.1's `intro_mpi`, the
+  version in use, does not document it (log, T1). H2 is therefore read from
+  the growth with off-node peers alone.
 - **Staging.** `stage_opt_profile.sh` gains an optional driver list after its
   two arguments, so a stage can hold only `scaling_breakdown_ct` and
   `maintain_replay`. Called with no list, it stages all three, as it does now.
@@ -315,10 +319,14 @@ Rules (the Conventions table repeats them as checkable rows):
 
 ## Current state
 
-- The clone exists on `opt/multinode-comm-scaling`. `D` does not exist.
-- No wait-split switch, no `*_wait` key, no `resetup`/`recold` state, no
-  `first_solve`/`*_w0` summary state, and no `run_scale_profile.flux` exist.
-  `stage_opt_profile.sh` requires all three drivers.
+- The clone exists on `opt/multinode-comm-scaling`. `D` exists and holds
+  `stage_T1/` (T1's staged drivers, T2's input), `smoke_T1/` and `logs/`.
+- `Canopy::Profiling::set_comm_wait_split` and the six `*_wait` keys exist
+  (`src/Canopy_Profiling.hpp:73-115`); `scaling_breakdown -S` records
+  `resetup`/`recold`, `-W` and `maintain_replay --comm-wait-split` turn the
+  split on. `opt_profile.py summary` names `first_solve` and `<state>_w0`.
+  `run_scale_profile.flux` exists and is not yet run. `stage_opt_profile.sh`
+  takes an optional driver list.
 - `CartesianTaylorBasis::build_m2l_operators` is a serial loop
   (`src/Canopy_CartesianTaylorBasis.hpp:1209-1245`). The caller times it as
   `ilist_s4_op_table_build` (`src/Canopy_DownwardSweep.hpp:3196-3197`) and
@@ -373,7 +381,7 @@ Shared definitions:
 - **Gate** = `flux batch scripts/tuolumne/run_ctest_mncs.flux <tag> '<serial regex>' '<hip regex or ->' ['<extra command>']`
   from the clone. It passes when every `rc` it echoes is 0.
 
-### T1 — Instrument: wait split, re-setup state, cold summary states, scale suite — **NOT STARTED**
+### T1 — Instrument: wait split, re-setup state, cold summary states, scale suite — **DONE**
 **Depends on:** none
 **Fill in:**
 - `src/Canopy_Profiling.hpp`: the switch, `comm_wait`, six key constants.
@@ -424,6 +432,20 @@ Shared definitions:
   `*_wait` key.
 - All four launches reach their done markers, so the barriers did not
   deadlock at np 4.
+
+**Met.** Commit `627f09f`; the build `make -j 32 scaling_breakdown_ct
+maintain_replay` in `build-tuolumne/` named only those targets and printed no
+warning. Smoke job `fGEdcbYyu` (`scripts/tuolumne/mncs_t1_smoke.flux`, np 4,
+from `$D/stage_T1`, logs in `$D/smoke_T1/`): all four launches reached their
+done markers. The `-W` and `--comm-wait-split` launches printed all six
+`*_wait` keys, and the two launches without the flag printed none.
+`repartition_wait` appears in every `maintain` record, and every one
+rebalanced (2 in `ct`, 12 in the replay). Both `ct` launches printed `resetup`
+and `recold` records for both reps. `opt_profile.py summary` on `$D/smoke_T1`
+has rows in `first_solve` and `cold_w0`. On `opt_baseline/runs` the new parser
+reproduces every row of the old one and only adds the new states. The
+`figures/CLAUDE.md` states edit is not done (the loop may not edit a
+`CLAUDE.md`); its text is in the log, T1.
 
 ### T2 — Scale measurement at np 16–64 and the attribution — **NOT STARTED**
 **Depends on:** T1
