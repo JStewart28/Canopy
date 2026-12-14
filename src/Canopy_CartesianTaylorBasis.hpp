@@ -1152,7 +1152,8 @@ struct CartesianTaylorBasis
     //
     // THREE GUARDS, each naming its convention, because each of these values
     // has a reachable DEFAULT that would make the operator silently wrong
-    // rather than noisy:
+    // rather than noisy. All three run serially on the calling thread before
+    // the parallel build, the per-key two in one pre-pass over keys:
     //
     //   * softening <= 0. M2LKernelParams::softening defaults to 0.0,
     //     documented as the unsoftened kernel a sweep driven directly by a
@@ -1171,12 +1172,15 @@ struct CartesianTaylorBasis
     // _downward.setup() -- so they guard a later caller rather than a failure
     // to expect.
     //
-    // A PLAIN STATIC MEMBER, not KOKKOS_INLINE_FUNCTION, per the Conventions
-    // row on host-side operator construction: it runs once on host and a basis
-    // needing LAPACK here must be allowed to call it.
+    // A PLAIN STATIC MEMBER, not KOKKOS_INLINE_FUNCTION: it is called from
+    // host code and runs a parallel_for over DefaultHostExecutionSpace, one
+    // iteration per key. Each iteration builds its key's operator in its own
+    // stack buffer and writes column j of `ops` only, so the columns are
+    // bitwise those of a serial per-key loop at any thread count.
     //
     // `ops` is allocated WithoutInitializing, so EVERY entry of every column
-    // is written -- the loop below is unconditional and has no continue.
+    // is written -- each iteration is unconditional and writes its whole
+    // column.
     //
     // `aux` is unused: the operator needs b, and on THIS path b comes from
     // kernel_params directly. aux carries it only for m2l_translate, whose
@@ -1217,9 +1221,7 @@ struct CartesianTaylorBasis
                     "an out-of-range one would read past the end of that "
                     "array." );
 
-            const double w_unit = unit_w[max_d];
-
-            if ( !( w_unit > 0.0 ) )
+            if ( !( unit_w[max_d] > 0.0 ) )
                 Kokkos::abort(
                     "CartesianTaylorBasis::build_m2l_operators: "
                     "unit_w[max_d] is not positive. unit_w is the HALF-WIDTH "
@@ -1227,22 +1229,35 @@ struct CartesianTaylorBasis
                     "DownwardSweep::set_root_half_width; a zero entry gives "
                     "R = 0 and a finite, wrong, physical operator rather "
                     "than a failure." );
-
-            // R = c_target - c_source = -(ii, jj, kk) * unit_w[max_d]. The
-            // key's offset is SOURCE MINUS TARGET; see the block above.
-            const double R[3] = {
-                -static_cast<double>( keys[j].ii ) * w_unit,
-                -static_cast<double>( keys[j].jj ) * w_unit,
-                -static_cast<double>( keys[j].kk ) * w_unit };
-
-            Scalar op[m2l_op_entries];
-            m2l_operator_block( R, static_cast<Scalar>( b ), op );
-
-            for ( int q_slot = 0; q_slot < m2l_num_src_coeffs; q_slot++ )
-                for ( int p_slot = 0; p_slot < num_coeffs_per_cell; p_slot++ )
-                    ops( p_slot, q_slot, j ) =
-                        op[m2l_op_index( p_slot, q_slot )];
         }
+
+        Kokkos::parallel_for(
+            "ct_build_m2l_operators",
+            Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>( 0,
+                                                                    n_keys ),
+            [&]( int j )
+            {
+                const double w_unit = unit_w[keys[j].max_d];
+
+                // R = c_target - c_source = -(ii, jj, kk) * unit_w[max_d].
+                // The key's offset is SOURCE MINUS TARGET; see the block
+                // above.
+                const double R[3] = {
+                    -static_cast<double>( keys[j].ii ) * w_unit,
+                    -static_cast<double>( keys[j].jj ) * w_unit,
+                    -static_cast<double>( keys[j].kk ) * w_unit };
+
+                Scalar op[m2l_op_entries];
+                m2l_operator_block( R, static_cast<Scalar>( b ), op );
+
+                for ( int q_slot = 0; q_slot < m2l_num_src_coeffs; q_slot++ )
+                    for ( int p_slot = 0; p_slot < num_coeffs_per_cell;
+                          p_slot++ )
+                        ops( p_slot, q_slot, j ) =
+                            op[m2l_op_index( p_slot, q_slot )];
+            } );
+        Kokkos::DefaultHostExecutionSpace().fence(
+            "ct_build_m2l_operators" );
     }
 
     // =======================================================================

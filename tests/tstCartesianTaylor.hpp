@@ -2177,6 +2177,82 @@ void testM2LEndToEnd()
 }
 
 //---------------------------------------------------------------------------//
+// build_m2l_operators runs one host-parallel iteration per key. Its columns
+// must be bitwise those of a serial per-key m2l_operator_block loop with the
+// same R and b, which never calls build_m2l_operators. A race or a shared
+// scratch buffer shows as an inequality at concurrency > 1.
+//---------------------------------------------------------------------------//
+void testM2LOperatorsParallelBitwise()
+{
+    constexpr int P = 4;
+    using Basis = Canopy::CartesianTaylorBasis<double, P, CT2::NC>;
+    constexpr int Nco = Basis::num_coeffs_per_cell;
+    constexpr int Ns = Basis::m2l_num_src_coeffs;
+
+    const int n_levels = 6;
+    std::vector<double> unit_w( n_levels );
+    for ( int d = 0; d < n_levels; ++d )
+        unit_w[d] = 0.7 / static_cast<double>( 1 << d );
+
+    const double eps = 0.025;
+    Canopy::M2LKernelParams kp;
+    kp.softening = eps;
+
+    // Canonical keys: dd = 0, every offset in [-3, 3]^3 but (0, 0, 0), at
+    // depths 2..5. 4 * 342 = 1368 distinct keys.
+    std::vector<CT2::M2LProbeKey> keys;
+    for ( int d = 2; d < n_levels; ++d )
+        for ( int ii = -3; ii <= 3; ++ii )
+            for ( int jj = -3; jj <= 3; ++jj )
+                for ( int kk = -3; kk <= 3; ++kk )
+                    if ( ii != 0 || jj != 0 || kk != 0 )
+                        keys.push_back( { d, 0, ii, jj, kk } );
+    const int nk = static_cast<int>( keys.size() );
+    ASSERT_GE( nk, 1000 );
+
+    auto aux = Basis::template build_aux_tables<Kokkos::HostSpace>( P, kp );
+
+    typename Basis::template m2l_operators_type<Kokkos::HostSpace> ops_h(
+        Kokkos::view_alloc( Kokkos::WithoutInitializing, "m2l_ops_h" ), Nco,
+        Ns, nk );
+    Basis::build_m2l_operators( keys.data(), nk, unit_w.data(), n_levels, kp,
+                                aux, ops_h );
+
+    const double b = eps * eps;
+    long n_diff = 0;
+    for ( int j = 0; j < nk; ++j )
+    {
+        const double w = unit_w[keys[j].max_d];
+        const double R[3] = { -static_cast<double>( keys[j].ii ) * w,
+                              -static_cast<double>( keys[j].jj ) * w,
+                              -static_cast<double>( keys[j].kk ) * w };
+        double op[Basis::m2l_op_entries];
+        Basis::m2l_operator_block( R, b, op );
+        for ( int q = 0; q < Ns; ++q )
+            for ( int p = 0; p < Nco; ++p )
+                if ( !( ops_h( p, q, j ) == op[Basis::m2l_op_index( p, q )] ) )
+                {
+                    if ( n_diff < 5 )
+                        ADD_FAILURE()
+                            << "column " << j << " (max_d " << keys[j].max_d
+                            << ", offset " << keys[j].ii << "," << keys[j].jj
+                            << "," << keys[j].kk << ") entry (" << p << ","
+                            << q << "): build_m2l_operators "
+                            << ops_h( p, q, j ) << " vs serial "
+                            << op[Basis::m2l_op_index( p, q )];
+                    ++n_diff;
+                }
+    }
+
+    std::printf( "[cartesian-taylor] m2l operators parallel bitwise: %d keys, "
+                 "%d x %d entries each, host concurrency %d, %ld differing "
+                 "entries\n",
+                 nk, Nco, Ns, Kokkos::DefaultHostExecutionSpace().concurrency(),
+                 n_diff );
+    EXPECT_EQ( n_diff, 0 );
+}
+
+//---------------------------------------------------------------------------//
 // RUN TESTS
 //---------------------------------------------------------------------------//
 
@@ -2215,6 +2291,11 @@ TEST( cartesian_taylor, m2l_p1_contraction ) { testM2LP1Contraction(); }
 TEST( cartesian_taylor, m2l_parity_identity ) { testM2LParityIdentity(); }
 
 TEST( cartesian_taylor, m2l_fused_vs_fallback ) { testM2LFusedVsFallback(); }
+
+TEST( cartesian_taylor, m2l_operators_parallel_bitwise )
+{
+    testM2LOperatorsParallelBitwise();
+}
 
 TEST( cartesian_taylor, m2l_end_to_end ) { testM2LEndToEnd(); }
 
