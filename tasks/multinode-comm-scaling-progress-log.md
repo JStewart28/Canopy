@@ -1089,3 +1089,72 @@ was edited (task constraint).
 - V2: deletes `README.md`'s "Partition cost on small trees" entry if V0
   keeps T6; the stale np 2 counts in `tests/tstLaplaceSolve.hpp:166` and the
   data header line 23 are candidates for its cleanup.
+
+## T6 review
+
+**Verdict:** Passed
+**Reviewed:** `df9ad20^..1f05c6c`: `df9ad20` and `3355508` ([T6]) and the
+[docs] commits `170c16a`, `1f05c6c`. `git diff 3355508..HEAD -- src tests
+examples cmake CMakeLists.txt` is empty, so nothing was recompiled; the review
+reused `build-tuolumne/` and the Gate outputs.
+**Evidence:** implementing session's jobs, output read.
+- `f3qyJbXg4DWP` (exit criterion): `scripts/tuolumne/run_ctest_mncs.flux t6
+  '^Canopy_Test_(TreePartitioner|LaplaceSolve)_MPI_SERIAL_np_[1-6]$'
+  '^Canopy_Test_(TreePartitioner|LaplaceSolve)_MPI_HIP_np_[1-4]$'`, log
+  `$D/logs/canopy-ctest-mncs.f3qyJbXg4DWP.log`. Flux: COMPLETED, rc 0, queue
+  wait 31 s, run 2.9 min. Provenance: HEAD `3355508` echoed, empty `git status
+  --porcelain -- src tests`, the four binary md5s match `build_T6.log`'s
+  session record. SERIAL 12/12 Passed (`rc_serial=0`), HIP 8/8 Passed
+  (`rc_hip=0`), `### gate status=0`.
+- `f3qyHTsgQvyM` (failure direction): `t6pre` at `df9ad20` (same SERIAL
+  LaplaceSolve binary md5 `3871ce99…`), log
+  `$D/logs/canopy-ctest-mncs.f3qyHTsgQvyM.log`. Flux: FAILED rc 1 as intended
+  (`### gate status=1`), queue wait 58 s, run 56.8 s. np 1 Passed; np 2 failed
+  only `LaplaceSolve.bitForBitArtifacts`, on the keys, `optab` extent
+  (462→438, 393→406), `optab` and `locals` hashes, i.e. a different
+  partition, not a numerical error. The extra regeneration command passed at
+  np 1 and 2 (`rc_extra=0`).
+- `git diff -U0 df9ad20^ 3355508 -- tests/data/laplace_solve_P6.txt` has two
+  hunks, at `set 2 0` and `set 2 1`; the `set 1 0` record (line 94) is
+  untouched.
+- `build-tuolumne/build_T6.log`: only HIP `-Wpass-failed` occupancy notes in
+  Kokkos headers (on `run_m2m_at_depth` and `run_m2l_fallback_at_depth`);
+  none names a changed file.
+
+`review_checks.py` over the range reported no candidates (no
+`compile_commands.json`, so clang-tidy was skipped).
+
+Reading: the predicate is computed after the `_comm_size == 1` early return
+and the vertex-count Allreduce, from `n` (agreed on every rank) and the
+threshold (documented as set identically on every rank), so every rank takes
+the same branch. `supplier[m] = 0` makes rank 0's rows the whole graph in
+global IDs 0…n−1, so `adjncy` is valid as serial METIS input. Only rank 0
+(`n_local > 0`) calls `METIS_PartGraphKway`, with `METIS_SetDefaultOptions`,
+seed 15, numbering 0, the same `ncon`, `tpwgts`, `ubvec` and weights; every
+rank still reaches the `pm_failed` Allreduce and the `MPI_Allgatherv`, so no
+collective sits behind a rank-dependent branch. The ParMETIS branch is
+unchanged apart from indentation. Both `std::runtime_error` cases remain, with
+messages naming the partitioner. `set_serial_partition_vertices_per_rank`
+throws `std::invalid_argument` for `v < 0`. No timer key is added;
+`Canopy_Profiling.hpp` is unchanged; no `MPI_COMM_WORLD` in `src/`, no
+`KOKKOS_CLASS_LAMBDA`, `[=]`, `this->` or history wording. The test covers
+threshold 0 and `1 << 30`, adaptive false and true, part range, cross-rank
+agreement, more than one rank receiving cells at np ≥ 2, and the negative
+threshold. **Removes** holds (old np 2 records replaced). The
+`Known_issues.md` wording edit is outside **Fill in** but only keeps that
+entry accurate about the partitioner, and the log records it. No prompt file
+`tasks/multinode-comm-scaling_T6.md` remains.
+
+1. [nit] `src/Canopy_TreePartitioner.hpp:112` — the edited class header
+   comment line runs to 120 columns where its neighbours wrap at 80
+   (`CLAUDE.md`, comments succinct/consistent; no clang-format). Rewrap by
+   hand when the file is next touched.
+2. [nit] `## T6`, Build paragraph — says the build log's only warning is the
+   `-Wpass-failed` note on `run_m2l_fallback_at_depth`; `build_T6.log` also has
+   one on `run_m2m_at_depth`. Both are Kokkos-header occupancy notes outside
+   the changed files, so the Conventions row holds.
+3. [follow-up] `tests/tstLaplaceSolve.hpp:166` and the data header line 23 of
+   `tests/data/laplace_solve_P6.txt` still quote the old np 2 counts (the
+   `## T6` section already hands these to V2).
+
+**Affects:** none
