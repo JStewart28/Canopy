@@ -2,7 +2,7 @@
 # flux: --job-name=canopy-ctest-sloc-hip
 # flux: --nodes=1
 # flux: --exclusive
-# flux: --time-limit=45m
+# flux: --time-limit=15m
 # flux: --output={{name}}.{{jobid}}.log
 # flux: -q pdebug
 #
