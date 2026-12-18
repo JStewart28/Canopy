@@ -32,3 +32,24 @@ reported milestone.
 5. HIP sweep of the touched stems at np 1-4 before merge.
 
 Rollback: `git reset --hard` to the previous checkpoint commit.
+
+## Milestone log
+
+| Commit | Step | src/ code | src/ comment | Kind |
+|---|---|---|---|---|
+| `54a4725` | baseline | 10,883 | 5,487 | — |
+| `01f89a3` | 1-3: superseded paths, dependent fallbacks, dead accessors | 10,021 (−862) | 5,130 | structural |
+| `bec3d3c` | 4: comment pass (token-identical code) | 10,021 | 2,865 (−2,265) | comment hygiene |
+
+Self-audit: every code-line reduction is structural; the comment pass changed
+no code and is reported separately. The two steps were merged into one test
+gate (step 1-3 checkpoint) to save a queue round trip; the comment pass is
+gated by the comment-stripped token comparison instead of a test run.
+
+Deviations from the steps above: steps 1-3 share one SERIAL and one HIP gate
+(`scripts/tuolumne/run_ctest_sloc_{serial,hip}.flux`). The removals also took
+the P2P `neighbor_lists` fallback and the DownwardSweep S1 host flatten, which
+only served the hash-driven plan.
+
+Gate result for `01f89a3`: SERIAL np 1-6 30/30 passed (flux f3riPFZf5r87),
+HIP np 1-4 20/20 passed (flux f3riPFhp1u27), 2026-12-18.
