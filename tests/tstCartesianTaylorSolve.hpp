@@ -59,6 +59,8 @@
 // figure near 1e-3 is the expected result and not a defect.
 // ===========================================================================
 
+#include "CanopyTest_Solve.hpp"
+
 #include "Canopy_CartesianTaylorBasis.hpp"
 #include "Canopy_Helpers.hpp"
 #include "Canopy_Solver.hpp"
@@ -74,8 +76,6 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
-#include <random>
-#include <sstream>
 #include <set>
 #include <string>
 #include <vector>
@@ -86,6 +86,8 @@ namespace Test
 
 namespace CartesianTaylorSolveTest
 {
+
+using namespace CanopyTest;
 
 // ---------------------------------------------------------------------------
 // The configuration. The pinned theta = 0.5 constant below was measured at
@@ -207,9 +209,8 @@ static constexpr double CTS_DT = 1.0e-5;
 // dimensionless geometry, and the sweep says so directly: n_cells 2936 / 2913
 // / 2916 and realized keys 26260 / 26180 / 26570 across the three spans.
 //
-// CTS_DT is derived from h rather than fixed, by cts_dt_for_half_span below.
 // Self-gravity gives g ~ M / L^2 and hence a dynamical time ~ sqrt(L^3 / M),
-// so dt scales as L^(3/2) and the span sweep above compared spans at a
+// so the span sweep above scaled dt as L^(3/2) to compare spans at a
 // constant dimensionless trajectory. CTS_DT = 1.0e-5 is the value AT
 // CTS_POS_HALF_SPAN, and it is worth being exact about what it is not: it was
 // originally calibrated at h = 0.06, so carrying the same number to h = 0.1155
@@ -230,17 +231,6 @@ static constexpr double CTS_DT = 1.0e-5;
 static constexpr double CTS_POS_CENTER = 0.5;
 static constexpr double CTS_POS_HALF_SPAN = 0.1155;
 
-// The half-span is a RUNTIME parameter of the harness, defaulting to this
-// constant, so that a diagnostic arm can sweep the domain without editing the
-// code under test. `dt` is derived from it rather than fixed, by the L^(3/2)
-// law above, so every span runs the same dimensionless trajectory and the
-// arms stay comparable.
-inline double cts_dt_for_half_span( double half_span )
-{
-    const double ratio = half_span / CTS_POS_HALF_SPAN;
-    return CTS_DT * ratio * std::sqrt( ratio );
-}
-
 // ---------------------------------------------------------------------------
 // THE TRAJECTORY AMPLIFIER FOR THE OPERATOR-CACHE MEASUREMENT (T5, risk R6),
 // AND WHY IT IS A MULTIPLIER RATHER THAN A LARGER CTS_DT.
@@ -251,16 +241,14 @@ inline double cts_dt_for_half_span( double half_span )
 // enough to trip set_root_half_width's exact-double comparison but not enough
 // to distinguish "the box moved" from "the box's last bit moved".
 //
-// CTS_DT IS NOT RAISED, deliberately. cts_dt_for_half_span above reads it on
-// behalf of BOTH gating arms, and CTS_DEV_TOL_THETA_REF (the 1e-3 bar itself,
+// CTS_DT IS NOT RAISED, deliberately. BOTH gating arms run at it, and
+// CTS_DEV_TOL_THETA_REF (the 1e-3 bar itself,
 // met with a 1.41x margin) and CTS_DEV_TOL_THETA_CANOPY were both measured at
 // CTS_DT = 1.0e-5. Raising the constant would move the trajectory under those
 // pinned tolerances and silently change what the T4 gate means. So the
-// amplification is a RUNTIME multiplier on the L^(3/2)-scaled dt, defaulting
-// to 1.0 on runArm, which leaves both gating arms on the exact trajectory
-// they were measured on while letting a measurement body ask for a longer
-// one. The L^(3/2) scaling stays in cts_dt_for_half_span, so a measurement
-// arm at another span still runs a constant dimensionless trajectory.
+// amplification is a RUNTIME multiplier on CTS_DT, defaulting to 1.0 on
+// runArm, which leaves both gating arms on the exact trajectory they were
+// measured on while letting a measurement body ask for a longer one.
 //
 // 3.0 IS PINNED FROM A SWEEP, NOT CHOSEN. Probe job f3ZcosWuders, theta = 0.5,
 // p = 2, np 1-2, reading builder_root_half_width off the [ct-cache] lines at
@@ -329,7 +317,7 @@ static constexpr double CTS_REFERENCE_BAR = 1.0e-3;
 // on a cube of half-span 0.1155 about 0.5, ncrit = 8, max_depth = 6,
 // replication_depth = 2, softening = 0.025 (b = 6.25e-4) with
 // near_softening_factor = 0, NComps = 3, 4 solves with migrate / rebalance /
-// migrate between them, dt derived by cts_dt_for_half_span, charges one-signed
+// migrate between them, dt = CTS_DT, charges one-signed
 // on [0.5, 1.5] drawn per component from seed 90210 + CTS_P, SERIAL backend.
 // Each figure is the worst of potential and gradient, normalized by the GLOBAL
 // field scale as tstLaplaceSolve.hpp:1546-1552 normalizes.
@@ -406,179 +394,76 @@ enum FieldIdx
     GlobalId = 3
 };
 
-// The solver under test.
-//
-// PARAMETERIZED ON THE ORDER AND THE BASIS, and not because the shipped tests
-// need it: both pass CTS_P and CartesianTaylorBasis. It is parameterized so
-// that a DIAGNOSTIC arm — the LaplaceKernel failure direction this task
-// records, or an order sweep — is an added TEST body rather than an edit to
-// the harness, and so that T5's measurement body can drive the same multi-step
-// solve without copying it. The particle set does NOT depend on either
-// parameter (the seed is 90210 + CTS_P, a constant), so every arm solves the
-// same physics problem and their deviations are directly comparable.
-template <class MemorySpace, class ExecutionSpace, int P,
-          template <class, int, int> class Basis>
+// The solver under test, parameterized on the order: the theta = 0.3 arm runs
+// at CTS_P_THETA_REF, every other arm at CTS_P. The particle set does NOT
+// depend on the order (the seed is 90210 + CTS_P, a constant), so every arm
+// solves the same physics problem and their deviations are directly
+// comparable.
+template <class MemorySpace, class ExecutionSpace, int P>
 using solver_type =
-    Canopy::Solver<MemorySpace, ExecutionSpace, double, P, CTS_NCOMPS, Basis>;
+    Canopy::Solver<MemorySpace, ExecutionSpace, double, P, CTS_NCOMPS,
+                   Canopy::CartesianTaylorBasis>;
 
-// ---------------------------------------------------------------------------
-// The gathered last-step state, on rank 0 only, in GlobalId order.
-// ---------------------------------------------------------------------------
-struct GatheredState
+// C1 of tasks/tree-opt.md: one rank's M2L pair counts at a warm re-solve of
+// the unchanged last tree: total_m2l_pair_count(), the fallback-path share of
+// it, and the columns admitted.
+struct WarmResolve
 {
-    bool valid = false;
-    std::string err;
-    int n = 0;
-    std::vector<double> pos; // 3 * n
-    std::vector<double> chg; // NComps * n
-    std::vector<double> pot; // NComps * n
-    std::vector<double> grad; // 3 * NComps * n
-};
-
-// ---------------------------------------------------------------------------
-// C1 of tasks/tree-opt.md: one rank's M2L figures from a run of
-// with_cartesian_taylor_solve. Times in s, from the profiling timer totals
-// (the registry itself is reset inside solve()): 0 if the timer did not run,
-// the -1 sentinel if its level is not compiled in.
-// ---------------------------------------------------------------------------
-struct M2LPathTiming
-{
-    // ilist_s4_op_table_build (level 2) over the cold first solve.
-    double cold_op_table_build_s = -1.0;
-    // m2l_kernel (level 1) over a warm re-solve of the unchanged last tree.
-    double warm_m2l_kernel_s = -1.0;
-    // At the warm re-solve: total_m2l_pair_count(), the fallback-path share
-    // of it, and the columns admitted.
     long long pairs = 0;
     long long fallback_pairs = 0;
     int n_unique_ops = 0;
 };
 
-inline void cts_reset_timer_totals()
-{
-#ifdef CANOPY_ENABLE_PROFILING
-    Canopy::Profiling::reset_timer_totals();
-#endif
-}
-
-inline double cts_m2l_kernel_s()
-{
-#ifdef CANOPY_ENABLE_PROFILING
-    const auto& reg = Canopy::Profiling::timer_totals();
-    auto it = reg.find( Canopy::Profiling::TIMER_M2L_KERNEL );
-    return it == reg.end() ? 0.0 : it->second;
-#else
-    return -1.0;
-#endif
-}
-
-inline double cts_op_table_build_s()
-{
-#if defined( CANOPY_ENABLE_PROFILING ) && CANOPY_PROFILING_LEVEL >= 2
-    const auto& reg = Canopy::Profiling::timer_totals();
-    auto it = reg.find( Canopy::Profiling::TIMER_ILIST_S4_OP_TABLE_BUILD );
-    return it == reg.end() ? 0.0 : it->second;
-#else
-    return -1.0;
-#endif
-}
-
 // ---------------------------------------------------------------------------
-// Drive the configuration above at `mac_theta` for CTS_NUM_STEPS solves and
-// hand the gathered last-step state to `after`. `quantize_root_half_width`
-// sets FmmConfig's knob of that name (B2 of tasks/tree-opt.md); every case
-// that predates it runs with it off. `m2l_op_count_cap` >= 0 sets
-// FmmConfig::m2l_op_count_cap (C1); negative leaves its default. A non-null
-// `timing` resets the profiling timers before the first solve, re-solves the
-// last tree once more after the loop, and fills `timing` (C1).
+// Drive the configuration above at `mac_theta` for CTS_NUM_STEPS solves, at
+// dt = dt_scale * CTS_DT, and hand the gathered last-step state to `after`.
+// `quantize_root_half_width` sets FmmConfig's knob of that name (B2 of
+// tasks/tree-opt.md); every case that predates it runs with it off.
+// `m2l_op_count_cap` >= 0 sets FmmConfig::m2l_op_count_cap (C1); negative
+// leaves its default. A non-null `warm` re-solves the last tree once more
+// after the loop, asserts nothing was rebuilt, and fills `warm` (C1).
 //
 // Every rank asserts its own far field was live before anything is compared.
 // ---------------------------------------------------------------------------
-template <class MemorySpace, class ExecutionSpace, int P,
-          template <class, int, int> class Basis, class Fn>
-void with_cartesian_taylor_solve( double mac_theta, double pos_half_span,
-                                  double dt_scale, Fn&& after,
+template <class MemorySpace, class ExecutionSpace, int P, class Fn>
+void with_cartesian_taylor_solve( double mac_theta, double dt_scale,
+                                  Fn&& after,
                                   bool quantize_root_half_width = false,
                                   int m2l_op_count_cap = -1,
-                                  M2LPathTiming* timing = nullptr )
+                                  WarmResolve* warm = nullptr )
 {
-    using Scalar = double;
-    using DataTypes = Cabana::MemberTypes<Scalar[3],          // Position
-                                          Scalar[CTS_NCOMPS], // Charge
-                                          Scalar[3],          // Velocity
+    using DataTypes = Cabana::MemberTypes<double[3],          // Position
+                                          double[CTS_NCOMPS], // Charge
+                                          double[3],          // Velocity
                                           int>;               // GlobalId
     using AoSoA_t = Cabana::AoSoA<DataTypes, MemorySpace>;
-    using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
-    using Solver_t = solver_type<MemorySpace, ExecutionSpace, P, Basis>;
+    using Solver_t = solver_type<MemorySpace, ExecutionSpace, P>;
 
     int rank = 0, nprocs = 1;
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
     MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
 
-    const int n_total = CTS_NUM_PARTICLES;
+    const double dt = dt_scale * CTS_DT;
 
     // The global particle set, generated identically on every rank at every
-    // rank count. Positions on a cube of half-span pos_half_span about
+    // rank count. Positions on a cube of half-span CTS_POS_HALF_SPAN about
     // CTS_POS_CENTER; charges one-signed on
     // [0.5, 1.5], drawn INDEPENDENTLY PER COMPONENT so that a component-
     // crosstalk bug in the M2L accumulator's (component, set) flattening
     // shows up as a wrong field rather than as three copies of a right one.
-    std::vector<double> g_pos( 3 * n_total );
-    std::vector<double> g_chg( CTS_NCOMPS * n_total );
-    {
-        std::mt19937 gen( 90210 + CTS_P );
-        std::uniform_real_distribution<double> pos_dist(
-            CTS_POS_CENTER - pos_half_span, CTS_POS_CENTER + pos_half_span );
-        std::uniform_real_distribution<double> q_dist( 0.5, 1.5 );
-        for ( int i = 0; i < n_total; i++ )
-        {
-            g_pos[3 * i + 0] = pos_dist( gen );
-            g_pos[3 * i + 1] = pos_dist( gen );
-            g_pos[3 * i + 2] = pos_dist( gen );
-            for ( int c = 0; c < CTS_NCOMPS; c++ )
-                g_chg[CTS_NCOMPS * i + c] = q_dist( gen );
-        }
-    }
+    AoSoA_t particles( "particles" );
+    const int n_local_initial =
+        fill_rank_slice<Position, Charge, Velocity, GlobalId>(
+            particles,
+            draw_global_set( CTS_NUM_PARTICLES, CTS_NCOMPS, 90210 + CTS_P,
+                             CTS_POS_CENTER - CTS_POS_HALF_SPAN,
+                             CTS_POS_CENTER + CTS_POS_HALF_SPAN, 0.5, 1.5 ) );
 
-    const int i_begin = rank * n_total / nprocs;
-    const int i_end = ( rank + 1 ) * n_total / nprocs;
-    const int n_local_initial = i_end - i_begin;
-
-    AoSoA_ht particles_h( "particles_h", n_local_initial );
-    {
-        auto hp = Cabana::slice<Position>( particles_h );
-        auto hq = Cabana::slice<Charge>( particles_h );
-        auto hv = Cabana::slice<Velocity>( particles_h );
-        auto hid = Cabana::slice<GlobalId>( particles_h );
-        for ( int i = 0; i < n_local_initial; i++ )
-        {
-            const int g = i_begin + i;
-            for ( int d = 0; d < 3; d++ )
-            {
-                hp( i, d ) = g_pos[3 * g + d];
-                hv( i, d ) = 0.0;
-            }
-            for ( int c = 0; c < CTS_NCOMPS; c++ )
-                hq( i, c ) = g_chg[CTS_NCOMPS * g + c];
-            hid( i ) = g;
-        }
-    }
-    AoSoA_t particles( "particles", n_local_initial );
-    Cabana::deep_copy( particles, particles_h );
-
-    Canopy::FmmConfig cfg;
-    cfg.ncrit = CTS_NCRIT;
-    cfg.max_depth = CTS_MAX_DEPTH;
-    cfg.xmin_tol = cfg.xmax_tol = 0.1;
-    cfg.ymin_tol = cfg.ymax_tol = 0.1;
-    cfg.zmin_tol = cfg.zmax_tol = 0.1;
-    cfg.ncrit_tol = 0.1;
-    cfg.replication_depth = CTS_REPLICATION_DEPTH;
-    cfg.imbalance_tolerance = 0.05;
-    cfg.mac_theta = mac_theta;
     // An EXPLICIT positive softening: the default -1.0 selects auto-softening
     // and the tolerances would not be pinnable. See the header.
-    cfg.softening = CTS_SOFTENING;
+    Canopy::FmmConfig cfg =
+        solve_config( CTS_NCRIT, CTS_MAX_DEPTH, CTS_REPLICATION_DEPTH,
+                      mac_theta, CTS_SOFTENING );
     // 0 disables the near-field softening floor. LaplaceKernel needs that
     // floor because its far field is unsoftened; this basis's far field is
     // the softened kernel itself, so the floor would only narrow the far
@@ -603,19 +488,15 @@ void with_cartesian_taylor_solve( double mac_theta, double pos_half_span,
     // -----------------------------------------------------------------------
     // The step loop: solve -> migrate -> solve -> rebalance -> solve ->
     // migrate -> solve. The update and the maintenance are omitted after the
-    // last solve, as tstLaplaceSolve.hpp:872-890 omits them, because every
+    // last solve, as tstLaplaceSolve.hpp omits them, because every
     // check below reads that solve's field and maintenance would overwrite
     // the locals and the operator table while the update would move the
     // particles away from the positions the field was evaluated at.
     // -----------------------------------------------------------------------
     for ( int step = 0; step < CTS_NUM_STEPS; step++ )
     {
-        if ( timing && step == 0 )
-            cts_reset_timer_totals();
         solver.template solve<Position, Charge>( particles,
                                                  /*compute_gradient=*/true );
-        if ( timing && step == 0 )
-            timing->cold_op_table_build_s = cts_op_table_build_s();
 
         // -------------------------------------------------------------------
         // THE PER-STEP OPERATOR-CACHE MEASUREMENT (T5, risk R6).
@@ -658,9 +539,8 @@ void with_cartesian_taylor_solve( double mac_theta, double pos_half_span,
                          "keys_built=%lld cache_size=%d ilist_builds=%d "
                          "n_unique_ops=%d sweep_root_half_width=%.17g "
                          "builder_root_half_width=%.17g\n",
-                         mac_theta, P, pos_half_span, nprocs, rank, step,
-                         dt_scale,
-                         dt_scale * cts_dt_for_half_span( pos_half_span ),
+                         mac_theta, P, CTS_POS_HALF_SPAN, nprocs, rank, step,
+                         dt_scale, dt,
                          ds_step.m2l_op_keys_built_count(),
                          ds_step.m2l_op_cache_size(),
                          ds_step.interaction_list_build_count(),
@@ -746,23 +626,8 @@ void with_cartesian_taylor_solve( double mac_theta, double pos_half_span,
         // checked, but they do not move anything, so the trajectory stays a
         // function of one field and is reproducible across rank counts up to
         // reassociation.
-        const int n_local = solver.num_local_particles();
-        auto positions = Cabana::slice<Position>( particles );
-        auto velocities = Cabana::slice<Velocity>( particles );
-        auto grad = solver.gradient();
-        const double dt_local =
-            dt_scale * cts_dt_for_half_span( pos_half_span );
-        Kokkos::parallel_for(
-            "CartesianTaylorSolve::integrate",
-            Kokkos::RangePolicy<ExecutionSpace>( 0, n_local ),
-            KOKKOS_LAMBDA( int i ) {
-                for ( int d = 0; d < 3; d++ )
-                {
-                    velocities( i, d ) += dt_local * grad( i, 0, d );
-                    positions( i, d ) += dt_local * velocities( i, d );
-                }
-            } );
-        Kokkos::fence();
+        kick_drift<Position, Velocity, ExecutionSpace>( particles, solver,
+                                                        dt );
 
         // The middle maintenance step is the rebalance. It is what
         // repartitions, rebuilds the comm plan and invalidates the
@@ -776,18 +641,16 @@ void with_cartesian_taylor_solve( double mac_theta, double pos_half_span,
 
     // The warm re-solve: nothing moved, so the interaction list and the
     // operator table must be reused as they stand.
-    if ( timing )
+    if ( warm )
     {
         const auto& dw = solver.downward();
         const int builds = dw.interaction_list_build_count();
         const long long built = dw.m2l_op_keys_built_count();
-        cts_reset_timer_totals();
         solver.template solve<Position, Charge>( particles,
                                                  /*compute_gradient=*/true );
-        timing->warm_m2l_kernel_s = cts_m2l_kernel_s();
-        timing->pairs = dw.total_m2l_pair_count();
-        timing->fallback_pairs = dw.total_fallback_pair_count();
-        timing->n_unique_ops = dw.m2l_n_unique_ops();
+        warm->pairs = dw.total_m2l_pair_count();
+        warm->fallback_pairs = dw.total_fallback_pair_count();
+        warm->n_unique_ops = dw.m2l_n_unique_ops();
         EXPECT_EQ( dw.interaction_list_build_count(), builds )
             << "the warm re-solve rebuilt the interaction list (rank " << rank
             << ")";
@@ -812,7 +675,7 @@ void with_cartesian_taylor_solve( double mac_theta, double pos_half_span,
                  "n_particles=%d ncrit=%d max_depth=%d softening=%.17g "
                  "n_cells=%zu root_half_width=%.17g n_unique_ops=%d "
                  "fallback_pairs=%lld op_cap=%d\n",
-                 mac_theta, P, pos_half_span, nprocs, rank, CTS_NUM_STEPS,
+                 mac_theta, P, CTS_POS_HALF_SPAN, nprocs, rank, CTS_NUM_STEPS,
                  CTS_NUM_PARTICLES,
                  CTS_NCRIT, CTS_MAX_DEPTH, CTS_SOFTENING,
                  solver.builder().cells().size(), root_hw, n_unique_ops,
@@ -850,224 +713,23 @@ void with_cartesian_taylor_solve( double mac_theta, double pos_half_span,
                "direct-sum comparison below would pass vacuously "
             << tag;
 
-    // -----------------------------------------------------------------------
-    // Gather the last-step state to rank 0 in GlobalId order. Particles pair
-    // to the global set by GlobalId and by nothing else: migration scrambles
-    // the local ordering and the solve has moved the particles.
-    // -----------------------------------------------------------------------
-    GatheredState gs;
-    {
-        const int n_local = solver.num_local_particles();
-        auto positions = Cabana::slice<Position>( particles );
-        auto charges = Cabana::slice<Charge>( particles );
-        auto gids = Cabana::slice<GlobalId>( particles );
-        auto h_pos = Canopy::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                          positions, "h_pos" );
-        auto h_chg = Canopy::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                          charges, "h_chg" );
-        auto h_gid = Canopy::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                          gids, "h_gid" );
-        auto h_pot = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                          solver.potential() );
-        auto h_grad = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                           solver.gradient() );
-
-        std::vector<double> l_pos( 3 * n_local );
-        std::vector<double> l_chg( CTS_NCOMPS * n_local );
-        std::vector<double> l_pot( CTS_NCOMPS * n_local );
-        std::vector<double> l_grad( 3 * CTS_NCOMPS * n_local );
-        std::vector<int> l_gid( n_local );
-        for ( int i = 0; i < n_local; i++ )
-        {
-            for ( int d = 0; d < 3; d++ )
-                l_pos[3 * i + d] = h_pos( i, d );
-            for ( int c = 0; c < CTS_NCOMPS; c++ )
-            {
-                l_chg[CTS_NCOMPS * i + c] = h_chg( i, c );
-                l_pot[CTS_NCOMPS * i + c] = h_pot( i, c );
-                for ( int d = 0; d < 3; d++ )
-                    l_grad[3 * ( CTS_NCOMPS * i + c ) + d] = h_grad( i, c, d );
-            }
-            l_gid[i] = h_gid( i );
-        }
-
-        std::vector<int> all_n( nprocs, 0 );
-        MPI_Gather( &n_local, 1, MPI_INT, all_n.data(), 1, MPI_INT, 0,
-                    MPI_COMM_WORLD );
-        std::vector<int> c1( nprocs, 0 ), d1( nprocs, 0 );
-        std::vector<int> c3( nprocs, 0 ), d3( nprocs, 0 );
-        std::vector<int> cq( nprocs, 0 ), dq( nprocs, 0 );
-        std::vector<int> cg( nprocs, 0 ), dg( nprocs, 0 );
-        int total = 0;
-        if ( rank == 0 )
-        {
-            for ( int k = 0; k < nprocs; k++ )
-            {
-                c1[k] = all_n[k];
-                c3[k] = 3 * all_n[k];
-                cq[k] = CTS_NCOMPS * all_n[k];
-                cg[k] = 3 * CTS_NCOMPS * all_n[k];
-                total += all_n[k];
-            }
-            for ( int k = 1; k < nprocs; k++ )
-            {
-                d1[k] = d1[k - 1] + c1[k - 1];
-                d3[k] = d3[k - 1] + c3[k - 1];
-                dq[k] = dq[k - 1] + cq[k - 1];
-                dg[k] = dg[k - 1] + cg[k - 1];
-            }
-        }
-
-        std::vector<double> a_pos, a_chg, a_pot, a_grad;
-        std::vector<int> a_gid;
-        if ( rank == 0 )
-        {
-            a_pos.resize( 3 * total );
-            a_chg.resize( CTS_NCOMPS * total );
-            a_pot.resize( CTS_NCOMPS * total );
-            a_grad.resize( 3 * CTS_NCOMPS * total );
-            a_gid.resize( total );
-        }
-        MPI_Gatherv( l_pos.data(), 3 * n_local, MPI_DOUBLE, a_pos.data(),
-                     c3.data(), d3.data(), MPI_DOUBLE, 0, MPI_COMM_WORLD );
-        MPI_Gatherv( l_chg.data(), CTS_NCOMPS * n_local, MPI_DOUBLE,
-                     a_chg.data(), cq.data(), dq.data(), MPI_DOUBLE, 0,
-                     MPI_COMM_WORLD );
-        MPI_Gatherv( l_pot.data(), CTS_NCOMPS * n_local, MPI_DOUBLE,
-                     a_pot.data(), cq.data(), dq.data(), MPI_DOUBLE, 0,
-                     MPI_COMM_WORLD );
-        MPI_Gatherv( l_grad.data(), 3 * CTS_NCOMPS * n_local, MPI_DOUBLE,
-                     a_grad.data(), cg.data(), dg.data(), MPI_DOUBLE, 0,
-                     MPI_COMM_WORLD );
-        MPI_Gatherv( l_gid.data(), n_local, MPI_INT, a_gid.data(), c1.data(),
-                     d1.data(), MPI_INT, 0, MPI_COMM_WORLD );
-
-        if ( rank == 0 )
-        {
-            gs.n = n_total;
-            gs.pos.assign( 3 * n_total, 0.0 );
-            gs.chg.assign( CTS_NCOMPS * n_total, 0.0 );
-            gs.pot.assign( CTS_NCOMPS * n_total, 0.0 );
-            gs.grad.assign( 3 * CTS_NCOMPS * n_total, 0.0 );
-            std::vector<int> seen( n_total, 0 );
-            std::ostringstream err;
-            if ( total != n_total )
-                err << "gathered " << total << " particles, expected "
-                    << n_total << "; ";
-            for ( int i = 0; i < total && err.str().empty(); i++ )
-            {
-                const int g = a_gid[i];
-                if ( g < 0 || g >= n_total )
-                {
-                    err << "GlobalId " << g << " out of range; ";
-                    break;
-                }
-                if ( seen[g]++ )
-                {
-                    err << "GlobalId " << g << " appears twice; ";
-                    break;
-                }
-                for ( int d = 0; d < 3; d++ )
-                    gs.pos[3 * g + d] = a_pos[3 * i + d];
-                for ( int c = 0; c < CTS_NCOMPS; c++ )
-                {
-                    gs.chg[CTS_NCOMPS * g + c] = a_chg[CTS_NCOMPS * i + c];
-                    gs.pot[CTS_NCOMPS * g + c] = a_pot[CTS_NCOMPS * i + c];
-                    for ( int d = 0; d < 3; d++ )
-                        gs.grad[3 * ( CTS_NCOMPS * g + c ) + d] =
-                            a_grad[3 * ( CTS_NCOMPS * i + c ) + d];
-                }
-            }
-            for ( int g = 0; g < n_total && err.str().empty(); g++ )
-                if ( seen[g] != 1 )
-                {
-                    err << "GlobalId " << g << " missing from gathered set; ";
-                    break;
-                }
-            gs.err = err.str();
-            gs.valid = gs.err.empty();
-        }
-    }
-
+    const GatheredState gs = gather_by_global_id<Position, Charge, GlobalId>(
+        solver, particles, CTS_NUM_PARTICLES );
     after( gs, nprocs, rank );
 }
 
 // ---------------------------------------------------------------------------
-// The brute-force O(N^2) SOFTENED reference over the gathered last-step
-// state, and the global-scale normalization the deviations are taken in.
-//
-//   phi_i      =  sum_{j != i} q_j (r^2 + b)^{-1/2}
-//   grad phi_i = -sum_{j != i} q_j d (r^2 + b)^{-3/2},   d = x_i - x_j
-//
-// b = CTS_SOFTENING^2. The distance work is done ONCE per (i, j) and the
-// component loop is inside it: the geometry is shared by all NComps solves
-// and this is an O(N^2) body run 12 times per suite.
-//
-// The scales are GLOBAL maxima — max |phi| and max |grad phi| over the
-// reference field — not per-particle ratios, for the cancellation reason
-// tstLaplaceSolve.hpp:1546-1549 gives: a one-signed charge set still has
-// particles near the centre of the cloud whose gradient nearly cancels, and
-// a per-particle ratio there measures the cancellation rather than the
-// method.
+// One arm: drive the solve at `mac_theta`, compare against the brute-force
+// O(N^2) SOFTENED direct sum (b = CTS_SOFTENING^2), print the deviations,
+// and assert them against `tol`.
 // ---------------------------------------------------------------------------
-inline void direct_softened_sum( const GatheredState& gs,
-                                 std::vector<double>& bf_pot,
-                                 std::vector<double>& bf_grad )
-{
-    const int n = gs.n;
-    const double b = CTS_SOFTENING * CTS_SOFTENING;
-    bf_pot.assign( CTS_NCOMPS * n, 0.0 );
-    bf_grad.assign( 3 * CTS_NCOMPS * n, 0.0 );
-
-    for ( int i = 0; i < n; i++ )
-    {
-        double phi[CTS_NCOMPS] = { 0.0 };
-        double gx[CTS_NCOMPS] = { 0.0 };
-        double gy[CTS_NCOMPS] = { 0.0 };
-        double gz[CTS_NCOMPS] = { 0.0 };
-        for ( int j = 0; j < n; j++ )
-        {
-            if ( j == i )
-                continue;
-            const double dx = gs.pos[3 * i + 0] - gs.pos[3 * j + 0];
-            const double dy = gs.pos[3 * i + 1] - gs.pos[3 * j + 1];
-            const double dz = gs.pos[3 * i + 2] - gs.pos[3 * j + 2];
-            const double inv_r =
-                1.0 / std::sqrt( dx * dx + dy * dy + dz * dz + b );
-            const double inv_r3 = inv_r * inv_r * inv_r;
-            for ( int c = 0; c < CTS_NCOMPS; c++ )
-            {
-                const double qj = gs.chg[CTS_NCOMPS * j + c];
-                phi[c] += qj * inv_r;
-                gx[c] -= qj * dx * inv_r3;
-                gy[c] -= qj * dy * inv_r3;
-                gz[c] -= qj * dz * inv_r3;
-            }
-        }
-        for ( int c = 0; c < CTS_NCOMPS; c++ )
-        {
-            bf_pot[CTS_NCOMPS * i + c] = phi[c];
-            bf_grad[3 * ( CTS_NCOMPS * i + c ) + 0] = gx[c];
-            bf_grad[3 * ( CTS_NCOMPS * i + c ) + 1] = gy[c];
-            bf_grad[3 * ( CTS_NCOMPS * i + c ) + 2] = gz[c];
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// One arm: drive the solve at `mac_theta`, compare against the direct
-// softened sum, print the deviations, and assert them against `tol`.
-// ---------------------------------------------------------------------------
-template <class MemorySpace, class ExecutionSpace, int P,
-          template <class, int, int> class Basis>
+template <class MemorySpace, class ExecutionSpace, int P>
 void runArm( double mac_theta, double tol, const char* arm,
-             double pos_half_span = CTS_POS_HALF_SPAN,
              double dt_scale = 1.0, bool quantize_root_half_width = false )
 {
-    with_cartesian_taylor_solve<MemorySpace, ExecutionSpace, P, Basis>(
-        mac_theta, pos_half_span, dt_scale,
-        [mac_theta, tol, arm, pos_half_span]( const GatheredState& gs,
-                                              int nprocs, int rank )
+    with_cartesian_taylor_solve<MemorySpace, ExecutionSpace, P>(
+        mac_theta, dt_scale,
+        [mac_theta, tol, arm]( const GatheredState& gs, int nprocs, int rank )
         {
             if ( rank != 0 )
                 return;
@@ -1075,43 +737,18 @@ void runArm( double mac_theta, double tol, const char* arm,
             ASSERT_TRUE( gs.valid )
                 << "gathered last-step state is invalid: " << gs.err;
 
-            const int n = gs.n;
             std::vector<double> bf_pot, bf_grad;
-            direct_softened_sum( gs, bf_pot, bf_grad );
-
-            double pot_scale = 0.0, grad_scale = 0.0;
-            for ( int i = 0; i < CTS_NCOMPS * n; i++ )
-            {
-                pot_scale = std::max( pot_scale, std::abs( bf_pot[i] ) );
-                const double gm =
-                    std::sqrt( bf_grad[3 * i + 0] * bf_grad[3 * i + 0] +
-                               bf_grad[3 * i + 1] * bf_grad[3 * i + 1] +
-                               bf_grad[3 * i + 2] * bf_grad[3 * i + 2] );
-                grad_scale = std::max( grad_scale, gm );
-            }
-            ASSERT_GT( pot_scale, 0.0 );
-            ASSERT_GT( grad_scale, 0.0 );
-
-            double max_pot_dev = 0.0, max_grad_dev = 0.0;
-            for ( int i = 0; i < CTS_NCOMPS * n; i++ )
-            {
-                max_pot_dev = std::max(
-                    max_pot_dev,
-                    std::abs( gs.pot[i] - bf_pot[i] ) / pot_scale );
-                const double dx = gs.grad[3 * i + 0] - bf_grad[3 * i + 0];
-                const double dy = gs.grad[3 * i + 1] - bf_grad[3 * i + 1];
-                const double dz = gs.grad[3 * i + 2] - bf_grad[3 * i + 2];
-                max_grad_dev = std::max(
-                    max_grad_dev,
-                    std::sqrt( dx * dx + dy * dy + dz * dz ) / grad_scale );
-            }
+            direct_sum<CTS_NCOMPS>( gs, CTS_SOFTENING * CTS_SOFTENING, bf_pot,
+                                    bf_grad );
+            const auto [pot_scale, grad_scale, max_pot_dev, max_grad_dev] =
+                field_deviation( gs.pot, gs.grad, bf_pot, bf_grad );
 
             std::printf( "[ct-solve] theta=%.17g p_order=%d half_span=%.17g "
                          "nprocs=%d arm=%s "
                          "direct_softened_sum max_pot_dev=%.17g "
                          "max_grad_dev=%.17g tol=%.17g bar=%.17g "
                          "pot_scale=%.17g grad_scale=%.17g\n",
-                         mac_theta, P, pos_half_span, nprocs, arm,
+                         mac_theta, P, CTS_POS_HALF_SPAN, nprocs, arm,
                          max_pot_dev, max_grad_dev,
                          tol, CTS_REFERENCE_BAR, pot_scale, grad_scale );
             std::fflush( stdout );
@@ -1146,8 +783,9 @@ static constexpr double CTS_PATH_DEV_TOL = 6.55e-15;
 // C1: the same solve at column cap 0 (every pair through m2l_translate) and
 // at FmmConfig's default cap (the fused GEMM), at theta 0.3 and order 3, the
 // downstream configuration. dt_scale 0 keeps every particle in place, so the
-// two runs differ only in which path evaluated the far field. Prints each
-// rank's per-pair m2l_kernel ratio, and asserts the two fields agree.
+// two runs differ only in which path evaluated the far field. Asserts the two
+// runs see the same pairs, each on its own path, and that the two fields
+// agree.
 // ---------------------------------------------------------------------------
 template <class MemorySpace, class ExecutionSpace>
 void runPathAgreement()
@@ -1156,87 +794,35 @@ void runPathAgreement()
     const int default_cap = Canopy::FmmConfig{}.m2l_op_count_cap;
 
     GatheredState gs_fb, gs_gemm;
-    M2LPathTiming t_fb, t_gemm;
+    WarmResolve w_fb, w_gemm;
     auto keep = []( GatheredState& dst )
     { return [&dst]( const GatheredState& gs, int, int ) { dst = gs; }; };
-    with_cartesian_taylor_solve<MemorySpace, ExecutionSpace, P,
-                                Canopy::CartesianTaylorBasis>(
-        CTS_THETA_REF, CTS_POS_HALF_SPAN, 0.0, keep( gs_fb ), false, 0,
-        &t_fb );
-    with_cartesian_taylor_solve<MemorySpace, ExecutionSpace, P,
-                                Canopy::CartesianTaylorBasis>(
-        CTS_THETA_REF, CTS_POS_HALF_SPAN, 0.0, keep( gs_gemm ), false,
-        default_cap, &t_gemm );
+    with_cartesian_taylor_solve<MemorySpace, ExecutionSpace, P>(
+        CTS_THETA_REF, 0.0, keep( gs_fb ), false, 0, &w_fb );
+    with_cartesian_taylor_solve<MemorySpace, ExecutionSpace, P>(
+        CTS_THETA_REF, 0.0, keep( gs_gemm ), false, default_cap, &w_gemm );
 
     int rank = 0, nprocs = 1;
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
     MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
 
-    // Per pair, in s: the cap-0 run evaluates every pair by m2l_translate;
-    // the default-cap run evaluates pairs - fallback_pairs by the GEMM.
-    const long long gemm_pairs = t_gemm.pairs - t_gemm.fallback_pairs;
-    std::printf( "[c1-m2l] nprocs=%d rank=%d p_order=%d theta=%.17g "
-                 "cap0: pairs=%lld fallback_pairs=%lld n_unique_ops=%d "
-                 "warm_m2l_kernel_s=%.6e cold_op_table_build_s=%.6e "
-                 "cap%d: pairs=%lld fallback_pairs=%lld n_unique_ops=%d "
-                 "warm_m2l_kernel_s=%.6e cold_op_table_build_s=%.6e",
-                 nprocs, rank, P, CTS_THETA_REF, t_fb.pairs,
-                 t_fb.fallback_pairs, t_fb.n_unique_ops,
-                 t_fb.warm_m2l_kernel_s, t_fb.cold_op_table_build_s,
-                 default_cap, t_gemm.pairs, t_gemm.fallback_pairs,
-                 t_gemm.n_unique_ops, t_gemm.warm_m2l_kernel_s,
-                 t_gemm.cold_op_table_build_s );
-    if ( t_fb.warm_m2l_kernel_s < 0.0 || t_gemm.warm_m2l_kernel_s < 0.0 )
-        std::printf( " ratio SKIPPED (profiling off: timers read -1)\n" );
-    else if ( t_fb.fallback_pairs > 0 && gemm_pairs > 0 &&
-              t_gemm.warm_m2l_kernel_s > 0.0 )
-    {
-        const double per_fb = t_fb.warm_m2l_kernel_s / t_fb.fallback_pairs;
-        const double per_gemm = t_gemm.warm_m2l_kernel_s / gemm_pairs;
-        std::printf( " per_pair_fallback_s=%.6e per_pair_gemm_s=%.6e "
-                     "ratio=%.4f\n",
-                     per_fb, per_gemm, per_fb / per_gemm );
-    }
-    else
-        std::printf( " ratio SKIPPED (no pairs on a path)\n" );
-    std::fflush( stdout );
-
-    EXPECT_EQ( t_fb.n_unique_ops, 0 );
-    EXPECT_EQ( t_fb.fallback_pairs, t_fb.pairs )
+    EXPECT_EQ( w_fb.n_unique_ops, 0 );
+    EXPECT_EQ( w_fb.fallback_pairs, w_fb.pairs )
         << "a pair escaped the fallback at cap 0 (rank " << rank << ")";
-    EXPECT_EQ( t_fb.pairs, t_gemm.pairs )
+    EXPECT_EQ( w_fb.pairs, w_gemm.pairs )
         << "the two runs' trees carry different pairs (rank " << rank << ")";
-    EXPECT_GT( t_gemm.n_unique_ops, 0 );
+    EXPECT_GT( w_gemm.n_unique_ops, 0 );
 
     if ( rank != 0 )
         return;
     ASSERT_TRUE( gs_fb.valid ) << gs_fb.err;
     ASSERT_TRUE( gs_gemm.valid ) << gs_gemm.err;
     ASSERT_EQ( gs_fb.n, gs_gemm.n );
-    const int n = gs_gemm.n;
-    double pos_dev = 0.0, pot_scale = 0.0, grad_scale = 0.0;
-    for ( int i = 0; i < 3 * n; i++ )
+    double pos_dev = 0.0;
+    for ( int i = 0; i < 3 * gs_gemm.n; i++ )
         pos_dev = std::max( pos_dev, std::abs( gs_fb.pos[i] - gs_gemm.pos[i] ) );
-    for ( int i = 0; i < CTS_NCOMPS * n; i++ )
-    {
-        pot_scale = std::max( pot_scale, std::abs( gs_gemm.pot[i] ) );
-        const double* g = &gs_gemm.grad[3 * i];
-        grad_scale = std::max(
-            grad_scale, std::sqrt( g[0] * g[0] + g[1] * g[1] + g[2] * g[2] ) );
-    }
-    ASSERT_GT( pot_scale, 0.0 );
-    ASSERT_GT( grad_scale, 0.0 );
-    double pot_dev = 0.0, grad_dev = 0.0;
-    for ( int i = 0; i < CTS_NCOMPS * n; i++ )
-    {
-        pot_dev = std::max( pot_dev, std::abs( gs_fb.pot[i] - gs_gemm.pot[i] ) /
-                                         pot_scale );
-        const double dx = gs_fb.grad[3 * i + 0] - gs_gemm.grad[3 * i + 0];
-        const double dy = gs_fb.grad[3 * i + 1] - gs_gemm.grad[3 * i + 1];
-        const double dz = gs_fb.grad[3 * i + 2] - gs_gemm.grad[3 * i + 2];
-        grad_dev = std::max( grad_dev, std::sqrt( dx * dx + dy * dy + dz * dz ) /
-                                           grad_scale );
-    }
+    const auto [pot_scale, grad_scale, pot_dev, grad_dev] =
+        field_deviation( gs_fb.pot, gs_fb.grad, gs_gemm.pot, gs_gemm.grad );
     std::printf( "[c1-paths] nprocs=%d p_order=%d theta=%.17g "
                  "max_pos_dev=%.17g max_pot_dev=%.17g max_grad_dev=%.17g "
                  "tol=%.17g\n",
@@ -1262,8 +848,7 @@ void runPathAgreement()
 TEST( CartesianTaylorSolve, matchesDirectSumThetaRef )
 {
     CartesianTaylorSolveTest::runArm<TEST_MEMSPACE, TEST_EXECSPACE,
-                                     CartesianTaylorSolveTest::CTS_P_THETA_REF,
-                                     Canopy::CartesianTaylorBasis>(
+                                     CartesianTaylorSolveTest::CTS_P_THETA_REF>(
         CartesianTaylorSolveTest::CTS_THETA_REF,
         CartesianTaylorSolveTest::CTS_DEV_TOL_THETA_REF, "theta_ref" );
 }
@@ -1284,8 +869,7 @@ TEST( CartesianTaylorSolve, matchesDirectSumThetaRef )
 TEST( CartesianTaylorSolve, matchesDirectSumThetaCanopy )
 {
     CartesianTaylorSolveTest::runArm<TEST_MEMSPACE, TEST_EXECSPACE,
-                                     CartesianTaylorSolveTest::CTS_P,
-                                     Canopy::CartesianTaylorBasis>(
+                                     CartesianTaylorSolveTest::CTS_P>(
         CartesianTaylorSolveTest::CTS_THETA_CANOPY,
         CartesianTaylorSolveTest::CTS_DEV_TOL_THETA_CANOPY, "theta_canopy" );
 }
@@ -1322,23 +906,21 @@ TEST( CartesianTaylorSolve, matchesDirectSumThetaCanopy )
 TEST( CartesianTaylorSolve, operatorCacheAcrossDriftThetaCanopy )
 {
     CartesianTaylorSolveTest::runArm<TEST_MEMSPACE, TEST_EXECSPACE,
-                                     CartesianTaylorSolveTest::CTS_P,
-                                     Canopy::CartesianTaylorBasis>(
+                                     CartesianTaylorSolveTest::CTS_P>(
         CartesianTaylorSolveTest::CTS_THETA_CANOPY,
         CartesianTaylorSolveTest::CTS_DEV_TOL_DRIFT_THETA_CANOPY,
-        "drift_theta_canopy", CartesianTaylorSolveTest::CTS_POS_HALF_SPAN,
-        CartesianTaylorSolveTest::CTS_DT_SCALE_DRIFT, false );
+        "drift_theta_canopy", CartesianTaylorSolveTest::CTS_DT_SCALE_DRIFT,
+        false );
 }
 
 TEST( CartesianTaylorSolve, operatorCacheAcrossDriftThetaRef )
 {
     CartesianTaylorSolveTest::runArm<TEST_MEMSPACE, TEST_EXECSPACE,
-                                     CartesianTaylorSolveTest::CTS_P,
-                                     Canopy::CartesianTaylorBasis>(
+                                     CartesianTaylorSolveTest::CTS_P>(
         CartesianTaylorSolveTest::CTS_THETA_REF,
         CartesianTaylorSolveTest::CTS_DEV_TOL_DRIFT_THETA_REF,
-        "drift_theta_ref", CartesianTaylorSolveTest::CTS_POS_HALF_SPAN,
-        CartesianTaylorSolveTest::CTS_DT_SCALE_DRIFT, false );
+        "drift_theta_ref", CartesianTaylorSolveTest::CTS_DT_SCALE_DRIFT,
+        false );
 }
 
 //---------------------------------------------------------------------------//
@@ -1351,28 +933,25 @@ TEST( CartesianTaylorSolve, operatorCacheAcrossDriftThetaRef )
 TEST( CartesianTaylorSolve, operatorCacheAcrossDriftQuantizedThetaCanopy )
 {
     CartesianTaylorSolveTest::runArm<TEST_MEMSPACE, TEST_EXECSPACE,
-                                     CartesianTaylorSolveTest::CTS_P,
-                                     Canopy::CartesianTaylorBasis>(
+                                     CartesianTaylorSolveTest::CTS_P>(
         CartesianTaylorSolveTest::CTS_THETA_CANOPY,
         CartesianTaylorSolveTest::CTS_DEV_TOL_DRIFT_Q_THETA_CANOPY,
-        "drift_q_theta_canopy", CartesianTaylorSolveTest::CTS_POS_HALF_SPAN,
-        CartesianTaylorSolveTest::CTS_DT_SCALE_DRIFT, true );
+        "drift_q_theta_canopy", CartesianTaylorSolveTest::CTS_DT_SCALE_DRIFT,
+        true );
 }
 
 TEST( CartesianTaylorSolve, operatorCacheAcrossDriftQuantizedThetaRef )
 {
     CartesianTaylorSolveTest::runArm<TEST_MEMSPACE, TEST_EXECSPACE,
-                                     CartesianTaylorSolveTest::CTS_P,
-                                     Canopy::CartesianTaylorBasis>(
+                                     CartesianTaylorSolveTest::CTS_P>(
         CartesianTaylorSolveTest::CTS_THETA_REF,
         CartesianTaylorSolveTest::CTS_DEV_TOL_DRIFT_Q_THETA_REF,
-        "drift_q_theta_ref", CartesianTaylorSolveTest::CTS_POS_HALF_SPAN,
-        CartesianTaylorSolveTest::CTS_DT_SCALE_DRIFT, true );
+        "drift_q_theta_ref", CartesianTaylorSolveTest::CTS_DT_SCALE_DRIFT,
+        true );
 }
 
 //---------------------------------------------------------------------------//
-// C1 of tasks/tree-opt.md: the fallback and GEMM M2L paths agree, and the
-// per-pair cost of each.
+// C1 of tasks/tree-opt.md: the fallback and GEMM M2L paths agree.
 //---------------------------------------------------------------------------//
 TEST( CartesianTaylorSolve, m2lPathsAgreeAndCost )
 {

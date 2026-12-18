@@ -65,6 +65,8 @@
 // change cannot silently re-baseline itself.
 // ===========================================================================
 
+#include "CanopyTest_Solve.hpp"
+
 #include "Canopy_Helpers.hpp"
 #include "Canopy_Solver.hpp"
 
@@ -74,8 +76,6 @@
 #include <gtest/gtest.h>
 
 #include <mpi.h>
-
-#include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
@@ -87,7 +87,6 @@
 #include <fstream>
 #include <iomanip>
 #include <map>
-#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -103,6 +102,8 @@ using namespace Canopy;
 
 namespace LaplaceSolveTest
 {
+
+using namespace CanopyTest;
 
 // ---------------------------------------------------------------------------
 // The frozen configuration. Do not change any of these: the committed
@@ -141,7 +142,6 @@ static constexpr int LS_NCRIT = 16;
 static constexpr int LS_MAX_DEPTH = 6;
 static constexpr int LS_NUM_STEPS = 12;
 static constexpr double LS_DT = 1.0e-4;
-static constexpr double LS_DRIFT_MULTIPLIER = 1.0;
 
 // AoSoA member indices. Velocity and GlobalId exist for the time loop:
 // GlobalId is what pairs a particle across rank counts after migration has
@@ -202,11 +202,6 @@ enum FieldIdx
 static constexpr double LS_CROSS_RANK_TOL = 5.6e-10;
 static constexpr double LS_DIRECT_SUM_TOL = 9.63e-07;
 
-// R8's stop-and-report threshold. Above this, the cross-rank deviation is no
-// longer attributable to reassociation and the tolerance must not be raised
-// to accommodate it.
-static constexpr double LS_CROSS_RANK_R8_THRESHOLD = 1.0e-9;
-
 // ---------------------------------------------------------------------------
 // The operator-table byte-budget check (testOpTableByteBudget). NOT part of
 // the frozen configuration: these two constants configure a SECOND solve of
@@ -240,9 +235,10 @@ static constexpr int LS_BUDGET_KEYS = 64;
 static constexpr double LS_BUDGET_POTENTIAL_TOL = 5.0e-2;
 
 // ---------------------------------------------------------------------------
-// The M2L key-DEMAND checks (testM2LKeyDemandConstrained and
-// testM2LKeyDemandDefault). Like the pair above these configure a solve of
-// the same problem beside the frozen one and reach no reference file.
+// The M2L key-DEMAND checks (testM2LKeyDemandConstrained, and the
+// default-budget arm of testOpTableByteBudget). Like the pair above these
+// configure a solve of the same problem beside the frozen one and reach no
+// reference file.
 //
 // LS_DEMAND_BUDGET_KEYS is ONE column, deliberately the smallest cap that is
 // still a cap: the merge admits the first key it sees and refuses every one
@@ -257,7 +253,7 @@ static constexpr double LS_BUDGET_POTENTIAL_TOL = 5.0e-2;
 // then the strict inequality is vacuous rather than false.
 //
 // These cases assert on m2l_n_demanded_ops(), which is -1 in a build without
-// CANOPY_ENABLE_PROFILING. Both bodies branch on that define: under it they
+// CANOPY_ENABLE_PROFILING. Both branch on that define: under it they
 // assert the demand relation, and without it they assert the SENTINEL, so the
 // same suite is meaningful in both builds and a `~profiling` build cannot
 // quietly report 0 and be read as "this tree wants no keys".
@@ -267,7 +263,7 @@ static constexpr int LS_DEMAND_BUDGET_KEYS = 1;
 // ---------------------------------------------------------------------------
 // The M2L operator COUNT-CAP checks (testM2LOpCountCapConstrained and
 // testM2LOpCountCapBounds, and the default-cap assertion in
-// testM2LKeyDemandDefault).
+// testOpTableByteBudget).
 //
 // LS_COUNT_CAP_KEYS is the small cap the constrained case drives, with the
 // byte budget left at FmmConfig's 2 GB default so the COUNT is unambiguously
@@ -588,19 +584,6 @@ inline bool parse_reference_file( const std::string& path, ReferenceData& out,
     return true;
 }
 
-// Absolute path of a per-(nprocs, rank) dump file in the current working
-// directory. CTest runs each test from the build directory, so that is
-// where the dumps land.
-inline std::string dump_path( int nprocs, int rank, const char* what )
-{
-    char cwd[4096];
-    const char* base = getcwd( cwd, sizeof cwd ) ? cwd : ".";
-    std::ostringstream os;
-    os << base << "/canopy_laplace_solve_dump_np" << nprocs << "_rank" << rank
-       << "_" << what << ".txt";
-    return os.str();
-}
-
 // ---------------------------------------------------------------------------
 // Artifact extraction. Each reads one artifact off the sweep and folds it
 // into `r`.
@@ -693,89 +676,7 @@ void collect_a_table( const DS& ds, BitRecord& r )
         r.a_bits[i] = bits_of( static_cast<double>( h( i ) ) );
 }
 
-// ---------------------------------------------------------------------------
-// Mismatch dumps. R2's procedure is to compare the realized key lists
-// directly, which a hash alone does not permit, so on any mismatch the full
-// array goes to the build directory and the failure message names the path.
-// ---------------------------------------------------------------------------
-template <class DS>
-void dump_locals( const DS& ds, const std::string& path )
-{
-    auto h =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), ds.locals() );
-    std::ofstream os( path );
-    os << "# locals: cell coeff comp real_bits imag_bits\n";
-    for ( std::size_t i = 0; i < h.extent( 0 ); ++i )
-        for ( std::size_t j = 0; j < h.extent( 1 ); ++j )
-            for ( std::size_t k = 0; k < h.extent( 2 ); ++k )
-                os << i << " " << j << " " << k << " "
-                   << hex64( bits_of( h( i, j, k ).real() ) ) << " "
-                   << hex64( bits_of( h( i, j, k ).imag() ) ) << "\n";
-}
-
-template <class DS>
-void dump_optab( const DS& ds, const std::string& path )
-{
-    auto h = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                  ds.m2l_op_table() );
-    const std::size_t n_ops = realized_columns( ds, h.extent( 2 ) );
-    std::ofstream os( path );
-    os << "# m2l_op_table (realized columns only): t s op real_bits "
-          "imag_bits\n";
-    for ( std::size_t i = 0; i < h.extent( 0 ); ++i )
-        for ( std::size_t j = 0; j < h.extent( 1 ); ++j )
-            for ( std::size_t k = 0; k < n_ops; ++k )
-                os << i << " " << j << " " << k << " "
-                   << hex64( bits_of( h( i, j, k ).real() ) ) << " "
-                   << hex64( bits_of( h( i, j, k ).imag() ) ) << "\n";
-}
-
-template <class DS>
-void dump_keys( const DS& ds, const std::string& path )
-{
-    auto keys = ds.m2l_realized_keys();
-    std::sort( keys.begin(), keys.end(), []( const auto& a, const auto& b )
-               { return key_less( a, b ); } );
-    std::ofstream os( path );
-    // max_d is printed even though it is not hashed (see collect_keys), so
-    // that R2's direct list comparison can see it: a canonicalization that
-    // is not reaching the hash shows up here as a non-zero max_d column.
-    os << "# sorted realized M2L keys: max_d dd ii jj kk\n";
-    for ( const auto& k : keys )
-        os << k.max_d << " " << k.dd << " " << k.ii << " " << k.jj << " "
-           << k.kk << "\n";
-}
-
-inline void dump_a_table( const BitRecord& r, const BitRecord& ref,
-                          const std::string& path )
-{
-    std::ofstream os( path );
-    os << "# A_table: index measured_bits reference_bits\n";
-    const std::size_t n = std::max( r.a_bits.size(), ref.a_bits.size() );
-    for ( std::size_t i = 0; i < n; ++i )
-        os << i << " " << ( i < r.a_bits.size() ? hex64( r.a_bits[i] ) : "-" )
-           << " " << ( i < ref.a_bits.size() ? hex64( ref.a_bits[i] ) : "-" )
-           << "\n";
-}
-
-// ---------------------------------------------------------------------------
-// The last-step global state, gathered to rank 0 and reordered into canonical
-// GlobalId order. Only rank 0's copy is filled; every other rank sees empty
-// vectors and `valid == false`.
-// ---------------------------------------------------------------------------
-struct GatheredState
-{
-    bool valid = false;
-    std::string err;
-    int n = 0;
-    std::vector<double> pot;  // n
-    std::vector<double> grad; // 3 * n
-    std::vector<double> pos;  // 3 * n
-    std::vector<double> chg;  // n
-};
-
 // Everything one 12-step run produces.
-template <class DS>
 struct SolveOutcome
 {
     BitRecord bits;
@@ -783,22 +684,52 @@ struct SolveOutcome
     GatheredState gathered;
 };
 
+// Position, Charge (NComps = 1), Velocity, GlobalId.
+using DataTypes = Cabana::MemberTypes<double[3], double[1], double[3], int>;
+
+// ---------------------------------------------------------------------------
+// The global particle set. Seeded once with 1234 + P and generated
+// identically on every rank at every rank count, so the same physics
+// problem is solved throughout and the initial-set hash is exact by
+// construction. Each rank keeps the contiguous slice
+// [rank * N / nprocs, (rank+1) * N / nprocs); setup() redistributes, so
+// the slicing does not affect the answer. Velocities start at zero:
+// the generator draws positions and charges only.
+//
+// Charges are uniform on [0.5, 1.5] — ONE-SIGNED, the distribution
+// tests/tstMultiSolve.hpp:200 uses for its gravity tests. With charges on
+// [-1, 1] and softening = 0.0 the closest opposite-charge pair free-falls
+// to contact inside the simulated interval, the participants are ejected,
+// the bounding box grows about thirtyfold, and with max_depth = 6 the tree
+// cannot refine into the residual cloud: no pair is MAC-admissible and
+// n_unique_ops falls to 0, at which point every check here passes
+// vacuously. A one-signed set is mutually attracting — it still collapses,
+// but as a cloud rather than as a two-body singularity.
+// ---------------------------------------------------------------------------
+inline GlobalSet frozen_global_set()
+{
+    return draw_global_set( LS_NUM_PARTICLES, LS_NCOMPS, 1234 + LS_P, 0.05,
+                            0.95, 0.5, 1.5 );
+}
+
+inline Canopy::FmmConfig frozen_config()
+{
+    return solve_config( LS_NCRIT, LS_MAX_DEPTH, 2, LS_MAC_THETA, 0.0 );
+}
+
 // ---------------------------------------------------------------------------
 // Drive the frozen configuration for LS_NUM_STEPS timesteps and hand the
-// filled outcome and the live sweep to `after`. The sweep stays alive for
-// the callback so a mismatch can dump the full arrays without solving a
-// second time.
+// filled outcome and the live sweep to `after`.
 // ---------------------------------------------------------------------------
 // `m2l_op_table_byte_budget` and `m2l_op_count_cap` are the TWO configuration
 // knobs this driver takes — the two halves of the operator table's cap — and
 // 0 means "leave FmmConfig's default in place" for either, which is what the
-// three bodies gating the frozen configuration pass, so their solves are the
-// same solve they always were. testOpTableByteBudget passes a non-zero budget,
-// to make the table's byte budget bind before its count cap;
-// testM2LOpCountCapConstrained passes a non-zero count cap, to make the count
-// cap bind at a generous budget. The frozen-configuration block above is
-// untouched by either: a cap changes which pairs get an operator column, not
-// the problem being solved.
+// three bodies gating the frozen configuration pass. testOpTableByteBudget
+// passes a non-zero budget, to make the table's byte budget bind before its
+// count cap; testM2LOpCountCapConstrained passes a non-zero count cap, to make
+// the count cap bind at a generous budget. The frozen-configuration block
+// above is untouched by either: a cap changes which pairs get an operator
+// column, not the problem being solved.
 //
 // 0 as "leave the default" means a count cap of 0 — legal in FmmConfig, and
 // meaning no column at all — cannot be driven through here. That case is
@@ -808,16 +739,9 @@ template <class MemorySpace, class ExecutionSpace, class Fn>
 void with_laplace_solve( Fn&& after, std::size_t m2l_op_table_byte_budget = 0,
                          int m2l_op_count_cap = 0 )
 {
-    constexpr int P = LS_P;
-    using Scalar = double;
-    using DataTypes = Cabana::MemberTypes<Scalar[3], // Position
-                                          Scalar[1], // Charge (NComps = 1)
-                                          Scalar[3], // Velocity
-                                          int>;      // GlobalId
     using AoSoA_t = Cabana::AoSoA<DataTypes, MemorySpace>;
-    using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
     using Solver_t =
-        Canopy::Solver<MemorySpace, ExecutionSpace, Scalar, P, LS_NCOMPS>;
+        Canopy::Solver<MemorySpace, ExecutionSpace, double, LS_P, LS_NCOMPS>;
     using DS = typename Solver_t::downward_type;
 
     // The artifact layouts the committed hashes assume. A layout flip changes
@@ -835,89 +759,23 @@ void with_laplace_solve( Fn&& after, std::size_t m2l_op_table_byte_budget = 0,
     MPI_Comm_rank( MPI_COMM_WORLD, &r.rank );
     MPI_Comm_size( MPI_COMM_WORLD, &r.nprocs );
 
-    const int n_total = LS_NUM_PARTICLES;
-
-    // -----------------------------------------------------------------------
-    // The global particle set. Seeded once with 1234 + P and generated
-    // identically on every rank at every rank count, so the same physics
-    // problem is solved throughout and the initial-set hash is exact by
-    // construction. Each rank keeps the contiguous slice
-    // [rank * N / nprocs, (rank+1) * N / nprocs); setup() redistributes, so
-    // the slicing does not affect the answer. Velocities start at zero:
-    // the generator draws positions and charges only.
-    //
-    // Charges are uniform on [0.5, 1.5] — ONE-SIGNED, the distribution
-    // tests/tstMultiSolve.hpp:200 uses for its gravity tests. With charges on
-    // [-1, 1] and softening = 0.0 the closest opposite-charge pair free-falls
-    // to contact inside the simulated interval, the participants are ejected,
-    // the bounding box grows about thirtyfold, and with max_depth = 6 the tree
-    // cannot refine into the residual cloud: no pair is MAC-admissible and
-    // n_unique_ops falls to 0, at which point every check here passes
-    // vacuously. A one-signed set is mutually attracting — it still collapses,
-    // but as a cloud rather than as a two-body singularity.
-    // -----------------------------------------------------------------------
-    std::vector<double> g_pos( 3 * n_total );
-    std::vector<double> g_chg( n_total );
-    {
-        std::mt19937 gen( 1234 + P );
-        std::uniform_real_distribution<double> pos_dist( 0.05, 0.95 );
-        std::uniform_real_distribution<double> q_dist( 0.5, 1.5 );
-        for ( int i = 0; i < n_total; i++ )
-        {
-            g_pos[3 * i + 0] = pos_dist( gen );
-            g_pos[3 * i + 1] = pos_dist( gen );
-            g_pos[3 * i + 2] = pos_dist( gen );
-            g_chg[i] = q_dist( gen );
-        }
-    }
+    const GlobalSet g = frozen_global_set();
 
     // Hash of the initial global set: all positions, then all charges, in
     // global index order. Checked before anything else, so a generator drift
     // fails with one legible message instead of 600 value mismatches.
     Fnv1a64 init_hasher;
-    for ( int i = 0; i < 3 * n_total; i++ )
-        init_hasher.u64( bits_of( g_pos[i] ) );
-    for ( int i = 0; i < n_total; i++ )
-        init_hasher.u64( bits_of( g_chg[i] ) );
+    for ( double x : g.pos )
+        init_hasher.u64( bits_of( x ) );
+    for ( double q : g.chg )
+        init_hasher.u64( bits_of( q ) );
     const std::uint64_t initial_hash = init_hasher.h;
 
-    const int i_begin = r.rank * n_total / r.nprocs;
-    const int i_end = ( r.rank + 1 ) * n_total / r.nprocs;
-    const int n_local_initial = i_end - i_begin;
+    AoSoA_t particles( "particles" );
+    const int n_local_initial =
+        fill_rank_slice<Position, Charge, Velocity, GlobalId>( particles, g );
 
-    AoSoA_ht particles_h( "particles_h", n_local_initial );
-    {
-        auto hp = Cabana::slice<Position>( particles_h );
-        auto hq = Cabana::slice<Charge>( particles_h );
-        auto hv = Cabana::slice<Velocity>( particles_h );
-        auto hid = Cabana::slice<GlobalId>( particles_h );
-        for ( int i = 0; i < n_local_initial; i++ )
-        {
-            const int g = i_begin + i;
-            hp( i, 0 ) = g_pos[3 * g + 0];
-            hp( i, 1 ) = g_pos[3 * g + 1];
-            hp( i, 2 ) = g_pos[3 * g + 2];
-            hq( i, 0 ) = g_chg[g];
-            hv( i, 0 ) = 0.0;
-            hv( i, 1 ) = 0.0;
-            hv( i, 2 ) = 0.0;
-            hid( i ) = g;
-        }
-    }
-    AoSoA_t particles( "particles", n_local_initial );
-    Cabana::deep_copy( particles, particles_h );
-
-    Canopy::FmmConfig cfg;
-    cfg.ncrit = LS_NCRIT;
-    cfg.max_depth = LS_MAX_DEPTH;
-    cfg.xmin_tol = cfg.xmax_tol = 0.1;
-    cfg.ymin_tol = cfg.ymax_tol = 0.1;
-    cfg.zmin_tol = cfg.zmax_tol = 0.1;
-    cfg.ncrit_tol = 0.1;
-    cfg.replication_depth = 2;
-    cfg.imbalance_tolerance = 0.05;
-    cfg.mac_theta = LS_MAC_THETA;
-    cfg.softening = 0.0;
+    Canopy::FmmConfig cfg = frozen_config();
     if ( m2l_op_table_byte_budget > 0 )
         cfg.m2l_op_table_byte_budget = m2l_op_table_byte_budget;
     if ( m2l_op_count_cap > 0 )
@@ -950,34 +808,8 @@ void with_laplace_solve( Fn&& after, std::size_t m2l_op_table_byte_budget = 0,
         if ( step + 1 == LS_NUM_STEPS )
             break;
 
-        // Symplectic Euler: v += dt * g;  r += dt * drift * v. On device,
-        // written directly into the AoSoA slices, as
-        // tests/tstMultiSolve.hpp:365-392 writes it.
-        const int n_local = solver.num_local_particles();
-        auto positions = Cabana::slice<Position>( particles );
-        auto velocities = Cabana::slice<Velocity>( particles );
-        auto grad = solver.gradient();
-        const double dt_local = LS_DT;
-        const double drift_local = LS_DRIFT_MULTIPLIER;
-        Kokkos::parallel_for(
-            "LaplaceSolve::integrate",
-            Kokkos::RangePolicy<ExecutionSpace>( 0, n_local ),
-            KOKKOS_LAMBDA( int i ) {
-                const double gx = grad( i, 0, 0 );
-                const double gy = grad( i, 0, 1 );
-                const double gz = grad( i, 0, 2 );
-                velocities( i, 0 ) += dt_local * gx;
-                velocities( i, 1 ) += dt_local * gy;
-                velocities( i, 2 ) += dt_local * gz;
-                positions( i, 0 ) +=
-                    dt_local * drift_local * velocities( i, 0 );
-                positions( i, 1 ) +=
-                    dt_local * drift_local * velocities( i, 1 );
-                positions( i, 2 ) +=
-                    dt_local * drift_local * velocities( i, 2 );
-            } );
-        Kokkos::fence();
-
+        kick_drift<Position, Velocity, ExecutionSpace>( particles, solver,
+                                                        LS_DT );
         solver.template migrate<Position>( particles );
     }
 
@@ -989,132 +821,9 @@ void with_laplace_solve( Fn&& after, std::size_t m2l_op_table_byte_budget = 0,
     collect_a_table( ds, r );
     r.fallback_pairs = ds.total_fallback_pair_count();
 
-    // -----------------------------------------------------------------------
-    // Gather the last-step state to rank 0 and reorder it into canonical
-    // GlobalId order, as tests/tstMultiSolve.hpp:790-852 gathers it.
-    // Particles pair across rank counts by GlobalId and by nothing else:
-    // migration scrambles the local ordering, and the solve has moved the
-    // particles, so the last-step positions are not bit-identical between one
-    // rank count and another.
-    // -----------------------------------------------------------------------
-    GatheredState gs;
-    {
-        const int n_local = solver.num_local_particles();
-        auto positions = Cabana::slice<Position>( particles );
-        auto charges = Cabana::slice<Charge>( particles );
-        auto gids = Cabana::slice<GlobalId>( particles );
-        auto h_pos = Canopy::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                          positions, "h_pos" );
-        auto h_chg = Canopy::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                          charges, "h_chg" );
-        auto h_gid = Canopy::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                          gids, "h_gid" );
-        auto h_pot = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                          solver.potential() );
-        auto h_grad = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                           solver.gradient() );
-
-        std::vector<double> l_pos( 3 * n_local ), l_chg( n_local );
-        std::vector<double> l_pot( n_local ), l_grad( 3 * n_local );
-        std::vector<int> l_gid( n_local );
-        for ( int i = 0; i < n_local; i++ )
-        {
-            l_pos[3 * i + 0] = h_pos( i, 0 );
-            l_pos[3 * i + 1] = h_pos( i, 1 );
-            l_pos[3 * i + 2] = h_pos( i, 2 );
-            l_chg[i] = h_chg( i, 0 );
-            l_pot[i] = h_pot( i, 0 );
-            l_grad[3 * i + 0] = h_grad( i, 0, 0 );
-            l_grad[3 * i + 1] = h_grad( i, 0, 1 );
-            l_grad[3 * i + 2] = h_grad( i, 0, 2 );
-            l_gid[i] = h_gid( i );
-        }
-
-        std::vector<int> all_n( r.nprocs, 0 );
-        MPI_Gather( &n_local, 1, MPI_INT, all_n.data(), 1, MPI_INT, 0,
-                    MPI_COMM_WORLD );
-        std::vector<int> cnt1( r.nprocs, 0 ), dsp1( r.nprocs, 0 );
-        std::vector<int> cnt3( r.nprocs, 0 ), dsp3( r.nprocs, 0 );
-        int total = 0;
-        if ( r.rank == 0 )
-        {
-            for ( int k = 0; k < r.nprocs; k++ )
-            {
-                cnt1[k] = all_n[k];
-                cnt3[k] = 3 * all_n[k];
-                total += all_n[k];
-            }
-            for ( int k = 1; k < r.nprocs; k++ )
-            {
-                dsp1[k] = dsp1[k - 1] + cnt1[k - 1];
-                dsp3[k] = dsp3[k - 1] + cnt3[k - 1];
-            }
-        }
-
-        std::vector<double> a_pos, a_chg, a_pot, a_grad;
-        std::vector<int> a_gid;
-        if ( r.rank == 0 )
-        {
-            a_pos.resize( 3 * total );
-            a_chg.resize( total );
-            a_pot.resize( total );
-            a_grad.resize( 3 * total );
-            a_gid.resize( total );
-        }
-        MPI_Gatherv( l_pos.data(), 3 * n_local, MPI_DOUBLE, a_pos.data(),
-                     cnt3.data(), dsp3.data(), MPI_DOUBLE, 0, MPI_COMM_WORLD );
-        MPI_Gatherv( l_chg.data(), n_local, MPI_DOUBLE, a_chg.data(),
-                     cnt1.data(), dsp1.data(), MPI_DOUBLE, 0, MPI_COMM_WORLD );
-        MPI_Gatherv( l_pot.data(), n_local, MPI_DOUBLE, a_pot.data(),
-                     cnt1.data(), dsp1.data(), MPI_DOUBLE, 0, MPI_COMM_WORLD );
-        MPI_Gatherv( l_grad.data(), 3 * n_local, MPI_DOUBLE, a_grad.data(),
-                     cnt3.data(), dsp3.data(), MPI_DOUBLE, 0, MPI_COMM_WORLD );
-        MPI_Gatherv( l_gid.data(), n_local, MPI_INT, a_gid.data(), cnt1.data(),
-                     dsp1.data(), MPI_INT, 0, MPI_COMM_WORLD );
-
-        if ( r.rank == 0 )
-        {
-            gs.n = n_total;
-            gs.pot.assign( n_total, 0.0 );
-            gs.grad.assign( 3 * n_total, 0.0 );
-            gs.pos.assign( 3 * n_total, 0.0 );
-            gs.chg.assign( n_total, 0.0 );
-            std::vector<int> seen( n_total, 0 );
-            std::ostringstream err;
-            if ( total != n_total )
-                err << "gathered " << total << " particles, expected "
-                    << n_total << "; ";
-            for ( int i = 0; i < total; i++ )
-            {
-                const int g = a_gid[i];
-                if ( g < 0 || g >= n_total )
-                {
-                    err << "GlobalId " << g << " out of range; ";
-                    break;
-                }
-                if ( seen[g]++ )
-                {
-                    err << "GlobalId " << g << " appears twice; ";
-                    break;
-                }
-                gs.pot[g] = a_pot[i];
-                gs.chg[g] = a_chg[i];
-                for ( int d = 0; d < 3; d++ )
-                {
-                    gs.grad[3 * g + d] = a_grad[3 * i + d];
-                    gs.pos[3 * g + d] = a_pos[3 * i + d];
-                }
-            }
-            for ( int g = 0; g < n_total && err.str().empty(); g++ )
-                if ( seen[g] != 1 )
-                {
-                    err << "GlobalId " << g << " missing from gathered set; ";
-                    break;
-                }
-            gs.err = err.str();
-            gs.valid = gs.err.empty();
-        }
-    }
+    SolveOutcome outcome;
+    outcome.gathered = gather_by_global_id<Position, Charge, GlobalId>(
+        solver, particles, LS_NUM_PARTICLES );
 
     // Always echo the measurements. `ctest -V` on this test is how the
     // per-rank-count n_unique_ops and fallback counts reach the progress log.
@@ -1131,11 +840,8 @@ void with_laplace_solve( Fn&& after, std::size_t m2l_op_table_byte_budget = 0,
                  ds.m2l_effective_op_cap() );
     std::fflush( stdout );
 
-    SolveOutcome<DS> outcome;
     outcome.bits = r;
     outcome.initial_hash = initial_hash;
-    outcome.gathered = std::move( gs );
-
     after( outcome, ds );
 }
 
@@ -1172,28 +878,39 @@ inline bool load_reference( std::uint64_t measured_initial_hash,
     return true;
 }
 
-// The global normalization scales for one field: max |phi| and the maximum
-// gradient magnitude, both over the whole set. Never a per-particle relative
-// error. The charges are one-signed, on [0.5, 1.5], which does keep
-// per-particle |phi| away from zero — but the GRADIENT components still pass
-// through zero by cancellation wherever a particle's neighbours pull against
-// each other, so a per-particle ratio there would measure that cancellation
-// rather than accuracy. One scale rule for both fields keeps the two
-// comparisons reading the same way.
-inline void field_scales( const std::vector<double>& pot,
-                          const std::vector<double>& grad, int n,
-                          double& pot_scale, double& grad_scale )
+inline std::string rank_tag( const BitRecord& r )
 {
-    pot_scale = 0.0;
-    grad_scale = 0.0;
-    for ( int i = 0; i < n; i++ )
-    {
-        pot_scale = std::max( pot_scale, std::abs( pot[i] ) );
-        const double gm = std::sqrt( grad[3 * i + 0] * grad[3 * i + 0] +
-                                     grad[3 * i + 1] * grad[3 * i + 1] +
-                                     grad[3 * i + 2] * grad[3 * i + 2] );
-        grad_scale = std::max( grad_scale, gm );
-    }
+    return "(nprocs=" + std::to_string( r.nprocs ) +
+           " rank=" + std::to_string( r.rank ) + ")";
+}
+
+// The two properties every gate on the frozen configuration rests on,
+// asserted on every rank.
+inline void expect_live_far_field( const BitRecord& r )
+{
+    // A non-zero count means pairs moved onto the per-pair fallback path,
+    // which is different arithmetic from the operator path. R4's
+    // discriminator and T8's exit criterion both rest on this being zero at
+    // P = 6 for this configuration, so it is asserted to be zero rather than
+    // pinned to a measured value.
+    EXPECT_EQ( 0, r.fallback_pairs )
+        << "total_fallback_pair_count() must be 0 for the frozen "
+           "Laplace-solve configuration "
+        << rank_tag( r );
+
+    // A tree that has degenerated realizes ZERO M2L operators, and at that
+    // point every check in this harness passes without measuring the far
+    // field: matchesDirectSum passes to machine precision because the solve
+    // is pure P2P, bitForBitArtifacts compares an operator table with zero
+    // realized columns, and the m-loop perturbation the exit criterion
+    // requires to FAIL cannot fire, because the loop is reached only through
+    // a CSR entry with a valid op_idx. This assertion is what makes that
+    // state a failure.
+    EXPECT_GT( r.n_unique_ops, 0 )
+        << "m2l_n_unique_ops() is 0: the tree has degenerated and no pair is "
+           "MAC-admissible, so the far field this harness exists to protect "
+           "was never evaluated "
+        << rank_tag( r );
 }
 
 // ---------------------------------------------------------------------------
@@ -1273,32 +990,8 @@ void testBitForBitArtifacts()
                              << "; comparison skipped";
             }
 
-            const std::string tag = "(nprocs=" + std::to_string( r.nprocs ) +
-                                    " rank=" + std::to_string( r.rank ) + ")";
-
-            // A non-zero count means pairs moved onto the per-pair fallback
-            // path, which is different arithmetic from the operator path.
-            // R4's discriminator and T8's exit criterion both rest on this
-            // being zero at P = 6 for this configuration, so it is asserted
-            // to be zero rather than pinned to a measured value.
-            EXPECT_EQ( 0, r.fallback_pairs )
-                << "total_fallback_pair_count() must be 0 for the frozen "
-                   "Laplace-solve configuration "
-                << tag;
-
-            // A tree that has degenerated realizes ZERO M2L operators, and at
-            // that point every check in this harness passes without measuring
-            // the far field: matchesDirectSum passes to machine precision
-            // because the solve is pure P2P, this test compares an operator
-            // table with zero realized columns, and the m-loop perturbation
-            // the exit criterion requires to FAIL cannot fire, because the
-            // loop is reached only through a CSR entry with a valid op_idx.
-            // This assertion is what makes that state a failure.
-            EXPECT_GT( r.n_unique_ops, 0 )
-                << "m2l_n_unique_ops() is 0: the tree has degenerated and no "
-                   "pair is MAC-admissible, so the far field this harness "
-                   "exists to protect was never evaluated "
-                << tag;
+            const std::string tag = rank_tag( r );
+            expect_live_far_field( r );
 
             ReferenceData ref_all;
             ASSERT_TRUE( load_reference( outcome.initial_hash, ref_all ) );
@@ -1309,16 +1002,14 @@ void testBitForBitArtifacts()
             const BitRecord& ref = it->second;
 
             // --- A_{n,m} table: full bit patterns ------------------------
-            bool a_ok = ( r.a_bits.size() == ref.a_bits.size() );
             EXPECT_EQ( ref.a_bits.size(), r.a_bits.size() )
                 << "A_table() extent differs " << tag;
-            if ( a_ok )
+            if ( r.a_bits.size() == ref.a_bits.size() )
             {
                 for ( std::size_t i = 0; i < r.a_bits.size(); ++i )
                 {
                     if ( r.a_bits[i] != ref.a_bits[i] )
                     {
-                        a_ok = false;
                         ADD_FAILURE() << "A_table() bit pattern differs " << tag
                                       << " at index " << i << ": measured "
                                       << hex64( r.a_bits[i] ) << ", reference "
@@ -1326,12 +1017,6 @@ void testBitForBitArtifacts()
                         break;
                     }
                 }
-            }
-            if ( !a_ok )
-            {
-                const std::string p = dump_path( r.nprocs, r.rank, "atable" );
-                dump_a_table( r, ref, p );
-                ADD_FAILURE() << "A_table() bit patterns written to " << p;
             }
 
             // --- canonicalize_key actually zeroed the level ---------------
@@ -1370,28 +1055,14 @@ void testBitForBitArtifacts()
             }
 
             // --- realized key list and n_unique_ops -----------------------
-            const bool keys_ok = ( r.keys_hash == ref.keys_hash &&
-                                   r.n_unique_ops == ref.n_unique_ops );
             EXPECT_EQ( ref.n_unique_ops, r.n_unique_ops )
                 << "n_unique_ops differs " << tag;
             EXPECT_EQ( ref.keys_hash, r.keys_hash )
                 << "sorted realized key list hash differs " << tag
                 << ": measured " << hex64( r.keys_hash ) << ", reference "
                 << hex64( ref.keys_hash );
-            if ( !keys_ok )
-            {
-                const std::string p = dump_path( r.nprocs, r.rank, "keys" );
-                dump_keys( ds, p );
-                ADD_FAILURE()
-                    << "sorted realized key list written to " << p
-                    << " (R2: compare the key lists directly from here)";
-            }
 
             // --- M2L operator table ---------------------------------------
-            const bool optab_ok = ( r.optab_ext[0] == ref.optab_ext[0] &&
-                                    r.optab_ext[1] == ref.optab_ext[1] &&
-                                    r.optab_ext[2] == ref.optab_ext[2] &&
-                                    r.optab_hash == ref.optab_hash );
             EXPECT_EQ( ref.optab_ext[0], r.optab_ext[0] )
                 << "M2L operator table extent 0 differs " << tag;
             EXPECT_EQ( ref.optab_ext[1], r.optab_ext[1] )
@@ -1402,18 +1073,8 @@ void testBitForBitArtifacts()
                 << "M2L operator table hash differs " << tag << ": measured "
                 << hex64( r.optab_hash ) << ", reference "
                 << hex64( ref.optab_hash );
-            if ( !optab_ok )
-            {
-                const std::string p = dump_path( r.nprocs, r.rank, "optab" );
-                dump_optab( ds, p );
-                ADD_FAILURE() << "M2L operator table written to " << p;
-            }
 
             // --- locals() --------------------------------------------------
-            const bool locals_ok = ( r.locals_ext[0] == ref.locals_ext[0] &&
-                                     r.locals_ext[1] == ref.locals_ext[1] &&
-                                     r.locals_ext[2] == ref.locals_ext[2] &&
-                                     r.locals_hash == ref.locals_hash );
             EXPECT_EQ( ref.locals_ext[0], r.locals_ext[0] )
                 << "locals() extent 0 differs " << tag;
             EXPECT_EQ( ref.locals_ext[1], r.locals_ext[1] )
@@ -1424,12 +1085,6 @@ void testBitForBitArtifacts()
                 << "locals() hash differs " << tag << ": measured "
                 << hex64( r.locals_hash ) << ", reference "
                 << hex64( ref.locals_hash );
-            if ( !locals_ok )
-            {
-                const std::string p = dump_path( r.nprocs, r.rank, "locals" );
-                dump_locals( ds, p );
-                ADD_FAILURE() << "locals() bit patterns written to " << p;
-            }
         } );
 }
 
@@ -1465,29 +1120,9 @@ void testCrossRankAgreement()
         []( const auto& outcome, const auto& )
         {
             const BitRecord& r = outcome.bits;
-            const std::string tag = "(nprocs=" + std::to_string( r.nprocs ) +
-                                    " rank=" + std::to_string( r.rank ) + ")";
-
             // R4's discriminator, still covered at np 3-6 where
             // bitForBitArtifacts no longer runs.
-            EXPECT_EQ( 0, r.fallback_pairs )
-                << "total_fallback_pair_count() must be 0 for the frozen "
-                   "Laplace-solve configuration "
-                << tag;
-
-            // A tree that has degenerated realizes ZERO M2L operators, and at
-            // that point every check in this harness passes without measuring
-            // the far field: matchesDirectSum passes to machine precision
-            // because the solve is pure P2P, this test compares an operator
-            // table with zero realized columns, and the m-loop perturbation
-            // the exit criterion requires to FAIL cannot fire, because the
-            // loop is reached only through a CSR entry with a valid op_idx.
-            // This assertion is what makes that state a failure.
-            EXPECT_GT( r.n_unique_ops, 0 )
-                << "m2l_n_unique_ops() is 0: the tree has degenerated and no "
-                   "pair is MAC-admissible, so the far field this harness "
-                   "exists to protect was never evaluated "
-                << tag;
+            expect_live_far_field( r );
 
             ReferenceData ref_all;
             ASSERT_TRUE( load_reference( outcome.initial_hash, ref_all ) );
@@ -1512,26 +1147,9 @@ void testCrossRankAgreement()
                         double_of( ref_all.field.grad_bits[3 * i + d] );
             }
 
-            // Normalize by a GLOBAL scale taken from the np=1 reference,
-            // never by a per-particle magnitude.
-            double pot_scale = 0.0, grad_scale = 0.0;
-            field_scales( ref_pot, ref_grad, n, pot_scale, grad_scale );
-            ASSERT_GT( pot_scale, 0.0 );
-            ASSERT_GT( grad_scale, 0.0 );
-
-            double max_pot_dev = 0.0, max_grad_dev = 0.0;
-            for ( int i = 0; i < n; i++ )
-            {
-                max_pot_dev =
-                    std::max( max_pot_dev,
-                              std::abs( gs.pot[i] - ref_pot[i] ) / pot_scale );
-                const double dx = gs.grad[3 * i + 0] - ref_grad[3 * i + 0];
-                const double dy = gs.grad[3 * i + 1] - ref_grad[3 * i + 1];
-                const double dz = gs.grad[3 * i + 2] - ref_grad[3 * i + 2];
-                max_grad_dev = std::max(
-                    max_grad_dev,
-                    std::sqrt( dx * dx + dy * dy + dz * dz ) / grad_scale );
-            }
+            // Normalized by a GLOBAL scale taken from the np=1 reference.
+            const auto [pot_scale, grad_scale, max_pot_dev, max_grad_dev] =
+                field_deviation( gs.pot, gs.grad, ref_pot, ref_grad );
 
             std::printf( "[laplace-solve] nprocs=%d cross_rank "
                          "max_pot_dev=%.17g max_grad_dev=%.17g "
@@ -1539,28 +1157,6 @@ void testCrossRankAgreement()
                          r.nprocs, max_pot_dev, max_grad_dev,
                          LS_CROSS_RANK_TOL );
             std::fflush( stdout );
-
-            // A deviation above LS_CROSS_RANK_R8_THRESHOLD is R8: the FMM
-            // answer would depend on the partition rather than only on the
-            // summation order, and the tolerance must not be raised to
-            // accommodate it. Re-measure the same configuration at
-            // LS_NUM_STEPS = 1 before attributing it to the dataflow — a
-            // one-step deviation at reassociation level with a 12-step
-            // deviation above the threshold is the integrator amplifying
-            // reassociation; a one-step deviation already above it is R8.
-            const double worst = std::max( max_pot_dev, max_grad_dev );
-            if ( worst >= LS_CROSS_RANK_R8_THRESHOLD )
-                ADD_FAILURE()
-                    << "R8: the np=" << r.nprocs
-                    << " field deviates from the committed np=1 field by "
-                    << worst << ", at or above the "
-                    << LS_CROSS_RANK_R8_THRESHOLD
-                    << " threshold above which the deviation is no longer "
-                       "attributable to floating-point reassociation. Do not "
-                       "raise LS_CROSS_RANK_TOL: re-measure at "
-                       "LS_NUM_STEPS = 1, record both numbers in "
-                       "tasks/abstract-solver-backend-progress-log.md, and "
-                       "report. See abstract-solver-backend.md risk R8.";
 
             EXPECT_LT( max_pot_dev, LS_CROSS_RANK_TOL )
                 << "np=" << r.nprocs
@@ -1601,55 +1197,13 @@ void testMatchesDirectSum()
                 << "gathered last-step state is invalid: " << gs.err;
 
             // Brute-force O(N^2) reference in double precision over the
-            // gathered last-step positions and charges, structured as
-            // tests/tstMultiSolve.hpp:866-901.
-            const int n = gs.n;
-            std::vector<double> bf_pot( n, 0.0 ), bf_grad( 3 * n, 0.0 );
-            for ( int i = 0; i < n; i++ )
-            {
-                double phi = 0.0, gx = 0.0, gy = 0.0, gz = 0.0;
-                for ( int j = 0; j < n; j++ )
-                {
-                    if ( j == i )
-                        continue;
-                    const double dx = gs.pos[3 * i + 0] - gs.pos[3 * j + 0];
-                    const double dy = gs.pos[3 * i + 1] - gs.pos[3 * j + 1];
-                    const double dz = gs.pos[3 * i + 2] - gs.pos[3 * j + 2];
-                    const double inv_r =
-                        1.0 / std::sqrt( dx * dx + dy * dy + dz * dz );
-                    const double inv_r3 = inv_r * inv_r * inv_r;
-                    phi += gs.chg[j] * inv_r;
-                    gx -= gs.chg[j] * dx * inv_r3;
-                    gy -= gs.chg[j] * dy * inv_r3;
-                    gz -= gs.chg[j] * dz * inv_r3;
-                }
-                bf_pot[i] = phi;
-                bf_grad[3 * i + 0] = gx;
-                bf_grad[3 * i + 1] = gy;
-                bf_grad[3 * i + 2] = gz;
-            }
-
-            // Same global-scale normalization as crossRankAgreement, rather
-            // than run_fmm_and_compare's per-particle ratio, and for the same
-            // cancellation reason.
-            double pot_scale = 0.0, grad_scale = 0.0;
-            field_scales( bf_pot, bf_grad, n, pot_scale, grad_scale );
-            ASSERT_GT( pot_scale, 0.0 );
-            ASSERT_GT( grad_scale, 0.0 );
-
-            double max_pot_dev = 0.0, max_grad_dev = 0.0;
-            for ( int i = 0; i < n; i++ )
-            {
-                max_pot_dev =
-                    std::max( max_pot_dev,
-                              std::abs( gs.pot[i] - bf_pot[i] ) / pot_scale );
-                const double dx = gs.grad[3 * i + 0] - bf_grad[3 * i + 0];
-                const double dy = gs.grad[3 * i + 1] - bf_grad[3 * i + 1];
-                const double dz = gs.grad[3 * i + 2] - bf_grad[3 * i + 2];
-                max_grad_dev = std::max(
-                    max_grad_dev,
-                    std::sqrt( dx * dx + dy * dy + dz * dz ) / grad_scale );
-            }
+            // gathered last-step positions and charges, normalized by the
+            // same global scale as crossRankAgreement rather than
+            // run_fmm_and_compare's per-particle ratio.
+            std::vector<double> bf_pot, bf_grad;
+            direct_sum<LS_NCOMPS>( gs, 0.0, bf_pot, bf_grad );
+            const auto [pot_scale, grad_scale, max_pot_dev, max_grad_dev] =
+                field_deviation( gs.pot, gs.grad, bf_pot, bf_grad );
 
             std::printf( "[laplace-solve] nprocs=%d direct_sum "
                          "max_pot_dev=%.17g max_grad_dev=%.17g tol=%.17g\n",
@@ -1666,6 +1220,47 @@ void testMatchesDirectSum()
                 << " gradient does not match the direct sum at the accuracy "
                    "the method delivers";
         } );
+}
+
+// The figures the cap and demand cases read off one solve of the frozen
+// problem at byte budget `budget` and count cap `count_cap` (0 leaves either
+// at FmmConfig's default).
+struct CapRun
+{
+    GatheredState field;
+    int realized = -1;
+    long long fallback = -1;
+    int eff_cap = -1;
+    std::size_t budget = 0;
+    int demanded = -2;
+    bool saturated = true;
+    std::vector<int> cells_at_depth;
+    long long fb_range = -2;
+    long long fb_cap = -2;
+    long long fb_dropped = -2;
+};
+
+template <class MemorySpace, class ExecutionSpace>
+CapRun run_capped( std::size_t budget = 0, int count_cap = 0 )
+{
+    CapRun c;
+    with_laplace_solve<MemorySpace, ExecutionSpace>(
+        [&]( const auto& outcome, const auto& ds )
+        {
+            c.field = outcome.gathered;
+            c.realized = outcome.bits.n_unique_ops;
+            c.fallback = outcome.bits.fallback_pairs;
+            c.eff_cap = ds.m2l_effective_op_cap();
+            c.budget = ds.m2l_op_table_byte_budget();
+            c.demanded = ds.m2l_n_demanded_ops();
+            c.saturated = ds.m2l_demand_saturated();
+            c.cells_at_depth = ds.m2l_cells_at_depth();
+            c.fb_range = ds.m2l_n_fallback_pairs_range_guard();
+            c.fb_cap = ds.m2l_n_fallback_pairs_count_cap();
+            c.fb_dropped = ds.m2l_n_fallback_pairs_depth_dropped();
+        },
+        budget, count_cap );
+    return c;
 }
 
 // ---------------------------------------------------------------------------
@@ -1686,6 +1281,12 @@ void testMatchesDirectSum()
 //     guarantees it. bitForBitArtifacts and crossRankAgreement assert the same
 //     thing; this body asserts it a third time, in the one test that also
 //     proves a non-zero count is reachable.
+//   - The default-budget run's effective cap is LS_DEFAULT_OP_COUNT_CAP, and
+//     its demanded key count equals its realized count. Nothing overflowed,
+//     so every key the merge saw got a column; a demand above realized would
+//     mean the counter sees keys the merge does not — a canonicalization
+//     applied twice, say — and every demand figure measured with it would be
+//     inflated.
 //   - The tight-budget run has total_fallback_pair_count() > 0 on every rank,
 //     and n_unique_ops <= LS_BUDGET_KEYS. Without both, the comparison below
 //     would be comparing two identical runs and would pass vacuously — which
@@ -1720,67 +1321,62 @@ void testOpTableByteBudget()
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
     MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
 
-    GatheredState wide_field;
-    long long wide_fallback = -1;
-    int wide_ops = -1;
-    int wide_cap = -1;
-
-    with_laplace_solve<MemorySpace, ExecutionSpace>(
-        [&]( const auto& outcome, const auto& ds )
-        {
-            wide_fallback = outcome.bits.fallback_pairs;
-            wide_ops = outcome.bits.n_unique_ops;
-            wide_cap = ds.m2l_effective_op_cap();
-            wide_field = outcome.gathered;
-        } );
-
-    GatheredState tight_field;
-    long long tight_fallback = -1;
-    int tight_ops = -1;
-    int tight_cap = -1;
-
-    with_laplace_solve<MemorySpace, ExecutionSpace>(
-        [&]( const auto& outcome, const auto& ds )
-        {
-            tight_fallback = outcome.bits.fallback_pairs;
-            tight_ops = outcome.bits.n_unique_ops;
-            tight_cap = ds.m2l_effective_op_cap();
-            tight_field = outcome.gathered;
-        },
-        tight_budget );
+    const CapRun wide = run_capped<MemorySpace, ExecutionSpace>();
+    const CapRun tight = run_capped<MemorySpace, ExecutionSpace>( tight_budget );
 
     std::printf( "[laplace-solve] nprocs=%d rank=%d op_budget_check "
                  "bytes_per_key=%zu wide(budget=default cap=%d ops=%d "
                  "fallback=%lld) tight(budget=%zu cap=%d ops=%d "
                  "fallback=%lld)\n",
-                 nprocs, rank, bytes_per_key, wide_cap, wide_ops,
-                 wide_fallback, tight_budget, tight_cap, tight_ops,
-                 tight_fallback );
+                 nprocs, rank, bytes_per_key, wide.eff_cap, wide.realized,
+                 wide.fallback, tight_budget, tight.eff_cap, tight.realized,
+                 tight.fallback );
     std::fflush( stdout );
 
     // The default budget must leave the count cap binding and no pair
-    // overflowing — R4's discriminator, asserted on every rank.
-    EXPECT_EQ( wide_cap, 32768 )
-        << "the default FmmConfig budget no longer leaves M2L_OP_COUNT_CAP "
-           "as the binding cap, so the byte budget has moved which pairs "
-           "overflow at the frozen configuration";
-    EXPECT_EQ( wide_fallback, 0 )
+    // overflowing — R4's discriminator, asserted on every rank. The count
+    // cap's DEFAULT must not have moved when it became configurable, because
+    // the default is the whole reason every existing configuration's overflow
+    // set is unchanged.
+    EXPECT_EQ( wide.eff_cap, LS_DEFAULT_OP_COUNT_CAP )
+        << "np=" << nprocs << " rank=" << rank
+        << " a configuration that sets neither cap must still run at the "
+           "operator-column cap this sweep has always had. A different value "
+           "here means the default moved, or the byte budget became the "
+           "binding cap, and with it which pairs overflow in every "
+           "configuration that never asked for a change";
+    EXPECT_EQ( wide.fallback, 0 )
         << "np=" << nprocs << " rank=" << rank
         << " the default-budget solve routed pairs to the per-pair fallback; "
            "R4's discriminator has fired";
-    EXPECT_GT( wide_ops, 0 );
+    EXPECT_GT( wide.realized, 0 );
+
+#ifdef CANOPY_ENABLE_PROFILING
+    EXPECT_EQ( wide.demanded, wide.realized )
+        << "np=" << nprocs << " rank=" << rank
+        << " nothing overflowed at the default budget, so every key the "
+           "merge saw got a column and demand must equal realized. A demand "
+           "above realized means the counter sees keys the merge does not — "
+           "a key canonicalized a second time, or counted per pair instead "
+           "of per distinct key";
+#else
+    EXPECT_EQ( wide.demanded, -1 )
+        << "np=" << nprocs << " rank=" << rank
+        << " a build without CANOPY_ENABLE_PROFILING must report -1, not 0";
+#endif
+    EXPECT_FALSE( wide.saturated );
 
     // The tight budget must actually bind, or the comparison below is
     // vacuous.
-    EXPECT_EQ( tight_cap, LS_BUDGET_KEYS )
+    EXPECT_EQ( tight.eff_cap, LS_BUDGET_KEYS )
         << "the tight budget of " << tight_budget << " B at " << bytes_per_key
         << " B per key did not produce a cap of " << LS_BUDGET_KEYS
         << " columns";
-    EXPECT_LE( tight_ops, LS_BUDGET_KEYS )
+    EXPECT_LE( tight.realized, LS_BUDGET_KEYS )
         << "np=" << nprocs << " rank=" << rank
         << " the tight-budget solve built more operator columns than the cap "
            "allows";
-    EXPECT_GT( tight_fallback, 0 )
+    EXPECT_GT( tight.fallback, 0 )
         << "np=" << nprocs << " rank=" << rank
         << " the tight-budget solve overflowed no pair onto the fallback "
            "path, so this test compares two identical solves and proves "
@@ -1789,34 +1385,15 @@ void testOpTableByteBudget()
     if ( rank != 0 )
         return;
 
-    ASSERT_TRUE( wide_field.valid )
-        << "default-budget gathered state is invalid: " << wide_field.err;
-    ASSERT_TRUE( tight_field.valid )
-        << "tight-budget gathered state is invalid: " << tight_field.err;
-    ASSERT_EQ( wide_field.n, tight_field.n );
+    ASSERT_TRUE( wide.field.valid )
+        << "default-budget gathered state is invalid: " << wide.field.err;
+    ASSERT_TRUE( tight.field.valid )
+        << "tight-budget gathered state is invalid: " << tight.field.err;
+    ASSERT_EQ( wide.field.n, tight.field.n );
 
-    const int n = wide_field.n;
-    double pot_scale = 0.0, grad_scale = 0.0;
-    field_scales( wide_field.pot, wide_field.grad, n, pot_scale, grad_scale );
-    ASSERT_GT( pot_scale, 0.0 );
-    ASSERT_GT( grad_scale, 0.0 );
-
-    double max_pot_dev = 0.0, max_grad_dev = 0.0;
-    for ( int i = 0; i < n; i++ )
-    {
-        max_pot_dev = std::max(
-            max_pot_dev,
-            std::abs( tight_field.pot[i] - wide_field.pot[i] ) / pot_scale );
-        const double dx = tight_field.grad[3 * i + 0] -
-                          wide_field.grad[3 * i + 0];
-        const double dy = tight_field.grad[3 * i + 1] -
-                          wide_field.grad[3 * i + 1];
-        const double dz = tight_field.grad[3 * i + 2] -
-                          wide_field.grad[3 * i + 2];
-        max_grad_dev =
-            std::max( max_grad_dev,
-                      std::sqrt( dx * dx + dy * dy + dz * dz ) / grad_scale );
-    }
+    const auto [pot_scale, grad_scale, max_pot_dev, max_grad_dev] =
+        field_deviation( tight.field.pot, tight.field.grad, wide.field.pot,
+                         wide.field.grad );
 
     // The gradient deviation is PRINTED and not asserted. The exit criterion
     // this body exists for is a statement about the potential, and the
@@ -1847,11 +1424,9 @@ void testOpTableByteBudget()
 // and checks that the realized count follows the cap while the demanded count
 // does not.
 //
-// It also PRINTS everything a second build has to agree with: the realized
-// count, the realized key list, the fallback pair count and the effective
-// cap. The demand counter must change no answer, and that is checked by
-// diffing those figures between a +profiling and a ~profiling build rather
-// than by reading the instrumentation — an accidental write into ops or
+// It also PRINTS the realized count, the fallback pair count and the
+// effective cap, which a +profiling and a ~profiling build must agree on: the
+// demand counter must change no answer, and an accidental write into ops or
 // key_to_op would move the overflow set and present as a tolerance failure
 // somewhere else entirely.
 //---------------------------------------------------------------------------//
@@ -1871,93 +1446,66 @@ void testM2LKeyDemandConstrained()
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
     MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
 
-    int realized = -1;
-    int demanded = -2;
-    int eff_cap = -1;
-    bool saturated = true;
-    long long fallback = -1;
-    std::vector<int> cells_at_depth;
-    std::string realized_keys;
-
-    with_laplace_solve<MemorySpace, ExecutionSpace>(
-        [&]( const auto& outcome, const auto& ds )
-        {
-            realized = outcome.bits.n_unique_ops;
-            fallback = outcome.bits.fallback_pairs;
-            demanded = ds.m2l_n_demanded_ops();
-            saturated = ds.m2l_demand_saturated();
-            eff_cap = ds.m2l_effective_op_cap();
-            cells_at_depth = ds.m2l_cells_at_depth();
-
-            // The realized key list, verbatim and in column order. This is
-            // the artifact the two builds are compared on; it is a string so
-            // one printf carries it whatever the count turns out to be.
-            std::ostringstream ks;
-            for ( const auto& k : ds.m2l_realized_keys() )
-                ks << "{" << k.max_d << "," << k.dd << "," << k.ii << ","
-                   << k.jj << "," << k.kk << "}";
-            realized_keys = ks.str();
-        },
-        one_column_budget );
+    const CapRun c =
+        run_capped<MemorySpace, ExecutionSpace>( one_column_budget );
 
     std::ostringstream ds_str;
-    for ( std::size_t d = 0; d < cells_at_depth.size(); ++d )
-        ds_str << ( d ? "," : "" ) << cells_at_depth[d];
+    for ( std::size_t d = 0; d < c.cells_at_depth.size(); ++d )
+        ds_str << ( d ? "," : "" ) << c.cells_at_depth[d];
 
     // The evidence line. Printed on every rank and at every rank count, so
     // `ctest -V` carries it into the log whether or not anything failed.
     std::printf( "[laplace-solve] nprocs=%d rank=%d m2l_demand_constrained "
                  "budget=%zu eff_cap=%d realized=%d demanded=%d "
-                 "saturated=%d fallback=%lld realized_keys=%s "
-                 "cells_at_depth=[%s]\n",
-                 nprocs, rank, one_column_budget, eff_cap, realized,
-                 demanded, saturated ? 1 : 0, fallback,
-                 realized_keys.c_str(), ds_str.str().c_str() );
+                 "saturated=%d fallback=%lld cells_at_depth=[%s]\n",
+                 nprocs, rank, one_column_budget, c.eff_cap, c.realized,
+                 c.demanded, c.saturated ? 1 : 0, c.fallback,
+                 ds_str.str().c_str() );
     std::fflush( stdout );
 
     // The cap must actually bind at one column, or everything below is
     // vacuous.
-    EXPECT_EQ( eff_cap, LS_DEMAND_BUDGET_KEYS )
+    EXPECT_EQ( c.eff_cap, LS_DEMAND_BUDGET_KEYS )
         << "a budget of " << one_column_budget << " B at " << bytes_per_key
         << " B per key did not produce a cap of " << LS_DEMAND_BUDGET_KEYS
         << " column";
-    EXPECT_EQ( realized, LS_DEMAND_BUDGET_KEYS )
+    EXPECT_EQ( c.realized, LS_DEMAND_BUDGET_KEYS )
         << "np=" << nprocs << " rank=" << rank
         << " a one-column cap must realize exactly one operator column: the "
            "merge admits the first key and refuses every later one, and the "
            "frozen configuration gives every rank more than one key";
-    EXPECT_GT( fallback, 0 )
+    EXPECT_GT( c.fallback, 0 )
         << "np=" << nprocs << " rank=" << rank
         << " a one-column cap routed no pair to the per-pair fallback, so "
            "this case is comparing a solve against itself";
 
     // The occupied-depth vector is ungated state and must be there in both
     // builds; it is what explains a level-keyed basis's key total.
-    EXPECT_FALSE( cells_at_depth.empty() )
+    EXPECT_FALSE( c.cells_at_depth.empty() )
         << "m2l_cells_at_depth() is empty after a solve";
 
 #ifdef CANOPY_ENABLE_PROFILING
-    EXPECT_GT( demanded, realized )
+    EXPECT_GT( c.demanded, c.realized )
         << "np=" << nprocs << " rank=" << rank
-        << " the demanded key count (" << demanded
+        << " the demanded key count (" << c.demanded
         << ") is not strictly greater than the one column the cap allowed. "
            "Either the counter is reading the admitted set instead of the "
            "seen set, or it is being inserted into after the cap test rather "
            "than before it";
-    EXPECT_FALSE( saturated )
+    EXPECT_FALSE( c.saturated )
         << "np=" << nprocs << " rank=" << rank
         << " the demanded set hit M2L_DEMAND_COUNT_CAP on a 600-particle "
            "tree, so the count is a lower bound and the inequality above "
            "means less than it appears to";
 #else
-    EXPECT_EQ( demanded, -1 )
+    EXPECT_EQ( c.demanded, -1 )
         << "np=" << nprocs << " rank=" << rank
         << " a build without CANOPY_ENABLE_PROFILING must report the "
            "unavailable sentinel -1 and never 0: zero demand is a legal "
            "measurement (a tree with no M2L pairs), so a 0 here would read "
            "as 'this tree wants no keys' and retire the question with a "
            "wrong answer";
-    EXPECT_FALSE( saturated )
+    EXPECT_FALSE( c.saturated )
         << "np=" << nprocs << " rank=" << rank
         << " a build without CANOPY_ENABLE_PROFILING counts nothing and so "
            "cannot have saturated";
@@ -1965,84 +1513,10 @@ void testM2LKeyDemandConstrained()
 }
 
 //---------------------------------------------------------------------------//
-// The key-demand counter at the DEFAULT budget, where nothing overflows.
+// The operator COUNT cap, driven small against a generous byte budget, and
+// the per-reason fallback breakdown it produces.
 //
-// The complement of the case above and the one that catches a counter that
-// over-counts: if demand exceeded realized here, the counter would be seeing
-// keys the merge does not — a canonicalization applied twice, say — and every
-// demand figure measured with it would be inflated.
-//---------------------------------------------------------------------------//
-template <class MemorySpace, class ExecutionSpace>
-void testM2LKeyDemandDefault()
-{
-    int rank = 0, nprocs = 1;
-    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
-
-    int realized = -1;
-    int demanded = -2;
-    int eff_cap = -1;
-    bool saturated = true;
-    long long fallback = -1;
-
-    // Budget omitted: FmmConfig's default, which is the frozen
-    // configuration's own budget.
-    with_laplace_solve<MemorySpace, ExecutionSpace>(
-        [&]( const auto& outcome, const auto& ds )
-        {
-            realized = outcome.bits.n_unique_ops;
-            fallback = outcome.bits.fallback_pairs;
-            demanded = ds.m2l_n_demanded_ops();
-            saturated = ds.m2l_demand_saturated();
-            eff_cap = ds.m2l_effective_op_cap();
-        } );
-
-    std::printf( "[laplace-solve] nprocs=%d rank=%d m2l_demand_default "
-                 "eff_cap=%d realized=%d demanded=%d saturated=%d "
-                 "fallback=%lld\n",
-                 nprocs, rank, eff_cap, realized, demanded,
-                 saturated ? 1 : 0, fallback );
-    std::fflush( stdout );
-
-    EXPECT_GT( realized, 0 );
-    EXPECT_EQ( fallback, 0 )
-        << "np=" << nprocs << " rank=" << rank
-        << " the default-budget solve routed pairs to the per-pair fallback, "
-           "so 'nothing overflowed' is not the configuration being tested";
-
-    // The count cap became configurable; its DEFAULT must not have moved,
-    // because the default is the whole reason every existing configuration's
-    // overflow set is unchanged. Ungated on purpose: this is a claim about
-    // the effective cap, not about the demand counter, so it holds in a build
-    // without CANOPY_ENABLE_PROFILING too and is checked in both.
-    EXPECT_EQ( eff_cap, LS_DEFAULT_OP_COUNT_CAP )
-        << "np=" << nprocs << " rank=" << rank
-        << " a configuration that sets neither cap must still run at the "
-           "operator-column cap this sweep has always had. A different value "
-           "here means the default moved, and with it which pairs overflow "
-           "in every configuration that never asked for a change";
-
-#ifdef CANOPY_ENABLE_PROFILING
-    EXPECT_EQ( demanded, realized )
-        << "np=" << nprocs << " rank=" << rank
-        << " nothing overflowed at the default budget, so every key the "
-           "merge saw got a column and demand must equal realized. A demand "
-           "above realized means the counter sees keys the merge does not — "
-           "a key canonicalized a second time, or counted per pair instead "
-           "of per distinct key";
-    EXPECT_FALSE( saturated );
-#else
-    EXPECT_EQ( demanded, -1 )
-        << "np=" << nprocs << " rank=" << rank
-        << " a build without CANOPY_ENABLE_PROFILING must report -1, not 0";
-    EXPECT_FALSE( saturated );
-#endif
-}
-
-//---------------------------------------------------------------------------//
-// The operator COUNT cap, driven small against a generous byte budget.
-//
-// The complement of testOpTableByteBudget and of the two demand cases above:
+// The complement of testOpTableByteBudget and of the demand case above:
 // those make the BYTE budget bind, this makes the COUNT cap bind while the
 // budget is left at FmmConfig's 2 GB default — worth 97823 columns at this
 // basis's bytes_per_key, four orders of magnitude above the cap. So a
@@ -2050,9 +1524,39 @@ void testM2LKeyDemandDefault()
 // cap, and a count cap that was accepted and then ignored would present as a
 // realized count in the hundreds rather than as a crash.
 //
+// Every pair that reaches the per-pair m2l_translate path does so for exactly
+// one of two reasons, and the counters that separate them are the instrument
+// T8b in tasks/add-canopy-t6.md (in the Beatnik repo) needs: a level-4 FMM
+// configuration there shows non-zero fallback at ranks where NO rank reaches
+// the count cap, so the cap cannot be the reason and something else is.
+//
+//   range guard   the classify pass never hashed a key for the pair, because
+//                 max_d or one of dd, ii, jj, kk fell outside the key
+//                 encoding's bounds. A REPRESENTABILITY limit.
+//   count cap     the key was hashed and the merge then refused it a column.
+//                 A BUDGET.
+//
+// This case drives the COUNT CAP reason. On this frozen 600-particle tree the
+// range guard is not expected to fire at all -- a healthy MAC traversal
+// produces no out-of-range pair -- so the breakdown should read
+// fb_count_cap == fallback and fb_range_guard == 0. Both are asserted; the
+// point is the IDENTITY, not either value.
+//
+// THE DROPPED COUNTER MUST BE ZERO. A refused pair whose target depth lies
+// outside [0, max_depth] is placed in neither an operator column nor the
+// fallback table, so it is invisible to total_fallback_pair_count() and its
+// contribution is never evaluated anywhere. That is a wrong velocity rather
+// than a slow one, and the sum identity is what catches it.
+//
 // The realized and effective-cap assertions are UNGATED: they are claims
 // about the cap in force and the columns it admitted, neither of which is
-// profiling state. Only the demand comparison sits under the define.
+// profiling state. The demand comparison and the breakdown sit under the
+// define. In a ~profiling build the demand and all three breakdown counters
+// are the -1 SENTINEL and not 0, and the identity is SKIPPED rather than
+// evaluated: -1 + -1 == fallback is false for any real fallback, and a check
+// that "passed" on a row of sentinels would be a vacuous pass. The #else
+// branch therefore asserts the sentinels explicitly and asserts nothing about
+// the sum (risk R7).
 //---------------------------------------------------------------------------//
 template <class MemorySpace, class ExecutionSpace>
 void testM2LOpCountCapConstrained()
@@ -2063,85 +1567,107 @@ void testM2LOpCountCapConstrained()
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
     MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
 
-    int realized = -1;
-    int demanded = -2;
-    int eff_cap = -1;
-    bool saturated = true;
-    long long fallback = -1;
-    std::size_t budget = 0;
-    std::string realized_keys;
-
     // Budget argument 0: leave FmmConfig's default in place. The cap is the
-    // only knob this case moves.
-    with_laplace_solve<MemorySpace, ExecutionSpace>(
-        [&]( const auto& outcome, const auto& ds )
-        {
-            realized = outcome.bits.n_unique_ops;
-            fallback = outcome.bits.fallback_pairs;
-            demanded = ds.m2l_n_demanded_ops();
-            saturated = ds.m2l_demand_saturated();
-            eff_cap = ds.m2l_effective_op_cap();
-            budget = ds.m2l_op_table_byte_budget();
-
-            std::ostringstream ks;
-            for ( const auto& k : ds.m2l_realized_keys() )
-                ks << "{" << k.max_d << "," << k.dd << "," << k.ii << ","
-                   << k.jj << "," << k.kk << "}";
-            realized_keys = ks.str();
-        },
-        0, LS_COUNT_CAP_KEYS );
+    // only knob this case moves, so the COUNT cap is unambiguously what
+    // refused every refused key.
+    const CapRun c =
+        run_capped<MemorySpace, ExecutionSpace>( 0, LS_COUNT_CAP_KEYS );
 
     std::printf( "[laplace-solve] nprocs=%d rank=%d m2l_count_cap_constrained "
                  "count_cap=%d budget=%zu eff_cap=%d realized=%d demanded=%d "
-                 "saturated=%d fallback=%lld realized_keys=%s\n",
-                 nprocs, rank, LS_COUNT_CAP_KEYS, budget, eff_cap, realized,
-                 demanded, saturated ? 1 : 0, fallback,
-                 realized_keys.c_str() );
+                 "saturated=%d fallback=%lld fb_range_guard=%lld "
+                 "fb_count_cap=%lld fb_dropped=%lld\n",
+                 nprocs, rank, LS_COUNT_CAP_KEYS, c.budget, c.eff_cap,
+                 c.realized, c.demanded, c.saturated ? 1 : 0, c.fallback,
+                 c.fb_range, c.fb_cap, c.fb_dropped );
     std::fflush( stdout );
 
     // The budget must NOT be what bound, or this case is testing the knob
     // beside the one it names.
     const std::size_t columns_from_budget =
-        budget / static_cast<std::size_t>( Kernel::bytes_per_key );
+        c.budget / static_cast<std::size_t>( Kernel::bytes_per_key );
     EXPECT_GT( columns_from_budget,
                static_cast<std::size_t>( LS_COUNT_CAP_KEYS ) )
-        << "the default byte budget of " << budget << " B at "
+        << "the default byte budget of " << c.budget << " B at "
         << Kernel::bytes_per_key << " B per key buys " << columns_from_budget
         << " columns, which is not generous against a count cap of "
         << LS_COUNT_CAP_KEYS;
 
-    EXPECT_EQ( eff_cap, LS_COUNT_CAP_KEYS )
+    EXPECT_EQ( c.eff_cap, LS_COUNT_CAP_KEYS )
         << "np=" << nprocs << " rank=" << rank
         << " the configured count cap did not reach m2l_effective_op_cap(), "
            "so either FmmConfig::m2l_op_count_cap is not routed to the sweep "
            "or the effective cap is still reading the constant";
-    EXPECT_EQ( realized, LS_COUNT_CAP_KEYS )
+    EXPECT_EQ( c.realized, LS_COUNT_CAP_KEYS )
         << "np=" << nprocs << " rank=" << rank
         << " a cap of " << LS_COUNT_CAP_KEYS
         << " columns must realize exactly that many: the merge admits the "
            "first keys it sees and refuses every one after, and the frozen "
            "configuration gives every rank 111-686 keys to choose from";
-    EXPECT_GT( fallback, 0 )
+    EXPECT_GT( c.fallback, 0 )
         << "np=" << nprocs << " rank=" << rank
         << " a cap of " << LS_COUNT_CAP_KEYS
         << " columns routed no pair to the per-pair fallback, so the cap did "
            "not bind and this case is comparing a solve against itself";
 
 #ifdef CANOPY_ENABLE_PROFILING
-    EXPECT_GT( demanded, LS_COUNT_CAP_KEYS )
+    EXPECT_GT( c.demanded, LS_COUNT_CAP_KEYS )
         << "np=" << nprocs << " rank=" << rank
-        << " the demanded key count (" << demanded
+        << " the demanded key count (" << c.demanded
         << ") is not strictly greater than the " << LS_COUNT_CAP_KEYS
         << " columns the cap allowed, so nothing was actually refused";
-    EXPECT_FALSE( saturated )
+    EXPECT_FALSE( c.saturated )
         << "np=" << nprocs << " rank=" << rank
         << " the demanded set hit M2L_DEMAND_COUNT_CAP on a 600-particle "
            "tree, so the count above is a lower bound";
+
+    // THE IDENTITY. Asserted rather than inspected: a breakdown that does not
+    // account for every fallback pair is a breakdown that can name the wrong
+    // reason and read as a measurement.
+    EXPECT_EQ( c.fb_range + c.fb_cap, c.fallback )
+        << "np=" << nprocs << " rank=" << rank
+        << " the per-reason fallback counters (" << c.fb_range
+        << " range-guard + " << c.fb_cap
+        << " count-cap = " << ( c.fb_range + c.fb_cap )
+        << ") do not sum to total_fallback_pair_count() (" << c.fallback
+        << "), so some pair reaches the fallback path for a reason neither "
+           "counter is counting";
+    EXPECT_EQ( c.fb_dropped, 0 )
+        << "np=" << nprocs << " rank=" << rank << " " << c.fb_dropped
+        << " refused pair(s) have a target depth outside [0, max_depth] and "
+           "were placed in NEITHER an operator column nor the fallback "
+           "table. Their contribution is never evaluated: this is a wrong "
+           "velocity, not a slow one";
+    EXPECT_GT( c.fb_cap, 0 )
+        << "np=" << nprocs << " rank=" << rank
+        << " the count cap bound (eff_cap=" << c.eff_cap
+        << ", realized=" << c.realized
+        << ") yet no fallback pair is attributed to it, so the two reasons "
+           "are being told apart wrongly";
+    EXPECT_EQ( c.fb_range, 0 )
+        << "np=" << nprocs << " rank=" << rank << " " << c.fb_range
+        << " pair(s) exceeded the key encoding's own bounds on this frozen "
+           "600-particle tree, where a healthy MAC traversal should produce "
+           "none. Not a failure of the counter -- a finding about the tree";
 #else
-    EXPECT_EQ( demanded, -1 )
+    // -1 is "this Canopy build carries no profiling" and 0 is a legal count,
+    // so a 0 here would read as a measurement this build did not make.
+    EXPECT_EQ( c.demanded, -1 )
         << "np=" << nprocs << " rank=" << rank
         << " a build without CANOPY_ENABLE_PROFILING must report the "
            "unavailable sentinel -1 and never 0";
+    EXPECT_EQ( c.fb_range, -1 )
+        << "np=" << nprocs << " rank=" << rank
+        << " a build without CANOPY_ENABLE_PROFILING must report the "
+           "unavailable sentinel -1 for the range-guard counter, never 0";
+    EXPECT_EQ( c.fb_cap, -1 )
+        << "np=" << nprocs << " rank=" << rank
+        << " a build without CANOPY_ENABLE_PROFILING must report the "
+           "unavailable sentinel -1 for the count-cap counter, never 0";
+    EXPECT_EQ( c.fb_dropped, -1 )
+        << "np=" << nprocs << " rank=" << rank
+        << " a build without CANOPY_ENABLE_PROFILING must report the "
+           "unavailable sentinel -1 for the dropped counter, never 0";
 #endif
 }
 
@@ -2166,10 +1692,6 @@ void testM2LOpCountCapBounds()
         Canopy::Solver<MemorySpace, ExecutionSpace, Scalar, LS_P, LS_NCOMPS>;
     using DS = typename Solver_t::downward_type;
     using Kernel = Canopy::LaplaceKernel<Scalar, LS_P, LS_NCOMPS>;
-
-    int rank = 0, nprocs = 1;
-    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
 
     DS ds( MPI_COMM_WORLD );
 
@@ -2208,145 +1730,6 @@ void testM2LOpCountCapBounds()
     // And the rejected value must not have been stored.
     EXPECT_EQ( ds.m2l_op_count_cap(), LS_DEFAULT_OP_COUNT_CAP )
         << "a rejected count cap was written to the sweep anyway";
-
-    std::printf( "[laplace-solve] nprocs=%d rank=%d m2l_count_cap_bounds "
-                 "default_cap=%d zero_cap_eff=%d floored_eff=%d "
-                 "negative_raises=1\n",
-                 nprocs, rank, LS_DEFAULT_OP_COUNT_CAP, 0,
-                 ds.m2l_effective_op_cap() );
-    std::fflush( stdout );
-}
-
-//---------------------------------------------------------------------------//
-// The PER-REASON fallback breakdown, and the sum identity it has to satisfy.
-//
-// Every pair that reaches the per-pair m2l_translate path does so for exactly
-// one of two reasons, and the counters that separate them are the instrument
-// T8b in tasks/add-canopy-t6.md (in the Beatnik repo) needs: a level-4 FMM
-// configuration there shows non-zero fallback at ranks where NO rank reaches
-// the count cap, so the cap cannot be the reason and something else is.
-//
-//   range guard   the classify pass never hashed a key for the pair, because
-//                 max_d or one of dd, ii, jj, kk fell outside the key
-//                 encoding's bounds. A REPRESENTABILITY limit.
-//   count cap     the key was hashed and the merge then refused it a column.
-//                 A BUDGET.
-//
-// This case drives the COUNT CAP reason, by reusing the configuration
-// testM2LOpCountCapConstrained established: a cap of LS_COUNT_CAP_KEYS
-// columns against the default 2 GB byte budget, which that case already shows
-// realizes exactly that many columns with non-zero fallback at every rank
-// count. On this frozen 600-particle tree the range guard is not expected to
-// fire at all -- a healthy MAC traversal produces no out-of-range pair -- so
-// the breakdown here should read fb_count_cap == fallback and
-// fb_range_guard == 0. Both are asserted; the point is the IDENTITY, not
-// either value.
-//
-// THE DROPPED COUNTER MUST BE ZERO. A refused pair whose target depth lies
-// outside [0, max_depth] is placed in neither an operator column nor the
-// fallback table, so it is invisible to total_fallback_pair_count() and its
-// contribution is never evaluated anywhere. That is a wrong velocity rather
-// than a slow one, and the sum identity is what catches it.
-//
-// THE FAILURE DIRECTION IS WHY THIS CASE EXISTS IN BOTH TREES. In a
-// ~profiling build all three counters are the -1 SENTINEL and not 0, and the
-// identity is SKIPPED rather than evaluated: -1 + -1 == fallback is false for
-// any real fallback, and a check that "passed" on a row of sentinels would be
-// a vacuous pass. The #else branch therefore asserts the sentinels explicitly
-// and asserts nothing about the sum (risk R7).
-//---------------------------------------------------------------------------//
-template <class MemorySpace, class ExecutionSpace>
-void testM2LFallbackReasonBreakdown()
-{
-    int rank = 0, nprocs = 1;
-    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
-
-    int realized = -1;
-    int eff_cap = -1;
-    long long fallback = -1;
-    long long fb_range = -2;
-    long long fb_cap = -2;
-    long long fb_dropped = -2;
-
-    // Budget argument 0: leave FmmConfig's default in place, so the COUNT cap
-    // is unambiguously what refused every refused key.
-    with_laplace_solve<MemorySpace, ExecutionSpace>(
-        [&]( const auto& outcome, const auto& ds )
-        {
-            realized = outcome.bits.n_unique_ops;
-            fallback = outcome.bits.fallback_pairs;
-            eff_cap = ds.m2l_effective_op_cap();
-            fb_range = ds.m2l_n_fallback_pairs_range_guard();
-            fb_cap = ds.m2l_n_fallback_pairs_count_cap();
-            fb_dropped = ds.m2l_n_fallback_pairs_depth_dropped();
-        },
-        0, LS_COUNT_CAP_KEYS );
-
-    std::printf( "[laplace-solve] nprocs=%d rank=%d m2l_fallback_reasons "
-                 "count_cap=%d eff_cap=%d realized=%d fallback=%lld "
-                 "fb_range_guard=%lld fb_count_cap=%lld fb_dropped=%lld "
-                 "breakdown_available=%d\n",
-                 nprocs, rank, LS_COUNT_CAP_KEYS, eff_cap, realized, fallback,
-                 fb_range, fb_cap, fb_dropped, ( fb_range >= 0 ) ? 1 : 0 );
-    std::fflush( stdout );
-
-    // UNGATED: the cap bound and pairs were refused, which is profiling-
-    // independent and is the precondition that makes the breakdown worth
-    // reading at all.
-    EXPECT_EQ( eff_cap, LS_COUNT_CAP_KEYS );
-    EXPECT_GT( fallback, 0 )
-        << "np=" << nprocs << " rank=" << rank
-        << " a cap of " << LS_COUNT_CAP_KEYS
-        << " columns refused no pair, so there is no breakdown to check";
-
-#ifdef CANOPY_ENABLE_PROFILING
-    // THE IDENTITY. Asserted rather than inspected: a breakdown that does not
-    // account for every fallback pair is a breakdown that can name the wrong
-    // reason and read as a measurement.
-    EXPECT_EQ( fb_range + fb_cap, fallback )
-        << "np=" << nprocs << " rank=" << rank
-        << " the per-reason fallback counters (" << fb_range << " range-guard + "
-        << fb_cap << " count-cap = " << ( fb_range + fb_cap )
-        << ") do not sum to total_fallback_pair_count() (" << fallback
-        << "), so some pair reaches the fallback path for a reason neither "
-           "counter is counting";
-    EXPECT_EQ( fb_dropped, 0 )
-        << "np=" << nprocs << " rank=" << rank << " " << fb_dropped
-        << " refused pair(s) have a target depth outside [0, max_depth] and "
-           "were placed in NEITHER an operator column nor the fallback "
-           "table. Their contribution is never evaluated: this is a wrong "
-           "velocity, not a slow one";
-    EXPECT_GT( fb_cap, 0 )
-        << "np=" << nprocs << " rank=" << rank
-        << " the count cap bound (eff_cap=" << eff_cap
-        << ", realized=" << realized
-        << ") yet no fallback pair is attributed to it, so the two reasons "
-           "are being told apart wrongly";
-    EXPECT_EQ( fb_range, 0 )
-        << "np=" << nprocs << " rank=" << rank << " " << fb_range
-        << " pair(s) exceeded the key encoding's own bounds on this frozen "
-           "600-particle tree, where a healthy MAC traversal should produce "
-           "none. Not a failure of the counter -- a finding about the tree";
-#else
-    // R7, in all three counters: -1 is "this Canopy build carries no
-    // profiling" and 0 is a legal count, so a 0 here would read as "no pair
-    // took the fallback for that reason" -- a measurement this build did not
-    // make. And the sum identity above is deliberately NOT evaluated: it
-    // would be checking -1 + -1 against a real fallback total.
-    EXPECT_EQ( fb_range, -1 )
-        << "np=" << nprocs << " rank=" << rank
-        << " a build without CANOPY_ENABLE_PROFILING must report the "
-           "unavailable sentinel -1 for the range-guard counter, never 0";
-    EXPECT_EQ( fb_cap, -1 )
-        << "np=" << nprocs << " rank=" << rank
-        << " a build without CANOPY_ENABLE_PROFILING must report the "
-           "unavailable sentinel -1 for the count-cap counter, never 0";
-    EXPECT_EQ( fb_dropped, -1 )
-        << "np=" << nprocs << " rank=" << rank
-        << " a build without CANOPY_ENABLE_PROFILING must report the "
-           "unavailable sentinel -1 for the dropped counter, never 0";
-#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -2366,14 +1749,9 @@ void testReportingSwitch()
     Canopy::Profiling::set_reporting( true );
     EXPECT_FALSE( Canopy::Profiling::reporting_enabled() );
 #else
-    constexpr int P = LS_P;
-    using Scalar = double;
-    using DataTypes = Cabana::MemberTypes<Scalar[3], Scalar[1], Scalar[3],
-                                          int>;
     using AoSoA_t = Cabana::AoSoA<DataTypes, MemorySpace>;
-    using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
     using Solver_t =
-        Canopy::Solver<MemorySpace, ExecutionSpace, Scalar, P, LS_NCOMPS>;
+        Canopy::Solver<MemorySpace, ExecutionSpace, double, LS_P, LS_NCOMPS>;
 
     int rank = 0, nprocs = 1;
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
@@ -2387,51 +1765,10 @@ void testReportingSwitch()
         ~RestoreReporting() { Canopy::Profiling::set_reporting( true ); }
     } restore;
 
-    const int n_total = LS_NUM_PARTICLES;
-    const int i_begin = rank * n_total / nprocs;
-    const int i_end = ( rank + 1 ) * n_total / nprocs;
-    const int n_local = i_end - i_begin;
-
-    AoSoA_ht particles_h( "particles_h", n_local );
-    {
-        std::mt19937 gen( 1234 + P );
-        std::uniform_real_distribution<double> pos_dist( 0.05, 0.95 );
-        std::uniform_real_distribution<double> q_dist( 0.5, 1.5 );
-        auto hp = Cabana::slice<Position>( particles_h );
-        auto hq = Cabana::slice<Charge>( particles_h );
-        auto hv = Cabana::slice<Velocity>( particles_h );
-        auto hid = Cabana::slice<GlobalId>( particles_h );
-        for ( int g = 0; g < n_total; g++ )
-        {
-            const double x = pos_dist( gen );
-            const double y = pos_dist( gen );
-            const double z = pos_dist( gen );
-            const double q = q_dist( gen );
-            if ( g < i_begin || g >= i_end )
-                continue;
-            const int i = g - i_begin;
-            hp( i, 0 ) = x;
-            hp( i, 1 ) = y;
-            hp( i, 2 ) = z;
-            hq( i, 0 ) = q;
-            hv( i, 0 ) = hv( i, 1 ) = hv( i, 2 ) = 0.0;
-            hid( i ) = g;
-        }
-    }
-    AoSoA_t particles( "particles", n_local );
-    Cabana::deep_copy( particles, particles_h );
-
-    Canopy::FmmConfig cfg;
-    cfg.ncrit = LS_NCRIT;
-    cfg.max_depth = LS_MAX_DEPTH;
-    cfg.xmin_tol = cfg.xmax_tol = 0.1;
-    cfg.ymin_tol = cfg.ymax_tol = 0.1;
-    cfg.zmin_tol = cfg.zmax_tol = 0.1;
-    cfg.ncrit_tol = 0.1;
-    cfg.replication_depth = 2;
-    cfg.imbalance_tolerance = 0.05;
-    cfg.mac_theta = LS_MAC_THETA;
-    cfg.softening = 0.0;
+    AoSoA_t particles( "particles" );
+    const int n_local = fill_rank_slice<Position, Charge, Velocity, GlobalId>(
+        particles, frozen_global_set() );
+    const Canopy::FmmConfig cfg = frozen_config();
 
     // Collective precondition: every rank turns it off before any Canopy
     // collective runs.
@@ -2536,14 +1873,6 @@ TEST( LaplaceSolve, m2lKeyDemandConstrained )
 
 //---------------------------------------------------------------------------//
 
-TEST( LaplaceSolve, m2lKeyDemandDefault )
-{
-    LaplaceSolveTest::testM2LKeyDemandDefault<TEST_MEMSPACE,
-                                              TEST_EXECSPACE>();
-}
-
-//---------------------------------------------------------------------------//
-
 TEST( LaplaceSolve, m2lOpCountCapConstrained )
 {
     LaplaceSolveTest::testM2LOpCountCapConstrained<TEST_MEMSPACE,
@@ -2555,14 +1884,6 @@ TEST( LaplaceSolve, m2lOpCountCapConstrained )
 TEST( LaplaceSolve, m2lOpCountCapBounds )
 {
     LaplaceSolveTest::testM2LOpCountCapBounds<TEST_MEMSPACE, TEST_EXECSPACE>();
-}
-
-//---------------------------------------------------------------------------//
-
-TEST( LaplaceSolve, m2lFallbackReasonBreakdown )
-{
-    LaplaceSolveTest::testM2LFallbackReasonBreakdown<TEST_MEMSPACE,
-                                                     TEST_EXECSPACE>();
 }
 
 //---------------------------------------------------------------------------//

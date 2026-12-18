@@ -59,11 +59,7 @@ echo "=================="
 
 cd ${CANOPY_BUILD}
 
-# -V so the per-body "[cartesian-taylor]" measurement lines -- the slot counts,
-# the worst closed-form deviation and the worst finite-difference deviation
-# with the multi-index and (r, b) they occurred at -- reach this log even when
-# every body passes.
-ctest -V -R '^Canopy_Test_CartesianTaylor_SERIAL$'
+ctest --output-on-failure -R '^Canopy_Test_CartesianTaylor_SERIAL$'
 rc_ct=$?
 
 echo "### exit code: CartesianTaylor=${rc_ct} ###"

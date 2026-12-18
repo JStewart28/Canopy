@@ -56,10 +56,9 @@ echo "=================="
 
 cd ${CANOPY_BUILD}
 
-# -V so the per-rank "[laplace-solve]" and "[far-field-contract]" measurement
-# lines reach this log even when every rank count passes. They carry
-# n_unique_ops per rank, fallback_pairs, the extents, the slot-coverage totals
-# and the cross-rank and direct-sum deviations.
+# -V so the per-rank "[laplace-solve]" measurement lines reach this log even
+# when every rank count passes. They carry n_unique_ops per rank,
+# fallback_pairs, the extents and the cross-rank and direct-sum deviations.
 echo "### LaplaceSolve ###"
 ctest -V -R Canopy_Test_LaplaceSolve_MPI_SERIAL
 rc_ls=$?

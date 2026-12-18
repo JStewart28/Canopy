@@ -12,6 +12,8 @@
 #include "Canopy_Helpers.hpp"
 #include "Canopy_Solver.hpp"
 
+#include "CanopyTest_Common.hpp"
+
 #include <Cabana_Core.hpp>
 #include <Kokkos_Core.hpp>
 
@@ -40,13 +42,6 @@ using namespace Canopy;
 
 namespace MultiSolveTest
 {
-
-inline double get_test_mac_theta()
-{
-    if ( const char* s = std::getenv( "CANOPY_MAC_THETA" ) )
-        return std::atof( s );
-    return 0.5;
-}
 
 // CANOPY_MULTISOLVE_PROBE=1 enables the per-step far-field probe; unset or 0
 // leaves it off. Any other value throws.
@@ -97,6 +92,211 @@ enum class Mode
     Rebuild,
     Auto
 };
+
+// The gravity draw on {position, charge, velocity, GlobalId}: positions
+// uniform on [0.1, 0.9]^3, or in clustered mode 80% from a Gaussian blob
+// N(0.15, 0.05) clipped to [0.01, 0.99] and 20% from that uniform; charges
+// in [0.5, 1.5]; velocities in [-0.05, 0.05]^3; GlobalId rank * n + i. Drawn
+// from mt19937(42 + 7919 * rank), x, y, z, charge, then velocity.
+template <class AoSoA>
+void generate_gravity( AoSoA& particles, int n, int rank, bool clustered )
+{
+    std::mt19937 gen( 42 + rank * 7919 );
+    std::uniform_real_distribution<double> pos_dist( 0.1, 0.9 );
+    std::uniform_real_distribution<double> q_dist( 0.5, 1.5 );
+    std::uniform_real_distribution<double> v_dist( -0.05, 0.05 );
+    std::normal_distribution<double> blob_dist( 0.15, 0.05 );
+    auto sample_pos = [&]( int idx )
+    {
+        if ( !clustered || idx % 5 == 0 )
+            return pos_dist( gen );
+        return std::clamp( blob_dist( gen ), 0.01, 0.99 );
+    };
+    CanopyTest::fill_particles(
+        particles, n,
+        [&]( auto& h, int i )
+        {
+            auto hp = Cabana::slice<Position>( h );
+            auto hv = Cabana::slice<Velocity>( h );
+            for ( int d = 0; d < 3; d++ )
+                hp( i, d ) = sample_pos( i + d );
+            Cabana::slice<Charge>( h )( i, 0 ) = q_dist( gen );
+            for ( int d = 0; d < 3; d++ )
+                hv( i, d ) = v_dist( gen );
+            Cabana::slice<GlobalId>( h )( i ) = rank * n + i;
+        } );
+}
+
+// Layout {position, charge, GlobalId}: positions uniform on [lo, hi)^3 from
+// mt19937(seed + 7919 * rank), unit charges, GlobalId rank * n + i.
+template <class AoSoA>
+void generate_unit_charges( AoSoA& particles, int n, int rank, unsigned seed,
+                            double lo, double hi )
+{
+    std::mt19937 gen( seed + 7919 * rank );
+    std::uniform_real_distribution<double> u( lo, hi );
+    CanopyTest::fill_particles( particles, n,
+                                [&]( auto& h, int i )
+                                {
+                                    auto hp = Cabana::slice<0>( h );
+                                    for ( int d = 0; d < 3; ++d )
+                                        hp( i, d ) = u( gen );
+                                    Cabana::slice<1>( h )( i, 0 ) = 1.0;
+                                    Cabana::slice<2>( h )( i ) = rank * n + i;
+                                } );
+}
+
+// Layout {position, charge}: positions uniform on [0.05, 0.95)^3 and charges
+// in [-1, 1), drawn x, y, z, charge per particle from mt19937(seed).
+template <class AoSoA>
+void generate_signed_charges( AoSoA& particles, int n, unsigned seed )
+{
+    std::mt19937 gen( seed );
+    std::uniform_real_distribution<double> pos_dist( 0.05, 0.95 );
+    std::uniform_real_distribution<double> q_dist( -1.0, 1.0 );
+    CanopyTest::fill_particles( particles, n,
+                                [&]( auto& h, int i )
+                                {
+                                    auto hp = Cabana::slice<0>( h );
+                                    for ( int d = 0; d < 3; d++ )
+                                        hp( i, d ) = pos_dist( gen );
+                                    Cabana::slice<1>( h )( i, 0 ) =
+                                        q_dist( gen );
+                                } );
+}
+
+// Every bounding-box tolerance and ncrit_tol tree_tol, replication depth 2,
+// imbalance tolerance 0.05, unsoftened.
+inline Canopy::FmmConfig standard_config( int ncrit, int max_depth,
+                                          double tree_tol, double mac_theta )
+{
+    Canopy::FmmConfig cfg;
+    cfg.ncrit = ncrit;
+    cfg.max_depth = max_depth;
+    cfg.xmin_tol = cfg.xmax_tol = tree_tol;
+    cfg.ymin_tol = cfg.ymax_tol = tree_tol;
+    cfg.zmin_tol = cfg.zmax_tol = tree_tol;
+    cfg.ncrit_tol = tree_tol;
+    cfg.replication_depth = 2;
+    cfg.imbalance_tolerance = 0.05;
+    cfg.mac_theta = mac_theta;
+    cfg.softening = 0.0;
+    return cfg;
+}
+
+// ncrit 16, max_depth 8, bounding-box tolerances 0.1, replication depth 2,
+// unsoftened, complete octants.
+inline Canopy::FmmConfig deep_complete_config()
+{
+    Canopy::FmmConfig cfg;
+    cfg.ncrit = 16;
+    cfg.max_depth = 8;
+    cfg.xmin_tol = cfg.xmax_tol = cfg.ymin_tol = cfg.ymax_tol =
+        cfg.zmin_tol = cfg.zmax_tol = 0.1;
+    cfg.replication_depth = 2;
+    cfg.softening = 0.0;
+    cfg.complete_octants = true;
+    return cfg;
+}
+
+// Host copy of the first component's potential (when with_potential) and
+// gradient: per particle, the potential and then the 3 gradient components.
+template <class PotView, class GradView>
+std::vector<double> host_fields( const PotView& pot, const GradView& grad,
+                                 bool with_potential = true )
+{
+    auto pot_h =
+        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), pot );
+    auto grad_h =
+        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), grad );
+    const int n = static_cast<int>( grad_h.extent( 0 ) );
+    const int w = with_potential ? 4 : 3;
+    std::vector<double> f( std::size_t( w ) * n );
+    for ( int i = 0; i < n; ++i )
+    {
+        if ( with_potential )
+            f[w * i] = pot_h( i, 0 );
+        for ( int d = 0; d < 3; ++d )
+            f[w * i + w - 3 + d] = grad_h( i, 0, d );
+    }
+    return f;
+}
+
+// The solver's gradient on host, 3 per local particle.
+template <class Solver>
+std::vector<double> host_gradient( const Solver& solver )
+{
+    return host_fields( solver.potential(), solver.gradient(), false );
+}
+
+// On rank 0, `width` values per particle in GlobalId order, from each rank's
+// `loc` (`width` per local particle) and `gid`; empty on the other ranks.
+// GlobalIds must be 0 .. N-1, each once.
+inline std::vector<double> gather_by_gid( const std::vector<double>& loc,
+                                          const std::vector<int>& gid,
+                                          int width )
+{
+    const auto all = CanopyTest::gatherv_to_root( loc );
+    const auto all_gid = CanopyTest::gatherv_to_root( gid );
+    const int n = static_cast<int>( all_gid.size() );
+    std::vector<double> out( all.size() );
+    std::vector<char> seen( n, 0 );
+    for ( int i = 0; i < n; ++i )
+    {
+        const int g = all_gid[i];
+        if ( g < 0 || g >= n || seen[g]++ )
+        {
+            ADD_FAILURE() << "GlobalId " << g << " out of range or repeated";
+            continue;
+        }
+        for ( int k = 0; k < width; ++k )
+            out[std::size_t( width ) * g + k] =
+                all[std::size_t( width ) * i + k];
+    }
+    return out;
+}
+
+// Symplectic Euler on device: v += dt * g; r += dt * drift * v.
+template <class Solver, class AoSoA>
+void kick_drift( const Solver& solver, AoSoA& particles, double dt,
+                 double drift )
+{
+    auto positions = Cabana::slice<Position>( particles );
+    auto velocities = Cabana::slice<Velocity>( particles );
+    auto grad = solver.gradient();
+    Kokkos::parallel_for(
+        "MultiSolve::kick_drift",
+        Kokkos::RangePolicy<TEST_EXECSPACE>( 0, solver.num_local_particles() ),
+        KOKKOS_LAMBDA( int i ) {
+            for ( int d = 0; d < 3; d++ )
+            {
+                velocities( i, d ) += dt * grad( i, 0, d );
+                positions( i, d ) += dt * drift * velocities( i, d );
+            }
+        } );
+    Kokkos::fence();
+}
+
+// Per particle, |a - b| / |b| over 3-vectors (|a - b| where b is 0) is at
+// most 1e-12; on rank 0 only, where gather_by_gid fills a and b.
+inline void expect_gradients_match( const std::vector<double>& a,
+                                    const std::vector<double>& b )
+{
+    ASSERT_EQ( a.size(), b.size() );
+    ASSERT_GT( b.size(), 0u );
+    for ( std::size_t i = 0; i < b.size(); i += 3 )
+    {
+        double dg2 = 0.0, g2 = 0.0;
+        for ( int d = 0; d < 3; ++d )
+        {
+            const double diff = a[i + d] - b[i + d];
+            dg2 += diff * diff;
+            g2 += b[i + d] * b[i + d];
+        }
+        const double rel = g2 > 0.0 ? std::sqrt( dg2 / g2 ) : std::sqrt( dg2 );
+        EXPECT_LE( rel, 1e-12 ) << "particle " << i / 3;
+    }
+}
 
 } // namespace MultiSolveTest
 
@@ -184,28 +384,6 @@ nearest_separation( const std::vector<double>& pos ) // 3 * N
     return nn;
 }
 
-//---------------------------------------------------------------------------//
-/**
- * End-to-end multi-step gravity-style driver.
- *
- * Each particle carries a position, scalar charge ("mass"), velocity, and
- * stable global id (used to align FMM and brute-force results after
- * inter-rank migration scrambles the local ordering).
- *
- * Per timestep:
- *   1. FMM:   solver.solve() -> gradient g
- *             v += dt * g;  r += dt * drift_multiplier * v
- *             dispatch the requested maintenance call
- *   2. Brute (rank 0 only, on a separate copy of all particles):
- *             compute g via O(N^2);  v += dt * g;  r += dt * drift_multiplier *
- * v
- *
- * After num_steps, gather the FMM trajectory's final state to rank 0,
- * align by GlobalId, and compare against the brute-force final state.
- */
-template <int Modes>
-struct MaintenanceDispatch;
-
 // Per-step record of a testMultiStepGravity run: element s is the
 // maintenance call after step s's solve. ilist_builds[s] is
 // interaction_list_build_count() after step s's solve; one extra solve
@@ -218,8 +396,6 @@ struct MaintainTrace
     std::vector<int> action;
     std::vector<int> reason;
     std::vector<long long> strays;
-    std::vector<int> max_leaf;
-    std::vector<double> imbalance;
     std::vector<int> ilist_builds;
     int setup_pruned_leaves = 0;
     std::vector<double> first_grad;
@@ -248,6 +424,25 @@ dispatch_maintain( Solver& solver, AoSoA& particles, MultiSolveTest::Mode mode )
     }
 }
 
+//---------------------------------------------------------------------------//
+/**
+ * End-to-end multi-step gravity-style driver.
+ *
+ * Each particle carries a position, scalar charge ("mass"), velocity, and
+ * stable global id (used to align FMM and brute-force results after
+ * inter-rank migration scrambles the local ordering).
+ *
+ * Per timestep:
+ *   1. FMM:   solver.solve() -> gradient g
+ *             v += dt * g;  r += dt * drift_multiplier * v
+ *             dispatch the requested maintenance call
+ *   2. Brute (rank 0 only, on a separate copy of all particles):
+ *             compute g via O(N^2);  v += dt * g;
+ *             r += dt * drift_multiplier * v
+ *
+ * After num_steps, gather the FMM trajectory's final state to rank 0,
+ * align by GlobalId, and compare against the brute-force final state.
+ */
 inline void testMultiStepGravity(
     MultiSolveTest::Mode mode, const char* case_label,
     int num_particles_per_rank, int num_steps,
@@ -279,8 +474,7 @@ inline void testMultiStepGravity(
     //   CANOPY_MULTISOLVE_PROBE says, and every step's field_err must be
     //   below it (dimensionless). This is the far-field gate for a site whose
     //   trajectory deviation is dominated by close-encounter dynamics.
-    // complete_octants: FmmConfig::complete_octants; when set, rank 0 prints
-    //   setup()'s cell, leaf and empty-leaf counts. A tree can have no empty
+    // complete_octants: FmmConfig::complete_octants. A tree can have no empty
     //   leaf (every octant of every split cell occupied, e.g. np 2 here).
     // maintain_policy, max_leaf_occupancy_factor: the FmmConfig fields.
     // trace: if non-null, filled per step (see MaintainTrace), identically
@@ -302,7 +496,6 @@ inline void testMultiStepGravity(
                             double[3], // Velocity
                             int>;      // GlobalId
     using AoSoA_t = Cabana::AoSoA<DataTypes, TEST_MEMSPACE>;
-    using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
     using Solver_t =
         Solver<TEST_MEMSPACE, TEST_EXECSPACE, double, P_ORDER, /*NComps=*/1>;
 
@@ -315,153 +508,38 @@ inline void testMultiStepGravity(
     const bool probe = probe_field_tol > 0.0 || get_test_probe_enabled();
 
     // -----------------------------------------------------------------------
-    // Generate random initial particles on host.
+    // Generate random initial particles.
     // GlobalId = first_id_on_this_rank + i so ids are unique across ranks.
     // -----------------------------------------------------------------------
-    AoSoA_ht particles_h( "particles_h", num_particles_per_rank );
-    {
-        auto hp = Cabana::slice<Position>( particles_h );
-        auto hq = Cabana::slice<Charge>( particles_h );
-        auto hv = Cabana::slice<Velocity>( particles_h );
-        auto hid = Cabana::slice<GlobalId>( particles_h );
-
-        std::mt19937 gen( 42 + rank * 7919 );
-        std::uniform_real_distribution<double> pos_dist( 0.1, 0.9 );
-        std::uniform_real_distribution<double> q_dist( 0.5, 1.5 );
-        std::uniform_real_distribution<double> v_dist( -0.05, 0.05 );
-        // Clustered mode: 80% drawn from a tight Gaussian blob in one
-        // corner of [0,1]^3 (clipped to (0.01, 0.99) so particles stay
-        // inside the bounding box) and 20% from the same uniform used by
-        // the standard tests. The blob density triggers refinement deep
-        // into one octant, which produces M2L pairs the key encoding
-        // refuses — either |dd| > KernelType::m2l_key_dd_max or an
-        // offset component > M2L_KEY_OFFSET_MAX = 32 half-widths at the
-        // deeper cell's depth — the tail that the m2l_translate fallback
-        // path handles.
-        std::normal_distribution<double> blob_dist( 0.15, 0.05 );
-        auto sample_pos = [&]( int idx ) {
-            if ( !clustered )
-                return pos_dist( gen );
-            const bool in_blob = ( idx % 5 != 0 ); // 80% blob, 20% uniform
-            if ( !in_blob )
-                return pos_dist( gen );
-            double v = blob_dist( gen );
-            if ( v < 0.01 )
-                v = 0.01;
-            if ( v > 0.99 )
-                v = 0.99;
-            return v;
-        };
-
-        const int gid_base = rank * num_particles_per_rank;
-        for ( int i = 0; i < num_particles_per_rank; i++ )
-        {
-            hp( i, 0 ) = sample_pos( i );
-            hp( i, 1 ) = sample_pos( i + 1 );
-            hp( i, 2 ) = sample_pos( i + 2 );
-            hq( i, 0 ) = q_dist( gen );
-            hv( i, 0 ) = v_dist( gen );
-            hv( i, 1 ) = v_dist( gen );
-            hv( i, 2 ) = v_dist( gen );
-            hid( i ) = gid_base + i;
-        }
-    }
     AoSoA_t particles( "particles", num_particles_per_rank );
-    Cabana::deep_copy( particles, particles_h );
+    generate_gravity( particles, num_particles_per_rank, rank, clustered );
+    const int total_particles = num_particles_per_rank * nprocs;
 
     // -----------------------------------------------------------------------
-    // Gather initial state on rank 0 for the brute-force shadow run.
-    // We build it from the host copy before the AoSoA gets shuffled by the
-    // partitioner.
+    // Gather initial state on rank 0 for the brute-force shadow run, before
+    // the AoSoA gets shuffled by the partitioner. Indexed by GlobalId.
     // -----------------------------------------------------------------------
-    int total_particles = 0;
-    std::vector<int> all_n( nprocs, 0 );
-    int local_n = num_particles_per_rank;
-    MPI_Allreduce( &local_n, &total_particles, 1, MPI_INT, MPI_SUM,
-                   MPI_COMM_WORLD );
-    MPI_Gather( &local_n, 1, MPI_INT, all_n.data(), 1, MPI_INT, 0,
-                MPI_COMM_WORLD );
-
-    std::vector<int> bf_displs( nprocs, 0 );
-    std::vector<int> bf_counts3( nprocs, 0 );
-    std::vector<int> bf_displs3( nprocs, 0 );
-    std::vector<int> bf_counts( nprocs, 0 );
-    if ( rank == 0 )
-    {
-        for ( int r = 0; r < nprocs; r++ )
-        {
-            bf_counts[r] = all_n[r];
-            bf_counts3[r] = 3 * all_n[r];
-        }
-        for ( int r = 1; r < nprocs; r++ )
-        {
-            bf_displs[r] = bf_displs[r - 1] + bf_counts[r - 1];
-            bf_displs3[r] = bf_displs3[r - 1] + bf_counts3[r - 1];
-        }
-    }
-
-    // Pack initial local state from host AoSoA
-    std::vector<double> local_pos0( 3 * num_particles_per_rank );
-    std::vector<double> local_chg0( num_particles_per_rank );
-    std::vector<double> local_vel0( 3 * num_particles_per_rank );
-    std::vector<int> local_gid0( num_particles_per_rank );
-    {
-        auto hp = Cabana::slice<Position>( particles_h );
-        auto hq = Cabana::slice<Charge>( particles_h );
-        auto hv = Cabana::slice<Velocity>( particles_h );
-        auto hid = Cabana::slice<GlobalId>( particles_h );
-        for ( int i = 0; i < num_particles_per_rank; i++ )
-        {
-            local_pos0[3 * i + 0] = hp( i, 0 );
-            local_pos0[3 * i + 1] = hp( i, 1 );
-            local_pos0[3 * i + 2] = hp( i, 2 );
-            local_chg0[i] = hq( i, 0 );
-            local_vel0[3 * i + 0] = hv( i, 0 );
-            local_vel0[3 * i + 1] = hv( i, 1 );
-            local_vel0[3 * i + 2] = hv( i, 2 );
-            local_gid0[i] = hid( i );
-        }
-    }
-
-    std::vector<double> bf_pos, bf_chg, bf_vel;
-    std::vector<int> bf_gid;
-    if ( rank == 0 )
-    {
-        bf_pos.resize( 3 * total_particles );
-        bf_chg.resize( total_particles );
-        bf_vel.resize( 3 * total_particles );
-        bf_gid.resize( total_particles );
-    }
-    MPI_Gatherv( local_pos0.data(), 3 * num_particles_per_rank, MPI_DOUBLE,
-                 bf_pos.data(), bf_counts3.data(), bf_displs3.data(),
-                 MPI_DOUBLE, 0, MPI_COMM_WORLD );
-    MPI_Gatherv( local_chg0.data(), num_particles_per_rank, MPI_DOUBLE,
-                 bf_chg.data(), bf_counts.data(), bf_displs.data(), MPI_DOUBLE,
-                 0, MPI_COMM_WORLD );
-    MPI_Gatherv( local_vel0.data(), 3 * num_particles_per_rank, MPI_DOUBLE,
-                 bf_vel.data(), bf_counts3.data(), bf_displs3.data(),
-                 MPI_DOUBLE, 0, MPI_COMM_WORLD );
-    MPI_Gatherv( local_gid0.data(), num_particles_per_rank, MPI_INT,
-                 bf_gid.data(), bf_counts.data(), bf_displs.data(), MPI_INT, 0,
-                 MPI_COMM_WORLD );
+    const auto gid0 = CanopyTest::to_host_vector(
+        Cabana::slice<GlobalId>( particles ) );
+    std::vector<double> bf_pos = gather_by_gid(
+        CanopyTest::to_host_vector( Cabana::slice<Position>( particles ) ),
+        gid0, 3 );
+    const std::vector<double> bf_chg = gather_by_gid(
+        CanopyTest::to_host_vector( Cabana::slice<Charge>( particles ) ),
+        gid0, 1 );
+    std::vector<double> bf_vel = gather_by_gid(
+        CanopyTest::to_host_vector( Cabana::slice<Velocity>( particles ) ),
+        gid0, 3 );
 
     // -----------------------------------------------------------------------
     // Set up FMM solver.
     // -----------------------------------------------------------------------
     const double mac_theta_used =
         ( mac_theta_override > 0.0 ) ? mac_theta_override
-                                     : get_test_mac_theta();
-    Canopy::FmmConfig cfg;
-    cfg.ncrit = ncrit;
-    cfg.max_depth = max_depth;
-    cfg.xmin_tol = cfg.xmax_tol = tree_tolerance;
-    cfg.ymin_tol = cfg.ymax_tol = tree_tolerance;
-    cfg.zmin_tol = cfg.zmax_tol = tree_tolerance;
-    cfg.ncrit_tol = tree_tolerance;
+                                     : CanopyTest::get_test_mac_theta();
+    Canopy::FmmConfig cfg =
+        standard_config( ncrit, max_depth, tree_tolerance, mac_theta_used );
     cfg.replication_depth = replication_depth;
-    cfg.imbalance_tolerance = 0.05;
-    cfg.mac_theta = mac_theta_used;
-    cfg.softening = 0.0;
     cfg.complete_octants = complete_octants;
     cfg.maintain_policy = maintain_policy;
     cfg.max_leaf_occupancy_factor = max_leaf_occupancy_factor;
@@ -471,15 +549,6 @@ inline void testMultiStepGravity(
                                              num_particles_per_rank );
     if ( trace )
         trace->setup_pruned_leaves = solver.last_maintenance().num_pruned_leaves;
-    if ( complete_octants && rank == 0 )
-    {
-        std::printf( "[t2-multisolve] case %s nprocs %d setup cells %d "
-                     "leaves %d empty_leaves %d\n",
-                     case_label, nprocs, solver.last_maintenance().num_cells,
-                     solver.last_maintenance().num_leaves,
-                     solver.last_maintenance().num_empty_leaves );
-        std::fflush( stdout );
-    }
 
     int action_counts[3] = { 0, 0, 0 }; // [Migrate, Rebalance, Rebuild]
     long long max_fallback_total = 0;   // max across solves of (sum across ranks)
@@ -530,40 +599,12 @@ inline void testMultiStepGravity(
             trace->ilist_builds.push_back(
                 solver.downward().interaction_list_build_count() );
         if ( trace && step == 0 )
-        {
-            const int n_loc = solver.num_local_particles();
-            auto g_h = Kokkos::create_mirror_view_and_copy(
-                Kokkos::HostSpace(), solver.gradient() );
-            auto id_h = Canopy::create_mirror_view_and_copy(
-                Kokkos::HostSpace(), Cabana::slice<GlobalId>( particles ),
-                "trace_gid" );
-            std::vector<double> loc( 4 * n_loc );
-            for ( int i = 0; i < n_loc; i++ )
-            {
-                loc[4 * i] = id_h( i );
-                for ( int d = 0; d < 3; d++ )
-                    loc[4 * i + 1 + d] = g_h( i, 0, d );
-            }
-            const int len = 4 * n_loc;
-            std::vector<int> lens( nprocs ), displs( nprocs, 0 );
-            MPI_Gather( &len, 1, MPI_INT, lens.data(), 1, MPI_INT, 0,
-                        MPI_COMM_WORLD );
-            for ( int r = 1; r < nprocs; r++ )
-                displs[r] = displs[r - 1] + lens[r - 1];
-            std::vector<double> all( rank == 0 ? 4 * total_particles : 0 );
-            MPI_Gatherv( loc.data(), len, MPI_DOUBLE, all.data(), lens.data(),
-                         displs.data(), MPI_DOUBLE, 0, MPI_COMM_WORLD );
-            if ( rank == 0 )
-            {
-                trace->first_grad.assign( 3 * total_particles, 0.0 );
-                for ( int i = 0; i < total_particles; i++ )
-                {
-                    const int gid = static_cast<int>( all[4 * i] );
-                    for ( int d = 0; d < 3; d++ )
-                        trace->first_grad[3 * gid + d] = all[4 * i + 1 + d];
-                }
-            }
-        }
+            trace->first_grad = gather_by_gid(
+                host_gradient( solver ),
+                CanopyTest::to_host_vector(
+                    Cabana::slice<GlobalId>( particles ),
+                    solver.num_local_particles() ),
+                3 );
 
         // Fallback-count probe. Each rank's downward sweep tracks how many
         // refused pairs it carried through m2l_translate this build;
@@ -676,61 +717,20 @@ inline void testMultiStepGravity(
         //     number of particles closer than close_thr to another.
         if ( probe )
         {
+            // Rank order, not GlobalId order: the brute-force sum, and so
+            // the printed figures, depend on the particle order.
             const int n_loc = solver.num_local_particles();
-            auto p_pos = Canopy::create_mirror_view_and_copy(
-                Kokkos::HostSpace(), Cabana::slice<Position>( particles ),
-                "probe_pos" );
-            auto p_chg = Canopy::create_mirror_view_and_copy(
-                Kokkos::HostSpace(), Cabana::slice<Charge>( particles ),
-                "probe_chg" );
-            auto p_gid = Canopy::create_mirror_view_and_copy(
-                Kokkos::HostSpace(), Cabana::slice<GlobalId>( particles ),
-                "probe_gid" );
-            auto p_grad = Kokkos::create_mirror_view_and_copy(
-                Kokkos::HostSpace(), solver.gradient() );
-
-            std::vector<double> loc_pos( 3 * n_loc ), loc_grad( 3 * n_loc ),
-                loc_chg( n_loc );
-            std::vector<int> loc_gid( n_loc );
-            for ( int i = 0; i < n_loc; i++ )
-            {
-                for ( int d = 0; d < 3; d++ )
-                {
-                    loc_pos[3 * i + d] = p_pos( i, d );
-                    loc_grad[3 * i + d] = p_grad( i, 0, d );
-                }
-                loc_chg[i] = p_chg( i, 0 );
-                loc_gid[i] = p_gid( i );
-            }
-
-            std::vector<int> cnt( nprocs, 0 ), dsp( nprocs, 0 ),
-                cnt3( nprocs, 0 ), dsp3( nprocs, 0 );
-            MPI_Gather( &n_loc, 1, MPI_INT, cnt.data(), 1, MPI_INT, 0,
-                        MPI_COMM_WORLD );
-            for ( int r = 0; r < nprocs; r++ )
-            {
-                cnt3[r] = 3 * cnt[r];
-                if ( r > 0 )
-                {
-                    dsp[r] = dsp[r - 1] + cnt[r - 1];
-                    dsp3[r] = dsp3[r - 1] + cnt3[r - 1];
-                }
-            }
-            const int n_root = ( rank == 0 ) ? total_particles : 0;
-            std::vector<double> all_pos( 3 * n_root ), all_grad( 3 * n_root ),
-                all_chg( n_root );
-            std::vector<int> all_gid( n_root );
-            MPI_Gatherv( loc_pos.data(), 3 * n_loc, MPI_DOUBLE, all_pos.data(),
-                         cnt3.data(), dsp3.data(), MPI_DOUBLE, 0,
-                         MPI_COMM_WORLD );
-            MPI_Gatherv( loc_grad.data(), 3 * n_loc, MPI_DOUBLE,
-                         all_grad.data(), cnt3.data(), dsp3.data(), MPI_DOUBLE,
-                         0, MPI_COMM_WORLD );
-            MPI_Gatherv( loc_chg.data(), n_loc, MPI_DOUBLE, all_chg.data(),
-                         cnt.data(), dsp.data(), MPI_DOUBLE, 0,
-                         MPI_COMM_WORLD );
-            MPI_Gatherv( loc_gid.data(), n_loc, MPI_INT, all_gid.data(),
-                         cnt.data(), dsp.data(), MPI_INT, 0, MPI_COMM_WORLD );
+            const auto all_pos =
+                CanopyTest::gatherv_to_root( CanopyTest::to_host_vector(
+                    Cabana::slice<Position>( particles ), n_loc ) );
+            const auto all_grad =
+                CanopyTest::gatherv_to_root( host_gradient( solver ) );
+            const auto all_chg =
+                CanopyTest::gatherv_to_root( CanopyTest::to_host_vector(
+                    Cabana::slice<Charge>( particles ), n_loc ) );
+            const auto all_gid =
+                CanopyTest::gatherv_to_root( CanopyTest::to_host_vector(
+                    Cabana::slice<GlobalId>( particles ), n_loc ) );
 
             if ( rank == 0 )
             {
@@ -801,33 +801,7 @@ inline void testMultiStepGravity(
             }
         }
 
-        // Update local positions and velocities from gradient.
-        // Symplectic Euler: v += dt*g;  r += dt * drift * v.
-        // Run on device so we write directly into the AoSoA slices.
-        const int n_local = solver.num_local_particles();
-        auto positions = Cabana::slice<Position>( particles );
-        auto velocities = Cabana::slice<Velocity>( particles );
-        auto grad = solver.gradient();
-        const double dt_local = dt;
-        const double drift_local = drift_multiplier;
-        Kokkos::parallel_for(
-            "MultiSolve::integrate",
-            Kokkos::RangePolicy<TEST_EXECSPACE>( 0, n_local ),
-            KOKKOS_LAMBDA( int i ) {
-                const double gx = grad( i, 0, 0 );
-                const double gy = grad( i, 0, 1 );
-                const double gz = grad( i, 0, 2 );
-                velocities( i, 0 ) += dt_local * gx;
-                velocities( i, 1 ) += dt_local * gy;
-                velocities( i, 2 ) += dt_local * gz;
-                positions( i, 0 ) +=
-                    dt_local * drift_local * velocities( i, 0 );
-                positions( i, 1 ) +=
-                    dt_local * drift_local * velocities( i, 1 );
-                positions( i, 2 ) +=
-                    dt_local * drift_local * velocities( i, 2 );
-            } );
-        Kokkos::fence();
+        kick_drift( solver, particles, dt, drift_multiplier );
 
         // Brute-force shadow on rank 0
         if ( rank == 0 )
@@ -871,8 +845,6 @@ inline void testMultiStepGravity(
             trace->action.push_back( static_cast<int>( r.action ) );
             trace->reason.push_back( static_cast<int>( r.reason ) );
             trace->strays.push_back( r.strays );
-            trace->max_leaf.push_back( r.max_leaf_count );
-            trace->imbalance.push_back( r.rank_imbalance );
         }
     }
     if ( trace )
@@ -895,74 +867,21 @@ inline void testMultiStepGravity(
     // Gather FMM final state to rank 0 and compare against brute-force.
     // -----------------------------------------------------------------------
     const int n_local_final = solver.num_local_particles();
-    std::vector<int> all_n_final( nprocs, 0 );
-    MPI_Gather( &n_local_final, 1, MPI_INT, all_n_final.data(), 1, MPI_INT, 0,
-                MPI_COMM_WORLD );
-
-    auto positions_f = Cabana::slice<Position>( particles );
-    auto velocities_f = Cabana::slice<Velocity>( particles );
-    auto gids_f = Cabana::slice<GlobalId>( particles );
-    auto h_pos_f = Canopy::create_mirror_view_and_copy(
-        Kokkos::HostSpace(), positions_f, "h_pos_f" );
-    auto h_vel_f = Canopy::create_mirror_view_and_copy(
-        Kokkos::HostSpace(), velocities_f, "h_vel_f" );
-    auto h_gid_f = Canopy::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                        gids_f, "h_gid_f" );
-
-    std::vector<double> local_pos_f( 3 * n_local_final );
-    std::vector<double> local_vel_f( 3 * n_local_final );
-    std::vector<int> local_gid_f( n_local_final );
-    for ( int i = 0; i < n_local_final; i++ )
-    {
-        local_pos_f[3 * i + 0] = h_pos_f( i, 0 );
-        local_pos_f[3 * i + 1] = h_pos_f( i, 1 );
-        local_pos_f[3 * i + 2] = h_pos_f( i, 2 );
-        local_vel_f[3 * i + 0] = h_vel_f( i, 0 );
-        local_vel_f[3 * i + 1] = h_vel_f( i, 1 );
-        local_vel_f[3 * i + 2] = h_vel_f( i, 2 );
-        local_gid_f[i] = h_gid_f( i );
-    }
-
-    std::vector<int> counts_f( nprocs, 0 ), displs_f( nprocs, 0 );
-    std::vector<int> counts3_f( nprocs, 0 ), displs3_f( nprocs, 0 );
-    if ( rank == 0 )
-    {
-        for ( int r = 0; r < nprocs; r++ )
-        {
-            counts_f[r] = all_n_final[r];
-            counts3_f[r] = 3 * all_n_final[r];
-        }
-        for ( int r = 1; r < nprocs; r++ )
-        {
-            displs_f[r] = displs_f[r - 1] + counts_f[r - 1];
-            displs3_f[r] = displs3_f[r - 1] + counts3_f[r - 1];
-        }
-    }
-
-    std::vector<double> fmm_pos_f, fmm_vel_f;
-    std::vector<int> fmm_gid_f;
-    if ( rank == 0 )
-    {
-        fmm_pos_f.resize( 3 * total_particles );
-        fmm_vel_f.resize( 3 * total_particles );
-        fmm_gid_f.resize( total_particles );
-    }
-    MPI_Gatherv( local_pos_f.data(), 3 * n_local_final, MPI_DOUBLE,
-                 fmm_pos_f.data(), counts3_f.data(), displs3_f.data(),
-                 MPI_DOUBLE, 0, MPI_COMM_WORLD );
-    MPI_Gatherv( local_vel_f.data(), 3 * n_local_final, MPI_DOUBLE,
-                 fmm_vel_f.data(), counts3_f.data(), displs3_f.data(),
-                 MPI_DOUBLE, 0, MPI_COMM_WORLD );
-    MPI_Gatherv( local_gid_f.data(), n_local_final, MPI_INT, fmm_gid_f.data(),
-                 counts_f.data(), displs_f.data(), MPI_INT, 0, MPI_COMM_WORLD );
+    const auto gid_f = CanopyTest::to_host_vector(
+        Cabana::slice<GlobalId>( particles ), n_local_final );
+    const std::vector<double> fmm_pos_f = gather_by_gid(
+        CanopyTest::to_host_vector( Cabana::slice<Position>( particles ),
+                                    n_local_final ),
+        gid_f, 3 );
+    const std::vector<double> fmm_vel_f = gather_by_gid(
+        CanopyTest::to_host_vector( Cabana::slice<Velocity>( particles ),
+                                    n_local_final ),
+        gid_f, 3 );
 
     if ( rank == 0 )
     {
-        // Index brute-force final state by GlobalId.
-        std::vector<int> bf_idx_of_gid( total_particles, -1 );
-        for ( int i = 0; i < total_particles; i++ )
-            bf_idx_of_gid[bf_gid[i]] = i;
-
+        ASSERT_EQ( fmm_pos_f.size(), bf_pos.size() )
+            << "the FMM run lost or gained particles";
         double max_pos_rel = 0.0;
         double max_vel_rel = 0.0;
         int max_vel_gid = -1;
@@ -980,43 +899,37 @@ inline void testMultiStepGravity(
             vmag_of_gid.assign( total_particles, 0.0 );
             vrel_of_gid.assign( total_particles, 0.0 );
         }
-        for ( int i = 0; i < total_particles; i++ )
+        // Both states are indexed by GlobalId.
+        for ( int gid = 0; gid < total_particles; gid++ )
         {
-            const int gid = fmm_gid_f[i];
-            ASSERT_GE( gid, 0 );
-            ASSERT_LT( gid, total_particles );
-            const int j = bf_idx_of_gid[gid];
-            ASSERT_GE( j, 0 )
-                << "GlobalId " << gid << " missing from brute-force set";
-
             // Compare position and velocity vectors.
-            const double pdx = fmm_pos_f[3 * i + 0] - bf_pos[3 * j + 0];
-            const double pdy = fmm_pos_f[3 * i + 1] - bf_pos[3 * j + 1];
-            const double pdz = fmm_pos_f[3 * i + 2] - bf_pos[3 * j + 2];
+            const double pdx = fmm_pos_f[3 * gid + 0] - bf_pos[3 * gid + 0];
+            const double pdy = fmm_pos_f[3 * gid + 1] - bf_pos[3 * gid + 1];
+            const double pdz = fmm_pos_f[3 * gid + 2] - bf_pos[3 * gid + 2];
             const double pmag =
-                std::sqrt( bf_pos[3 * j + 0] * bf_pos[3 * j + 0] +
-                           bf_pos[3 * j + 1] * bf_pos[3 * j + 1] +
-                           bf_pos[3 * j + 2] * bf_pos[3 * j + 2] );
+                std::sqrt( bf_pos[3 * gid + 0] * bf_pos[3 * gid + 0] +
+                           bf_pos[3 * gid + 1] * bf_pos[3 * gid + 1] +
+                           bf_pos[3 * gid + 2] * bf_pos[3 * gid + 2] );
             const double perr = std::sqrt( pdx * pdx + pdy * pdy + pdz * pdz );
             const double prel = ( pmag > 1.0e-10 ) ? perr / pmag : perr;
             if ( prel > max_pos_rel )
                 max_pos_rel = prel;
             kappa_pos = std::max(
                 kappa_pos,
-                ( pmag > 1.0e-10 ) ? budget_dr[j] / pmag : budget_dr[j] );
+                ( pmag > 1.0e-10 ) ? budget_dr[gid] / pmag : budget_dr[gid] );
 
-            const double vdx = fmm_vel_f[3 * i + 0] - bf_vel[3 * j + 0];
-            const double vdy = fmm_vel_f[3 * i + 1] - bf_vel[3 * j + 1];
-            const double vdz = fmm_vel_f[3 * i + 2] - bf_vel[3 * j + 2];
+            const double vdx = fmm_vel_f[3 * gid + 0] - bf_vel[3 * gid + 0];
+            const double vdy = fmm_vel_f[3 * gid + 1] - bf_vel[3 * gid + 1];
+            const double vdz = fmm_vel_f[3 * gid + 2] - bf_vel[3 * gid + 2];
             const double vmag =
-                std::sqrt( bf_vel[3 * j + 0] * bf_vel[3 * j + 0] +
-                           bf_vel[3 * j + 1] * bf_vel[3 * j + 1] +
-                           bf_vel[3 * j + 2] * bf_vel[3 * j + 2] );
+                std::sqrt( bf_vel[3 * gid + 0] * bf_vel[3 * gid + 0] +
+                           bf_vel[3 * gid + 1] * bf_vel[3 * gid + 1] +
+                           bf_vel[3 * gid + 2] * bf_vel[3 * gid + 2] );
             const double verr = std::sqrt( vdx * vdx + vdy * vdy + vdz * vdz );
             const double vrel = ( vmag > 1.0e-10 ) ? verr / vmag : verr;
             kappa_vel = std::max(
                 kappa_vel,
-                ( vmag > 1.0e-10 ) ? budget_dv[j] / vmag : budget_dv[j] );
+                ( vmag > 1.0e-10 ) ? budget_dv[gid] / vmag : budget_dv[gid] );
             if ( vrel > max_vel_rel )
             {
                 max_vel_rel = vrel;
@@ -1044,11 +957,8 @@ inline void testMultiStepGravity(
         if ( probe )
         {
             const std::vector<double> nn_f = nearest_separation( fmm_pos_f );
-            for ( int i = 0; i < total_particles; i++ )
-            {
-                double& m = run_min_sep[fmm_gid_f[i]];
-                m = std::min( m, nn_f[i] );
-            }
+            for ( int g = 0; g < total_particles; g++ )
+                run_min_sep[g] = std::min( run_min_sep[g], nn_f[g] );
             const double floor_rel = std::pow( mac_theta_used, P_ORDER + 1 );
             int n_close_run = 0, n_excess = 0, n_excess_close = 0;
             for ( int g = 0; g < total_particles; g++ )
@@ -1172,7 +1082,6 @@ inline void testKeptInteractionListTwin()
 
     using DataTypes = Cabana::MemberTypes<double[3], double[1], double[3], int>;
     using AoSoA_t = Cabana::AoSoA<DataTypes, TEST_MEMSPACE>;
-    using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
     using Solver_t =
         Solver<TEST_MEMSPACE, TEST_EXECSPACE, double, P_ORDER, /*NComps=*/1>;
 
@@ -1193,72 +1102,17 @@ inline void testKeptInteractionListTwin()
     bitwise = std::is_same<TEST_EXECSPACE, Kokkos::Serial>::value;
 #endif
 
-    // Same draw as testMultiStepGravity's unclustered particles.
-    AoSoA_ht particles_h( "particles_h", npp );
-    {
-        auto hp = Cabana::slice<Position>( particles_h );
-        auto hq = Cabana::slice<Charge>( particles_h );
-        auto hv = Cabana::slice<Velocity>( particles_h );
-        auto hid = Cabana::slice<GlobalId>( particles_h );
-        std::mt19937 gen( 42 + rank * 7919 );
-        std::uniform_real_distribution<double> pos_dist( 0.1, 0.9 );
-        std::uniform_real_distribution<double> q_dist( 0.5, 1.5 );
-        std::uniform_real_distribution<double> v_dist( -0.05, 0.05 );
-        for ( int i = 0; i < npp; i++ )
-        {
-            hp( i, 0 ) = pos_dist( gen );
-            hp( i, 1 ) = pos_dist( gen );
-            hp( i, 2 ) = pos_dist( gen );
-            hq( i, 0 ) = q_dist( gen );
-            hv( i, 0 ) = v_dist( gen );
-            hv( i, 1 ) = v_dist( gen );
-            hv( i, 2 ) = v_dist( gen );
-            hid( i ) = rank * npp + i;
-        }
-    }
     AoSoA_t pk( "particles_kept", npp );
     AoSoA_t pt( "particles_twin", npp );
-    Cabana::deep_copy( pk, particles_h );
-    Cabana::deep_copy( pt, particles_h );
+    generate_gravity( pk, npp, rank, /*clustered=*/false );
+    Cabana::deep_copy( pt, pk );
 
-    Canopy::FmmConfig cfg;
-    cfg.ncrit = 16;
-    cfg.max_depth = 6;
-    cfg.xmin_tol = cfg.xmax_tol = 0.1;
-    cfg.ymin_tol = cfg.ymax_tol = 0.1;
-    cfg.zmin_tol = cfg.zmax_tol = 0.1;
-    cfg.ncrit_tol = 0.1;
-    cfg.replication_depth = 2;
-    cfg.imbalance_tolerance = 0.05;
-    cfg.mac_theta = get_test_mac_theta();
-    cfg.softening = 0.0;
+    const Canopy::FmmConfig cfg =
+        standard_config( 16, 6, 0.1, CanopyTest::get_test_mac_theta() );
     Solver_t kept( MPI_COMM_WORLD, cfg );
     Solver_t twin( MPI_COMM_WORLD, cfg );
     kept.template setup<Position, Charge>( pk, npp );
     twin.template setup<Position, Charge>( pt, npp );
-
-    // Symplectic Euler, as testMultiStepGravity.
-    auto integrate = [&]( Solver_t& solver, AoSoA_t& particles )
-    {
-        auto positions = Cabana::slice<Position>( particles );
-        auto velocities = Cabana::slice<Velocity>( particles );
-        auto grad = solver.gradient();
-        const double dt_local = dt;
-        const double drift_local = drift;
-        Kokkos::parallel_for(
-            "MultiSolve::kept_ilist_integrate",
-            Kokkos::RangePolicy<TEST_EXECSPACE>( 0,
-                                                 solver.num_local_particles() ),
-            KOKKOS_LAMBDA( int i ) {
-                for ( int d = 0; d < 3; d++ )
-                {
-                    velocities( i, d ) += dt_local * grad( i, 0, d );
-                    positions( i, d ) +=
-                        dt_local * drift_local * velocities( i, d );
-                }
-            } );
-        Kokkos::fence();
-    };
 
     // A migrate() either takes the stable path (Migrate, keys_changed 0) or
     // falls back to the topology-change path (Rebalance, keys_changed > 0);
@@ -1281,7 +1135,6 @@ inline void testKeptInteractionListTwin()
     int prev_kc = 0;
     int prev_tc = 0;
     int kept_stable = 0;
-    int kept_fallback = 0;
     bool kept_last_stable = false;
     for ( int step = 0; step <= num_steps; step++ )
     {
@@ -1309,8 +1162,8 @@ inline void testKeptInteractionListTwin()
         if ( step == num_steps )
             break;
 
-        integrate( kept, pk );
-        integrate( twin, pt );
+        kick_drift( kept, pk, dt, drift );
+        kick_drift( twin, pt, dt, drift );
 
         kept.template migrate<Position>( pk );
         twin.template migrate<Position>( pt );
@@ -1318,7 +1171,7 @@ inline void testKeptInteractionListTwin()
         const bool twin_stable = stable_migrate( twin, "twin", step );
         EXPECT_EQ( kept_last_stable, twin_stable )
             << "step " << step << ": kept and twin took different paths";
-        ( kept_last_stable ? kept_stable : kept_fallback )++;
+        kept_stable += kept_last_stable;
         // downward() is const only; the Solver's _downward is non-const.
         const_cast<typename Solver_t::downward_type&>( twin.downward() )
             .invalidate_interaction_list();
@@ -1331,55 +1184,24 @@ inline void testKeptInteractionListTwin()
     auto gather_state = [&]( const Solver_t& solver, const AoSoA_t& particles )
     {
         const int n = solver.num_local_particles();
-        auto h_pos = Canopy::create_mirror_view_and_copy(
-            Kokkos::HostSpace(), Cabana::slice<Position>( particles ),
-            "twin_pos" );
-        auto h_vel = Canopy::create_mirror_view_and_copy(
-            Kokkos::HostSpace(), Cabana::slice<Velocity>( particles ),
-            "twin_vel" );
-        auto h_gid = Canopy::create_mirror_view_and_copy(
-            Kokkos::HostSpace(), Cabana::slice<GlobalId>( particles ),
-            "twin_gid" );
-        auto h_grad = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                           solver.gradient() );
+        const auto pos = CanopyTest::to_host_vector(
+            Cabana::slice<Position>( particles ), n );
+        const auto vel = CanopyTest::to_host_vector(
+            Cabana::slice<Velocity>( particles ), n );
+        const auto grad = host_gradient( solver );
         std::vector<double> loc( 9 * n );
-        std::vector<int> loc_gid( n );
         for ( int i = 0; i < n; i++ )
-        {
             for ( int d = 0; d < 3; d++ )
             {
-                loc[9 * i + d] = h_pos( i, d );
-                loc[9 * i + 3 + d] = h_vel( i, d );
-                loc[9 * i + 6 + d] = h_grad( i, 0, d );
+                loc[9 * i + d] = pos[3 * i + d];
+                loc[9 * i + 3 + d] = vel[3 * i + d];
+                loc[9 * i + 6 + d] = grad[3 * i + d];
             }
-            loc_gid[i] = h_gid( i );
-        }
-        std::vector<int> cnt( nprocs, 0 ), dsp( nprocs, 0 ), cnt9( nprocs, 0 ),
-            dsp9( nprocs, 0 );
-        MPI_Gather( &n, 1, MPI_INT, cnt.data(), 1, MPI_INT, 0,
-                    MPI_COMM_WORLD );
-        int total = 0;
-        for ( int r = 0; r < nprocs; r++ )
-        {
-            cnt9[r] = 9 * cnt[r];
-            if ( r > 0 )
-            {
-                dsp[r] = dsp[r - 1] + cnt[r - 1];
-                dsp9[r] = dsp9[r - 1] + cnt9[r - 1];
-            }
-            total += cnt[r];
-        }
-        std::vector<double> all( rank == 0 ? 9 * total : 0 );
-        std::vector<int> all_gid( rank == 0 ? total : 0 );
-        MPI_Gatherv( loc.data(), 9 * n, MPI_DOUBLE, all.data(), cnt9.data(),
-                     dsp9.data(), MPI_DOUBLE, 0, MPI_COMM_WORLD );
-        MPI_Gatherv( loc_gid.data(), n, MPI_INT, all_gid.data(), cnt.data(),
-                     dsp.data(), MPI_INT, 0, MPI_COMM_WORLD );
-        std::vector<double> by_gid( rank == 0 ? 9 * total : 0 );
-        for ( int i = 0; rank == 0 && i < total; i++ )
-            for ( int k = 0; k < 9; k++ )
-                by_gid[9 * all_gid[i] + k] = all[9 * i + k];
-        return by_gid;
+        return gather_by_gid(
+            loc,
+            CanopyTest::to_host_vector( Cabana::slice<GlobalId>( particles ),
+                                        n ),
+            9 );
     };
     const std::vector<double> sk = gather_state( kept, pk );
     const std::vector<double> st = gather_state( twin, pt );
@@ -1396,9 +1218,10 @@ inline void testKeptInteractionListTwin()
     {
         auto norm3 = []( const double* v )
         { return std::sqrt( v[0] * v[0] + v[1] * v[1] + v[2] * v[2] ); };
-        // max over particles of |kept - twin| / |twin| per quantity
-        // (position, velocity, gradient), dimensionless.
-        double max_rel[3] = { 0.0, 0.0, 0.0 };
+        // max over particles of |kept - twin| / |twin| for position and
+        // velocity, dimensionless; every quantity, gradient too, is compared
+        // bit for bit when bitwise.
+        double max_rel[2] = { 0.0, 0.0 };
         int n_bit_diff = 0;
         for ( int g = 0; g < total; g++ )
         {
@@ -1411,7 +1234,8 @@ inline void testKeptInteractionListTwin()
                 const double mag = norm3( b );
                 const double rel =
                     ( mag > 1.0e-10 ) ? norm3( diff ) / mag : norm3( diff );
-                max_rel[q] = std::max( max_rel[q], rel );
+                if ( q < 2 )
+                    max_rel[q] = std::max( max_rel[q], rel );
                 for ( int d = 0; d < 3; d++ )
                 {
                     if ( a[d] == b[d] )
@@ -1423,13 +1247,6 @@ inline void testKeptInteractionListTwin()
                 }
             }
         }
-        std::printf( "[t3-twin] nprocs %d bitwise %d stable_migrates %d "
-                     "fallback_migrates %d kept_builds %d twin_builds %d "
-                     "max_pos_rel %.17g max_vel_rel %.17g "
-                     "max_grad_rel %.17g\n",
-                     nprocs, bitwise ? 1 : 0, kept_stable, kept_fallback,
-                     prev_kc, prev_tc, max_rel[0], max_rel[1], max_rel[2] );
-        std::fflush( stdout );
         if ( bitwise )
             EXPECT_EQ( n_bit_diff, 0 );
         else
@@ -1534,7 +1351,6 @@ TEST( MultiSolve, MigrateRekeyMatchesBuild )
     using namespace MultiSolveTest;
     using DataTypes = Cabana::MemberTypes<double[3], double[1], double[3], int>;
     using AoSoA_t = Cabana::AoSoA<DataTypes, TEST_MEMSPACE>;
-    using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
     using Solver_t =
         Solver<TEST_MEMSPACE, TEST_EXECSPACE, double, P_ORDER, /*NComps=*/1>;
     using builder_t = TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE>;
@@ -1548,47 +1364,35 @@ TEST( MultiSolve, MigrateRekeyMatchesBuild )
     const double cyz = 0.7;
     const int npp = 200;
 
-    AoSoA_ht particles_h( "particles_h", npp );
-    {
-        auto hp = Cabana::slice<Position>( particles_h );
-        auto hq = Cabana::slice<Charge>( particles_h );
-        auto hv = Cabana::slice<Velocity>( particles_h );
-        auto hid = Cabana::slice<GlobalId>( particles_h );
-        std::mt19937 gen( 42 + rank * 7919 );
-        std::uniform_real_distribution<double> x_dist( lo, hi );
-        std::uniform_real_distribution<double> yz_dist( 0.55, 0.85 );
-        for ( int i = 0; i < npp; ++i )
+    AoSoA_t particles( "particles", npp );
+    std::mt19937 gen( 42 + rank * 7919 );
+    std::uniform_real_distribution<double> x_dist( lo, hi );
+    std::uniform_real_distribution<double> yz_dist( 0.55, 0.85 );
+    CanopyTest::fill_particles(
+        particles, npp,
+        [&]( auto& h, int i )
         {
+            auto hp = Cabana::slice<Position>( h );
+            auto hv = Cabana::slice<Velocity>( h );
             hp( i, 0 ) = x_dist( gen );
             hp( i, 1 ) = yz_dist( gen );
             hp( i, 2 ) = yz_dist( gen );
-            hq( i, 0 ) = 1.0;
+            Cabana::slice<Charge>( h )( i, 0 ) = 1.0;
             for ( int d = 0; d < 3; ++d )
                 hv( i, d ) = 0.0;
-            hid( i ) = rank * npp + i;
-        }
-        if ( rank == 0 )
-        {
-            hp( 0, 0 ) = lo;
-            hp( 1, 0 ) = hi;
-            for ( int i = 0; i < 2; ++i )
+            Cabana::slice<GlobalId>( h )( i ) = rank * npp + i;
+            if ( rank == 0 && i < 2 )
+            {
+                hp( i, 0 ) = ( i == 0 ) ? lo : hi;
                 hp( i, 1 ) = hp( i, 2 ) = cyz;
-        }
-    }
-    AoSoA_t particles( "particles", npp );
-    Cabana::deep_copy( particles, particles_h );
+            }
+        } );
 
-    Canopy::FmmConfig cfg;
-    cfg.ncrit = 16;
-    cfg.max_depth = 6;
+    Canopy::FmmConfig cfg =
+        standard_config( 16, 6, 0.1, CanopyTest::get_test_mac_theta() );
     cfg.xmin_tol = cfg.xmax_tol = 0.0;
     cfg.ymin_tol = cfg.ymax_tol = 0.0;
     cfg.zmin_tol = cfg.zmax_tol = 0.0;
-    cfg.ncrit_tol = 0.1;
-    cfg.replication_depth = 2;
-    cfg.imbalance_tolerance = 0.05;
-    cfg.mac_theta = get_test_mac_theta();
-    cfg.softening = 0.0;
     Solver_t solver( MPI_COMM_WORLD, cfg );
     solver.template setup<Position, Charge>( particles, npp );
 
@@ -1772,36 +1576,6 @@ inline void testAutoAdmissibleArm(
                           &trace, empty_leaf_pairs );
 }
 
-// Rank 0 prints one line per arm: the action counts, each step's
-// action:reason:max_leaf, and the build count after each solve.
-inline void printAdmissibleTrace( const char* tag, const char* label,
-                                  const MaintainTrace& t, const int counts[3] )
-{
-    int rank, nprocs;
-    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
-    if ( rank != 0 )
-        return;
-    std::string seq, builds;
-    for ( std::size_t s = 0; s < t.action.size(); ++s )
-    {
-        seq += std::to_string( t.action[s] ) + ":" +
-               std::to_string( t.reason[s] ) + ":" +
-               std::to_string( t.max_leaf[s] ) + " ";
-    }
-    for ( int b : t.ilist_builds )
-        builds += std::to_string( b ) + " ";
-    double max_imb = 0.0;
-    for ( double x : t.imbalance )
-        max_imb = std::max( max_imb, x );
-    std::printf( "%s arm %s nprocs %d migrate %d rebalance "
-                 "%d rebuild %d action:reason:max_leaf [ %s] "
-                 "ilist_builds [ %s] max_imbalance %.4f\n",
-                 tag, label, nprocs, counts[0], counts[1], counts[2],
-                 seq.c_str(), builds.c_str(), max_imb );
-    std::fflush( stdout );
-}
-
 // An arm that must keep the tree: at least one Migrate, each with reason
 // None and the interaction-list build count flat across it; every Rebalance
 // or Rebuild raises the count by one; no stray except on a Rebuild.
@@ -1852,7 +1626,6 @@ TEST( MultiSolve, AutoAdmissible )
         MaintainTrace t;
         int counts[3] = { 0, 0, 0 };
         testAutoAdmissibleArm( "factor2", 2.0, t, counts );
-        printAdmissibleTrace( "[t5-admissible]", "factor2", t, counts );
         expectKeptArm( t );
     }
 
@@ -1861,7 +1634,6 @@ TEST( MultiSolve, AutoAdmissible )
         MaintainTrace t;
         int counts[3] = { 0, 0, 0 };
         testAutoAdmissibleArm( "factor1.0001", 1.0001, t, counts );
-        printAdmissibleTrace( "[t5-admissible]", "factor1.0001", t, counts );
         int occupancy = 0;
         for ( std::size_t s = 0; s < t.action.size(); ++s )
             occupancy +=
@@ -1937,14 +1709,14 @@ TEST( MultiSolve, RefuseNearOccupiedWithoutCompleteOctants )
 // configuration. The arm must keep the tree as AutoAdmissible's does, with
 // the probe within 1.9e-6. The first solve's gradient must equal the same
 // configuration's under All to 1e-12 relative, per particle: pruned pairs
-// name only empty leaves, which contribute exact zeros. setup()'s
-// num_pruned_leaves is printed; at 0 the comparison exercises no pruning.
+// name only empty leaves, which contribute exact zeros. Where setup() prunes
+// no leaf the comparison exercises no pruning; OutsideLiveSet_Rebalances
+// makes it on a draw that prunes at every rank count.
 //---------------------------------------------------------------------------//
 TEST( MultiSolve, AutoAdmissible_NearOccupied )
 {
-    int rank, nprocs;
+    int rank;
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
 
     MaintainTrace all_t, near_t;
     int all_counts[3] = { 0, 0, 0 }, near_counts[3] = { 0, 0, 0 };
@@ -1952,34 +1724,12 @@ TEST( MultiSolve, AutoAdmissible_NearOccupied )
                            Canopy::EmptyLeafPairs::All );
     testAutoAdmissibleArm( "factor2_near", 2.0, near_t, near_counts,
                            Canopy::EmptyLeafPairs::NearOccupied );
-    printAdmissibleTrace( "[t5b-near]", "factor2_all", all_t, all_counts );
-    printAdmissibleTrace( "[t5b-near]", "factor2_near", near_t, near_counts );
     expectKeptArm( near_t );
     EXPECT_EQ( all_t.setup_pruned_leaves, 0 );
 
     if ( rank == 0 )
-    {
-        ASSERT_EQ( near_t.first_grad.size(), all_t.first_grad.size() );
-        ASSERT_GT( near_t.first_grad.size(), 0u );
-        double max_rel = 0.0;
-        for ( std::size_t i = 0; i < all_t.first_grad.size(); i += 3 )
-        {
-            double dg2 = 0.0, g2 = 0.0;
-            for ( int d = 0; d < 3; ++d )
-            {
-                const double diff = near_t.first_grad[i + d] - all_t.first_grad[i + d];
-                dg2 += diff * diff;
-                g2 += all_t.first_grad[i + d] * all_t.first_grad[i + d];
-            }
-            const double rel = g2 > 0.0 ? std::sqrt( dg2 / g2 ) : std::sqrt( dg2 );
-            max_rel = std::max( max_rel, rel );
-            EXPECT_LE( rel, 1e-12 ) << "particle " << i / 3;
-        }
-        std::printf( "[t5b-near] nprocs %d setup_pruned_leaves %d "
-                     "first_grad_max_rel %.3e\n",
-                     nprocs, near_t.setup_pruned_leaves, max_rel );
-        std::fflush( stdout );
-    }
+        MultiSolveTest::expect_gradients_match( near_t.first_grad,
+                                                all_t.first_grad );
 }
 
 //---------------------------------------------------------------------------//
@@ -2004,15 +1754,13 @@ TEST( MultiSolve, OutsideLiveSet_Rebalances )
     using namespace MultiSolveTest;
     using DataTypes = Cabana::MemberTypes<double[3], double[1], int>;
     using AoSoA_t = Cabana::AoSoA<DataTypes, TEST_MEMSPACE>;
-    using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
     using Solver_t =
         Solver<TEST_MEMSPACE, TEST_EXECSPACE, double, P_ORDER, /*NComps=*/1>;
     using Action = Solver_t::MaintenanceAction;
     using Reason = Solver_t::MaintenanceReport::Reason;
 
-    int rank, nprocs;
+    int rank;
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
     constexpr int npp = 400;
 
     struct Arm
@@ -2029,31 +1777,22 @@ TEST( MultiSolve, OutsideLiveSet_Rebalances )
     auto run = [&]( Canopy::EmptyLeafPairs mode, const double* to ) -> Arm
     {
         Arm arm;
-        AoSoA_ht h( "two_blobs_h", npp );
-        auto hp = Cabana::slice<0>( h );
-        auto hq = Cabana::slice<1>( h );
-        auto hid = Cabana::slice<2>( h );
+        AoSoA_t particles( "two_blobs", npp );
         std::mt19937 gen( 4242 + 7919 * rank );
         std::normal_distribution<double> blob( 0.0, 0.01 );
-        for ( int i = 0; i < npp; ++i )
-        {
-            const double c = ( i % 2 == 0 ) ? 0.25 : 0.75;
-            for ( int d = 0; d < 3; ++d )
-                hp( i, d ) = std::clamp( c + blob( gen ), 0.0, 1.0 );
-            hq( i, 0 ) = 1.0;
-            hid( i ) = rank * npp + i;
-        }
-        AoSoA_t particles( "two_blobs", npp );
-        Cabana::deep_copy( particles, h );
+        CanopyTest::fill_particles(
+            particles, npp,
+            [&]( auto& h, int i )
+            {
+                auto hp = Cabana::slice<0>( h );
+                const double c = ( i % 2 == 0 ) ? 0.25 : 0.75;
+                for ( int d = 0; d < 3; ++d )
+                    hp( i, d ) = std::clamp( c + blob( gen ), 0.0, 1.0 );
+                Cabana::slice<1>( h )( i, 0 ) = 1.0;
+                Cabana::slice<2>( h )( i ) = rank * npp + i;
+            } );
 
-        Canopy::FmmConfig cfg;
-        cfg.ncrit = 16;
-        cfg.max_depth = 8;
-        cfg.xmin_tol = cfg.xmax_tol = cfg.ymin_tol = cfg.ymax_tol =
-            cfg.zmin_tol = cfg.zmax_tol = 0.1;
-        cfg.replication_depth = 2;
-        cfg.softening = 0.0;
-        cfg.complete_octants = true;
+        Canopy::FmmConfig cfg = deep_complete_config();
         cfg.maintain_policy = Canopy::MaintainPolicy::AdmissibleTopology;
         cfg.empty_leaf_pairs = mode;
         Solver_t solver( MPI_COMM_WORLD, cfg );
@@ -2062,37 +1801,11 @@ TEST( MultiSolve, OutsideLiveSet_Rebalances )
         arm.num_cells = static_cast<int>( solver.builder().cells().size() );
 
         solver.template solve<0, 1>( particles, /*compute_gradient=*/true );
-        {
-            const int n_loc = solver.num_local_particles();
-            auto g_h = Kokkos::create_mirror_view_and_copy(
-                Kokkos::HostSpace(), solver.gradient() );
-            auto id_h = Canopy::create_mirror_view_and_copy(
-                Kokkos::HostSpace(), Cabana::slice<2>( particles ), "arm_id" );
-            std::vector<double> loc( 4 * n_loc );
-            for ( int i = 0; i < n_loc; i++ )
-            {
-                loc[4 * i] = id_h( i );
-                for ( int d = 0; d < 3; d++ )
-                    loc[4 * i + 1 + d] = g_h( i, 0, d );
-            }
-            const int len = 4 * n_loc;
-            std::vector<int> lens( nprocs ), displs( nprocs, 0 );
-            MPI_Gather( &len, 1, MPI_INT, lens.data(), 1, MPI_INT, 0,
-                        MPI_COMM_WORLD );
-            for ( int r = 1; r < nprocs; r++ )
-                displs[r] = displs[r - 1] + lens[r - 1];
-            std::vector<double> all( rank == 0 ? 4 * npp * nprocs : 0 );
-            MPI_Gatherv( loc.data(), len, MPI_DOUBLE, all.data(), lens.data(),
-                         displs.data(), MPI_DOUBLE, 0, MPI_COMM_WORLD );
-            if ( rank == 0 )
-            {
-                arm.first_grad.assign( 3 * npp * nprocs, 0.0 );
-                for ( int i = 0; i < npp * nprocs; i++ )
-                    for ( int d = 0; d < 3; d++ )
-                        arm.first_grad[3 * static_cast<int>( all[4 * i] ) + d] =
-                            all[4 * i + 1 + d];
-            }
-        }
+        arm.first_grad = gather_by_gid(
+            host_gradient( solver ),
+            CanopyTest::to_host_vector( Cabana::slice<2>( particles ),
+                                        solver.num_local_particles() ),
+            3 );
 
         if ( to )
         {
@@ -2146,39 +1859,7 @@ TEST( MultiSolve, OutsideLiveSet_Rebalances )
     const Arm all = run( Canopy::EmptyLeafPairs::All, near.center );
 
     if ( rank == 0 )
-    {
-        ASSERT_EQ( near.first_grad.size(), all.first_grad.size() );
-        ASSERT_GT( all.first_grad.size(), 0u );
-        double max_rel = 0.0;
-        for ( std::size_t i = 0; i + 2 < all.first_grad.size(); i += 3 )
-        {
-            double dg2 = 0.0, g2 = 0.0;
-            for ( int d = 0; d < 3; ++d )
-            {
-                const double diff = near.first_grad[i + d] - all.first_grad[i + d];
-                dg2 += diff * diff;
-                g2 += all.first_grad[i + d] * all.first_grad[i + d];
-            }
-            const double rel = g2 > 0.0 ? std::sqrt( dg2 / g2 ) : std::sqrt( dg2 );
-            max_rel = std::max( max_rel, rel );
-            EXPECT_LE( rel, 1e-12 ) << "particle " << i / 3;
-        }
-        std::printf( "[t5b-outside] nprocs %d cells %d pruned_leaves %d "
-                     "first_grad_max_rel %.3e leaf %d "
-                     "center (%.6f, %.6f, %.6f) near action %d reason %d "
-                     "outside_live %lld | all cells %d action %d reason %d "
-                     "outside_live %lld\n",
-                     nprocs, near.num_cells, near.setup.num_pruned_leaves,
-                     max_rel,
-                     near.leaf, near.center[0], near.center[1], near.center[2],
-                     static_cast<int>( near.after.action ),
-                     static_cast<int>( near.after.reason ),
-                     near.after.occupied_outside_live, all.num_cells,
-                     static_cast<int>( all.after.action ),
-                     static_cast<int>( all.after.reason ),
-                     all.after.occupied_outside_live );
-        std::fflush( stdout );
-    }
+        expect_gradients_match( near.first_grad, all.first_grad );
     EXPECT_GT( near.setup.num_pruned_leaves, 0 );
     EXPECT_EQ( all.setup.num_pruned_leaves, 0 );
     EXPECT_EQ( near.num_cells, all.num_cells );
@@ -2204,7 +1885,6 @@ TEST( MultiSolve, AdmissibleKeptRefresh )
     using namespace MultiSolveTest;
     using DataTypes = Cabana::MemberTypes<double[3], double[1], int>;
     using AoSoA_t = Cabana::AoSoA<DataTypes, TEST_MEMSPACE>;
-    using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
     using Solver_t =
         Solver<TEST_MEMSPACE, TEST_EXECSPACE, double, P_ORDER, /*NComps=*/1>;
     using Action = Solver_t::MaintenanceAction;
@@ -2216,32 +1896,10 @@ TEST( MultiSolve, AdmissibleKeptRefresh )
     constexpr int npp = 400;
     const int n_global = npp * nprocs;
 
-    AoSoA_ht h( "kept_refresh_h", npp );
-    {
-        auto hp = Cabana::slice<0>( h );
-        auto hq = Cabana::slice<1>( h );
-        auto hid = Cabana::slice<2>( h );
-        std::mt19937 gen( 4242 + 7919 * rank );
-        std::uniform_real_distribution<double> u( 0.2, 0.8 );
-        for ( int i = 0; i < npp; ++i )
-        {
-            for ( int d = 0; d < 3; ++d )
-                hp( i, d ) = u( gen );
-            hq( i, 0 ) = 1.0;
-            hid( i ) = rank * npp + i;
-        }
-    }
     AoSoA_t particles( "kept_refresh", npp );
-    Cabana::deep_copy( particles, h );
+    generate_unit_charges( particles, npp, rank, 4242, 0.2, 0.8 );
 
-    Canopy::FmmConfig cfg;
-    cfg.ncrit = 16;
-    cfg.max_depth = 8;
-    cfg.xmin_tol = cfg.xmax_tol = cfg.ymin_tol = cfg.ymax_tol =
-        cfg.zmin_tol = cfg.zmax_tol = 0.1;
-    cfg.replication_depth = 2;
-    cfg.softening = 0.0;
-    cfg.complete_octants = true;
+    Canopy::FmmConfig cfg = deep_complete_config();
     cfg.maintain_policy = Canopy::MaintainPolicy::AdmissibleTopology;
     cfg.max_leaf_occupancy_factor = 8.0;
     cfg.rebalance_imbalance_tolerance = 1.0;
@@ -2251,12 +1909,8 @@ TEST( MultiSolve, AdmissibleKeptRefresh )
 
     auto local_ids = [&]()
     {
-        auto id_h = Canopy::create_mirror_view_and_copy(
-            Kokkos::HostSpace(), Cabana::slice<2>( particles ), "kept_id" );
-        std::vector<int> ids( solver.num_local_particles() );
-        for ( std::size_t i = 0; i < ids.size(); ++i )
-            ids[i] = id_h( i );
-        return ids;
+        return CanopyTest::to_host_vector( Cabana::slice<2>( particles ),
+                                           solver.num_local_particles() );
     };
     auto cell_idx_by_id = [&]()
     {
@@ -2270,35 +1924,7 @@ TEST( MultiSolve, AdmissibleKeptRefresh )
     };
     // Rank 0 gets 3 gradient components per particle, indexed by id.
     auto gather_grad = [&]()
-    {
-        const auto ids = local_ids();
-        const int n_loc = static_cast<int>( ids.size() );
-        auto g_h = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                        solver.gradient() );
-        std::vector<double> loc( 4 * n_loc );
-        for ( int i = 0; i < n_loc; i++ )
-        {
-            loc[4 * i] = ids[i];
-            for ( int d = 0; d < 3; d++ )
-                loc[4 * i + 1 + d] = g_h( i, 0, d );
-        }
-        const int len = 4 * n_loc;
-        std::vector<int> lens( nprocs ), displs( nprocs, 0 );
-        MPI_Gather( &len, 1, MPI_INT, lens.data(), 1, MPI_INT, 0,
-                    MPI_COMM_WORLD );
-        for ( int r = 1; r < nprocs; r++ )
-            displs[r] = displs[r - 1] + lens[r - 1];
-        std::vector<double> all( rank == 0 ? 4 * n_global : 0 );
-        MPI_Gatherv( loc.data(), len, MPI_DOUBLE, all.data(), lens.data(),
-                     displs.data(), MPI_DOUBLE, 0, MPI_COMM_WORLD );
-        std::vector<double> g( rank == 0 ? 3 * n_global : 0, 0.0 );
-        if ( rank == 0 )
-            for ( int i = 0; i < n_global; i++ )
-                for ( int d = 0; d < 3; d++ )
-                    g[3 * static_cast<int>( all[4 * i] ) + d] =
-                        all[4 * i + 1 + d];
-        return g;
-    };
+    { return gather_by_gid( host_gradient( solver ), local_ids(), 3 ); };
 
     const auto idx_before = cell_idx_by_id();
 
@@ -2374,8 +2000,12 @@ TEST( MultiSolve, AdmissibleKeptRefresh )
     {
         constexpr bool serial =
             std::is_same_v<TEST_EXECSPACE, Kokkos::Serial>;
-        double max_rel = 0.0;
-        for ( int i = 0; i < n_global; ++i )
+        // No ASSERT on rank 0 alone: the refusals below are collective.
+        EXPECT_EQ( g1.size(), std::size_t( 3 * n_global ) );
+        EXPECT_EQ( g2.size(), g1.size() );
+        const int n_cmp =
+            static_cast<int>( std::min( g1.size(), g2.size() ) / 3 );
+        for ( int i = 0; i < n_cmp; ++i )
         {
             double dg2 = 0.0, gg = 0.0;
             for ( int d = 0; d < 3; ++d )
@@ -2387,17 +2017,9 @@ TEST( MultiSolve, AdmissibleKeptRefresh )
                 gg += b * b;
             }
             const double rel = gg > 0.0 ? std::sqrt( dg2 / gg ) : std::sqrt( dg2 );
-            max_rel = std::max( max_rel, rel );
             if ( !serial )
                 EXPECT_LE( rel, 1e-12 ) << "particle " << i;
         }
-        std::printf( "[AdmissibleKeptRefresh] nprocs %d action %s reason %d "
-                     "checkA_mismatches %lld checkB_changed %lld "
-                     "g1_g2_max_rel %.3e\n",
-                     nprocs, action == Action::Migrate ? "Migrate" : "other",
-                     static_cast<int>( solver.last_maintenance().reason ),
-                     mismatches, changed, max_rel );
-        std::fflush( stdout );
     }
 
     // Refusals.
@@ -2427,43 +2049,18 @@ TEST( MultiSolve, P2POccupancyCompaction )
     using namespace MultiSolveTest;
     using DataTypes = Cabana::MemberTypes<double[3], double[1], int>;
     using AoSoA_t = Cabana::AoSoA<DataTypes, TEST_MEMSPACE>;
-    using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
     using Solver_t =
         Solver<TEST_MEMSPACE, TEST_EXECSPACE, double, P_ORDER, /*NComps=*/1>;
     using p2p_t = Solver_t::p2p_type;
 
-    int rank, nprocs;
+    int rank;
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
     constexpr int npp = 400;
 
-    AoSoA_ht h( "p2p_occ_h", npp );
-    {
-        auto hp = Cabana::slice<0>( h );
-        auto hq = Cabana::slice<1>( h );
-        auto hid = Cabana::slice<2>( h );
-        std::mt19937 gen( 4242 + 7919 * rank );
-        std::uniform_real_distribution<double> u( 0.2, 0.45 );
-        for ( int i = 0; i < npp; ++i )
-        {
-            for ( int d = 0; d < 3; ++d )
-                hp( i, d ) = u( gen );
-            hq( i, 0 ) = 1.0;
-            hid( i ) = rank * npp + i;
-        }
-    }
     AoSoA_t particles( "p2p_occ", npp );
-    Cabana::deep_copy( particles, h );
+    generate_unit_charges( particles, npp, rank, 4242, 0.2, 0.45 );
 
-    Canopy::FmmConfig cfg;
-    cfg.ncrit = 16;
-    cfg.max_depth = 8;
-    cfg.xmin_tol = cfg.xmax_tol = cfg.ymin_tol = cfg.ymax_tol =
-        cfg.zmin_tol = cfg.zmax_tol = 0.1;
-    cfg.replication_depth = 2;
-    cfg.softening = 0.0;
-    cfg.complete_octants = true;
-    Solver_t solver( MPI_COMM_WORLD, cfg );
+    Solver_t solver( MPI_COMM_WORLD, deep_complete_config() );
     solver.template setup<0, 1>( particles, npp );
     solver.template solve<0, 1>( particles, /*compute_gradient=*/true );
 
@@ -2481,18 +2078,7 @@ TEST( MultiSolve, P2POccupancyCompaction )
         p2p_t::gradient_view_type grad( "p2p_occ_grad", n );
         p2p.execute( positions, charges, pot, grad, true );
         Kokkos::fence();
-        auto pot_h =
-            Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), pot );
-        auto grad_h =
-            Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), grad );
-        std::vector<double> f( 4 * n );
-        for ( int i = 0; i < n; ++i )
-        {
-            f[4 * i] = pot_h( i, 0 );
-            for ( int d = 0; d < 3; ++d )
-                f[4 * i + 1 + d] = grad_h( i, 0, d );
-        }
-        return f;
+        return host_fields( pot, grad );
     };
 
     // (a) every cell occupied: the built lists.
@@ -2500,11 +2086,11 @@ TEST( MultiSolve, P2POccupancyCompaction )
     for ( auto& c : all_cells )
         c.global_count = 1;
     const auto f_all = run( all_cells );
-    long long e_all = p2p.active_neighbor_entry_count();
+    const long long e_all = p2p.active_neighbor_entry_count();
 
     // (b) the true occupancy.
     const auto f_occ = run( cells );
-    long long e_occ = p2p.active_neighbor_entry_count();
+    const long long e_occ = p2p.active_neighbor_entry_count();
 
     long long occ_mismatch = 0;
     for ( std::size_t i = 0; i < f_all.size(); ++i )
@@ -2575,18 +2161,6 @@ TEST( MultiSolve, P2POccupancyCompaction )
         EXPECT_THROW( fresh.set_cell_occupancy( cells ), std::logic_error );
     }
     p2p.set_cell_occupancy( cells );
-
-    long long sums[2] = { e_all, e_occ };
-    MPI_Allreduce( MPI_IN_PLACE, sums, 2, MPI_LONG_LONG, MPI_SUM,
-                   MPI_COMM_WORLD );
-    if ( rank == 0 )
-    {
-        std::printf( "[P2POccupancyCompaction] nprocs %d E_all %lld E_occ %lld "
-                     "f_occ_mismatch %lld bad_cell %d f_bad_max_rel %.3e\n",
-                     nprocs, sums[0], sums[1], occ_mismatch, bad_cell,
-                     bad_rel );
-        std::fflush( stdout );
-    }
 }
 
 //---------------------------------------------------------------------------//
@@ -2605,9 +2179,8 @@ TEST( MultiSolve, sortKeyTableCache )
     using Builder_t = TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE>;
     using Partitioner_t = TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE>;
 
-    int rank, nprocs;
+    int rank;
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
     constexpr int npp = 400;
 
     Canopy::FmmConfig cfg;
@@ -2627,23 +2200,9 @@ TEST( MultiSolve, sortKeyTableCache )
                           cfg.complete_octants );
     };
 
-    AoSoA_ht h( "sort_cache_h", npp );
-    {
-        auto hp = Cabana::slice<0>( h );
-        auto hq = Cabana::slice<1>( h );
-        auto hid = Cabana::slice<2>( h );
-        std::mt19937 gen( 5151 + 7919 * rank );
-        std::uniform_real_distribution<double> u( 0.2, 0.45 );
-        for ( int i = 0; i < npp; ++i )
-        {
-            for ( int d = 0; d < 3; ++d )
-                hp( i, d ) = u( gen );
-            hq( i, 0 ) = 1.0;
-            hid( i ) = rank * npp + i;
-        }
-    }
     AoSoA_t particles( "sort_cache", npp );
-    Cabana::deep_copy( particles, h );
+    MultiSolveTest::generate_unit_charges( particles, npp, rank, 5151, 0.2,
+                                           0.45 );
 
     Builder_t builder = make_builder();
     Partitioner_t part( MPI_COMM_WORLD, cfg.replication_depth );
@@ -2697,6 +2256,7 @@ TEST( MultiSolve, sortKeyTableCache )
     std::vector<MortonKey> keys_before;
     for ( const auto& c : builder.cells() )
         keys_before.push_back( c.key );
+    AoSoA_ht h( "sort_cache_h", npp );
     Cabana::deep_copy( h, particles );
     {
         auto hp = Cabana::slice<0>( h );
@@ -2729,15 +2289,6 @@ TEST( MultiSolve, sortKeyTableCache )
     EXPECT_EQ( builds1, 1 );
     EXPECT_EQ( builds2, 1 ) << "unchanged keys rebuilt the table";
     EXPECT_EQ( builds3, 2 ) << "changed keys did not rebuild the table";
-    if ( rank == 0 )
-    {
-        std::printf( "[sortKeyTableCache] nprocs %d builds after call 1/2/3 "
-                     "(unchanged, unchanged, keys changed) %d %d %d "
-                     "keys_changed %d mismatch %lld %lld %lld\n",
-                     nprocs, builds1, builds2, builds3, keys_changed, m1, m2,
-                     m3 );
-        std::fflush( stdout );
-    }
 }
 
 //---------------------------------------------------------------------------//
@@ -2759,9 +2310,8 @@ TEST( MultiSolve, sharedOccupancy )
     using Solver_t =
         Solver<TEST_MEMSPACE, TEST_EXECSPACE, double, P_ORDER, /*NComps=*/1>;
 
-    int rank, nprocs;
+    int rank;
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
     constexpr int npp = 400;
 
     bool bitwise = false;
@@ -2769,52 +2319,11 @@ TEST( MultiSolve, sharedOccupancy )
     bitwise = std::is_same<TEST_EXECSPACE, Kokkos::Serial>::value;
 #endif
 
-    AoSoA_ht h( "shared_occ_h", npp );
-    {
-        auto hp = Cabana::slice<0>( h );
-        auto hq = Cabana::slice<1>( h );
-        auto hid = Cabana::slice<2>( h );
-        std::mt19937 gen( 4242 + 7919 * rank );
-        std::uniform_real_distribution<double> u( 0.2, 0.45 );
-        for ( int i = 0; i < npp; ++i )
-        {
-            for ( int d = 0; d < 3; ++d )
-                hp( i, d ) = u( gen );
-            hq( i, 0 ) = 1.0;
-            hid( i ) = rank * npp + i;
-        }
-    }
     AoSoA_t particles( "shared_occ", npp );
-    Cabana::deep_copy( particles, h );
+    generate_unit_charges( particles, npp, rank, 4242, 0.2, 0.45 );
 
-    Canopy::FmmConfig cfg;
-    cfg.ncrit = 16;
-    cfg.max_depth = 8;
-    cfg.xmin_tol = cfg.xmax_tol = cfg.ymin_tol = cfg.ymax_tol =
-        cfg.zmin_tol = cfg.zmax_tol = 0.1;
-    cfg.replication_depth = 2;
-    cfg.softening = 0.0;
-    cfg.complete_octants = true;
-    Solver_t solver( MPI_COMM_WORLD, cfg );
+    Solver_t solver( MPI_COMM_WORLD, deep_complete_config() );
     solver.template setup<0, 1>( particles, npp );
-
-    auto to_vector = []( const Solver_t::potential_view_type& pot,
-                         const Solver_t::gradient_view_type& grad )
-    {
-        auto pot_h =
-            Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), pot );
-        auto grad_h =
-            Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), grad );
-        const int n = static_cast<int>( pot_h.extent( 0 ) );
-        std::vector<double> f( 4 * n );
-        for ( int i = 0; i < n; ++i )
-        {
-            f[4 * i] = pot_h( i, 0 );
-            for ( int d = 0; d < 3; ++d )
-                f[4 * i + 1 + d] = grad_h( i, 0, d );
-        }
-        return f;
-    };
 
     // Solve, then check both components hold the solver's generation.
     // Returns the solver's generation and the number of components (summed
@@ -2851,8 +2360,8 @@ TEST( MultiSolve, sharedOccupancy )
                     solver.comm_plan() );
         p2p.execute( positions, charges, pot, grad, true );
         Kokkos::fence();
-        const auto f_ref = to_vector( pot, grad );
-        const auto f = to_vector( solver.potential(), solver.gradient() );
+        const auto f_ref = host_fields( pot, grad );
+        const auto f = host_fields( solver.potential(), solver.gradient() );
         long long mismatch = f.size() == f_ref.size() ? 0 : 1;
         for ( std::size_t i = 0; i < f.size() && i < f_ref.size(); ++i )
             if ( f[i] != f_ref[i] )
@@ -2875,7 +2384,7 @@ TEST( MultiSolve, sharedOccupancy )
 
     // Reflect every eighth particle through the centre of the cloud. setup()
     // migrated the particles, so the local count can differ from npp.
-    h.resize( particles.size() );
+    AoSoA_ht h( "shared_occ_h", particles.size() );
     Cabana::deep_copy( h, particles );
     {
         auto hp = Cabana::slice<0>( h );
@@ -2918,19 +2427,6 @@ TEST( MultiSolve, sharedOccupancy )
         EXPECT_EQ( mm1, 0 );
         EXPECT_EQ( mm2, 0 );
         EXPECT_EQ( mm3, 0 );
-    }
-    if ( rank == 0 )
-    {
-        std::printf( "[sharedOccupancy] nprocs %d generation solve 1/2/3 "
-                     "(unchanged, unchanged, flipped) %llu %llu %llu "
-                     "components_on_other %lld %lld %lld flipped %d "
-                     "field_mismatch %lld %lld %lld (%s)\n",
-                     nprocs, static_cast<unsigned long long>( g1 ),
-                     static_cast<unsigned long long>( g2 ),
-                     static_cast<unsigned long long>( g3 ), other1, other2,
-                     other3, flipped, mm1, mm2, mm3,
-                     bitwise ? "compared" : "not compared on this backend" );
-        std::fflush( stdout );
     }
 }
 
@@ -3026,126 +2522,33 @@ inline void run_fmm_and_compare( int num_particles, double mac_theta,
 {
     using DataTypes = Cabana::MemberTypes<Scalar[3], Scalar[1]>;
     using AoSoA_t = Cabana::AoSoA<DataTypes, TEST_MEMSPACE>;
-    using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
     using Solver_t =
         Canopy::Solver<TEST_MEMSPACE, TEST_EXECSPACE, Scalar, P, 1>;
-    const MPI_Datatype mpi_scalar =
-        std::is_same<Scalar, float>::value ? MPI_FLOAT : MPI_DOUBLE;
 
-    int rank, nprocs;
+    int rank;
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
 
-    AoSoA_ht particles_h( "particles_h", num_particles );
-    {
-        auto hp = Cabana::slice<0>( particles_h );
-        auto hq = Cabana::slice<1>( particles_h );
-        std::mt19937 gen( 1234 + rank * 31 + P );
-        std::uniform_real_distribution<double> pos_dist( 0.05, 0.95 );
-        std::uniform_real_distribution<double> q_dist( -1.0, 1.0 );
-        for ( int i = 0; i < num_particles; i++ )
-        {
-            hp( i, 0 ) = pos_dist( gen );
-            hp( i, 1 ) = pos_dist( gen );
-            hp( i, 2 ) = pos_dist( gen );
-            hq( i, 0 ) = q_dist( gen );
-        }
-    }
     AoSoA_t particles( "particles", num_particles );
-    Cabana::deep_copy( particles, particles_h );
+    generate_signed_charges( particles, num_particles, 1234 + rank * 31 + P );
 
-    Canopy::FmmConfig cfg;
-    cfg.ncrit = ncrit;
-    cfg.max_depth = max_depth;
-    cfg.xmin_tol = cfg.xmax_tol = 0.1;
-    cfg.ymin_tol = cfg.ymax_tol = 0.1;
-    cfg.zmin_tol = cfg.zmax_tol = 0.1;
-    cfg.ncrit_tol = 0.1;
-    cfg.replication_depth = 2;
-    cfg.imbalance_tolerance = 0.05;
-    cfg.mac_theta = mac_theta;
-    cfg.softening = 0.0;
-    Solver_t solver( MPI_COMM_WORLD, cfg );
+    Solver_t solver( MPI_COMM_WORLD,
+                     standard_config( ncrit, max_depth, 0.1, mac_theta ) );
     solver.template setup<0, 1>( particles, num_particles );
     solver.template solve<0, 1>( particles, /*compute_gradient=*/true );
 
+    // Gather everything to rank 0 in rank order, promoted to double for the
+    // brute-force reference.
     const int n_local = solver.num_local_particles();
-    auto positions = Cabana::slice<0>( particles );
-    auto charges = Cabana::slice<1>( particles );
-    auto h_pos = Canopy::create_mirror_view_and_copy(
-        Kokkos::HostSpace(), positions, "h_pos" );
-    auto h_chg = Canopy::create_mirror_view_and_copy(
-        Kokkos::HostSpace(), charges, "h_chg" );
-    auto h_pot = Kokkos::create_mirror_view_and_copy(
-        Kokkos::HostSpace(), solver.potential() );
-    auto h_grad = Kokkos::create_mirror_view_and_copy(
-        Kokkos::HostSpace(), solver.gradient() );
-
-    // Gather everything to rank 0.
-    int total = 0;
-    MPI_Allreduce( &n_local, &total, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD );
-    std::vector<int> all_n( nprocs, 0 ), displs( nprocs, 0 );
-    std::vector<int> displs3( nprocs, 0 ), counts3( nprocs, 0 );
-    std::vector<int> displs1( nprocs, 0 ), counts1( nprocs, 0 );
-    MPI_Gather( &n_local, 1, MPI_INT, all_n.data(), 1, MPI_INT, 0,
-                MPI_COMM_WORLD );
-    if ( rank == 0 )
-    {
-        for ( int r = 0; r < nprocs; r++ )
-        {
-            counts3[r] = 3 * all_n[r];
-            counts1[r] = all_n[r];
-        }
-        for ( int r = 1; r < nprocs; r++ )
-        {
-            displs3[r] = displs3[r - 1] + counts3[r - 1];
-            displs1[r] = displs1[r - 1] + counts1[r - 1];
-        }
-    }
-    std::vector<Scalar> lpos( 3 * n_local ), lchg( n_local ),
-        lpot( n_local );
-    std::vector<Scalar> lgrad( 3 * n_local );
-    for ( int i = 0; i < n_local; i++ )
-    {
-        lpos[3 * i + 0] = h_pos( i, 0 );
-        lpos[3 * i + 1] = h_pos( i, 1 );
-        lpos[3 * i + 2] = h_pos( i, 2 );
-        lchg[i] = h_chg( i, 0 );
-        lpot[i] = h_pot( i, 0 );
-        lgrad[3 * i + 0] = h_grad( i, 0, 0 );
-        lgrad[3 * i + 1] = h_grad( i, 0, 1 );
-        lgrad[3 * i + 2] = h_grad( i, 0, 2 );
-    }
-    std::vector<Scalar> gpos_s, gchg_s, gpot_s, ggrad_s;
-    if ( rank == 0 )
-    {
-        gpos_s.resize( 3 * total );
-        gchg_s.resize( total );
-        gpot_s.resize( total );
-        ggrad_s.resize( 3 * total );
-    }
-    MPI_Gatherv( lpos.data(), 3 * n_local, mpi_scalar, gpos_s.data(),
-                 counts3.data(), displs3.data(), mpi_scalar, 0,
-                 MPI_COMM_WORLD );
-    MPI_Gatherv( lchg.data(), n_local, mpi_scalar, gchg_s.data(),
-                 counts1.data(), displs1.data(), mpi_scalar, 0,
-                 MPI_COMM_WORLD );
-    MPI_Gatherv( lpot.data(), n_local, mpi_scalar, gpot_s.data(),
-                 counts1.data(), displs1.data(), mpi_scalar, 0,
-                 MPI_COMM_WORLD );
-    MPI_Gatherv( lgrad.data(), 3 * n_local, mpi_scalar, ggrad_s.data(),
-                 counts3.data(), displs3.data(), mpi_scalar, 0,
-                 MPI_COMM_WORLD );
-
-    // Promote to double on rank 0 for the brute-force reference.
-    std::vector<double> gpos, gchg, gpot, ggrad;
-    if ( rank == 0 )
-    {
-        gpos.assign( gpos_s.begin(), gpos_s.end() );
-        gchg.assign( gchg_s.begin(), gchg_s.end() );
-        gpot.assign( gpot_s.begin(), gpot_s.end() );
-        ggrad.assign( ggrad_s.begin(), ggrad_s.end() );
-    }
+    const auto gpos_s = CanopyTest::gatherv_to_root(
+        CanopyTest::to_host_vector( Cabana::slice<0>( particles ), n_local ) );
+    const auto gchg_s = CanopyTest::gatherv_to_root(
+        CanopyTest::to_host_vector( Cabana::slice<1>( particles ), n_local ) );
+    const std::vector<double> gpos( gpos_s.begin(), gpos_s.end() );
+    const std::vector<double> gchg( gchg_s.begin(), gchg_s.end() );
+    // Potential, then the gradient, per particle.
+    const auto gfield = CanopyTest::gatherv_to_root(
+        host_fields( solver.potential(), solver.gradient() ) );
+    const int total = static_cast<int>( gchg.size() );
 
     max_pot_rel = 0.0;
     max_grad_rel = 0.0;
@@ -3170,16 +2573,17 @@ inline void run_fmm_and_compare( int num_particles, double mac_theta,
                 gz -= gchg[j] * dz * inv_r3;
             }
             const double pref = std::abs( phi );
-            const double perr = std::abs( gpot[i] - phi );
+            const double perr = std::abs( gfield[4 * i] - phi );
             const double prel = ( pref > 1e-12 ) ? perr / pref : perr;
             if ( prel > max_pot_rel )
                 max_pot_rel = prel;
             const double gmag =
                 std::sqrt( gx * gx + gy * gy + gz * gz );
-            const double gerr = std::sqrt(
-                ( ggrad[3 * i + 0] - gx ) * ( ggrad[3 * i + 0] - gx ) +
-                ( ggrad[3 * i + 1] - gy ) * ( ggrad[3 * i + 1] - gy ) +
-                ( ggrad[3 * i + 2] - gz ) * ( ggrad[3 * i + 2] - gz ) );
+            const double* g = &gfield[4 * i + 1];
+            const double gerr =
+                std::sqrt( ( g[0] - gx ) * ( g[0] - gx ) +
+                           ( g[1] - gy ) * ( g[1] - gy ) +
+                           ( g[2] - gz ) * ( g[2] - gz ) );
             const double grel = ( gmag > 1e-12 ) ? gerr / gmag : gerr;
             if ( grel > max_grad_rel )
                 max_grad_rel = grel;
@@ -3192,50 +2596,13 @@ inline void run_fmm_and_compare( int num_particles, double mac_theta,
 } // namespace MultiSolveTest
 
 //---------------------------------------------------------------------------//
-// SolveFusedM2L.matchesPriorReference: at P=6 the FMM result must match
-// the brute-force N^2 reference within the same accuracy band the prior
-// pack/GEMM pipeline produced. We use a smaller N than the profiling
-// case so the O(N^2) reference is fast in CI; the fused-kernel code
-// path is the same regardless of N.
-//---------------------------------------------------------------------------//
-TEST( SolveFusedM2L, matchesPriorReference )
-{
-    double pot_err = 0.0, grad_err = 0.0;
-    MultiSolveTest::run_fmm_and_compare<6>( /*num_particles=*/400,
-                                            /*mac_theta=*/0.5,
-                                            /*ncrit=*/16, /*max_depth=*/6,
-                                            pot_err, grad_err );
-    // Bounds. pot_err is per-particle relative with mixed-sign charges, so
-    // |phi| -> 0 inflates it: measured 8.93e-4 to 4.32e-2 over np 1-6 (worst
-    // np 5), which is cancellation, not the far field. Its 5.0e-2 bound is
-    // left as it is -- measured x 2 would loosen it. grad_err is stable:
-    // identical over three runs on each backend (SERIAL np 1-6, HIP np 1-4;
-    // flux jobs f3cajPhDd7dZ, f3cajPqbu44f), worst 2.847e-4 at np 3, under
-    // the floor theta^(P+1) = 0.5^7 = 7.8e-3. Its bound is that worst x 2.
-    int rank, nprocs;
-    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
-    if ( rank == 0 )
-    {
-        // UNCONDITIONAL, same reason as [multisolve-dev] above: the bounds
-        // below are measured, so the figures must be readable on a pass.
-        // pot_err, grad_err: dimensionless relative deviations, >= 0, each
-        // the max over particles of |fmm - brute| / |brute| in potential and
-        // in gradient magnitude. Broadcast from rank 0 by the harness.
-        std::printf( "[fusedm2l-dev] case matchesPriorReference nprocs %d "
-                     "pot_err %.17g grad_err %.17g\n",
-                     nprocs, pot_err, grad_err );
-        std::fflush( stdout );
-    }
-    EXPECT_LT( pot_err, 5.0e-2 );
-    EXPECT_LT( grad_err, 5.7e-4 );
-}
-
-//---------------------------------------------------------------------------//
 // SolveFusedM2L.sweepConvergence: error must drop monotonically as P
 // grows from 4 to 6 to 8. A P-dependent bug in the fused kernel (e.g.
 // off-by-one in the conjugate-symmetry expansion) would surface here as
-// a non-monotone trend.
+// a non-monotone trend. The P=6 run must also match the brute-force N^2
+// reference within the same accuracy band the prior pack/GEMM pipeline
+// produced; N is smaller than the profiling case so the O(N^2) reference
+// is fast in CI, and the fused-kernel code path is the same regardless of N.
 //---------------------------------------------------------------------------//
 TEST( SolveFusedM2L, sweepConvergence )
 {
@@ -3249,10 +2616,33 @@ TEST( SolveFusedM2L, sweepConvergence )
     MultiSolveTest::run_fmm_and_compare<8>( 400, 0.5, 16, 6, e_p8_pot,
                                             e_p8_grad );
 
-    int rank;
+    // P=6 bounds. e_p6_pot is per-particle relative with mixed-sign charges,
+    // so |phi| -> 0 inflates it: measured 8.93e-4 to 4.32e-2 over np 1-6
+    // (worst np 5), which is cancellation, not the far field. Its 5.0e-2
+    // bound is left as it is -- measured x 2 would loosen it. e_p6_grad is
+    // stable: identical over three runs on each backend (SERIAL np 1-6, HIP
+    // np 1-4; flux jobs f3cajPhDd7dZ, f3cajPqbu44f), worst 2.847e-4 at np 3,
+    // under the floor theta^(P+1) = 0.5^7 = 7.8e-3. Its bound is that worst
+    // x 2.
+    EXPECT_LT( e_p6_pot, 5.0e-2 );
+    EXPECT_LT( e_p6_grad, 5.7e-4 );
+
+    int rank, nprocs;
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
     if ( rank == 0 )
     {
+        // UNCONDITIONAL, same reason as [multisolve-dev] above: the P=6
+        // bounds are measured, so the figures must be readable on a pass.
+        // pot_err, grad_err: dimensionless relative deviations, >= 0, each
+        // the max over particles of |fmm - brute| / |brute| in potential and
+        // in gradient magnitude. The case label names the P=6 reference
+        // check, so the line matches logs compare_tagged_lines.py compares.
+        std::printf( "[fusedm2l-dev] case matchesPriorReference nprocs %d "
+                     "pot_err %.17g grad_err %.17g\n",
+                     nprocs, e_p6_pot, e_p6_grad );
+        std::fflush( stdout );
+
         // Compare endpoints (P=8 vs P=4) rather than every consecutive
         // pair — at moderate N the per-step trend can be jittery near
         // the FMM's accuracy floor, but the four-order improvement from
@@ -3288,7 +2678,6 @@ TEST( SolveFusedM2L, multipleSolvesIdempotent )
     using namespace MultiSolveTest;
     using DataTypes = Cabana::MemberTypes<double[3], double[1]>;
     using AoSoA_t = Cabana::AoSoA<DataTypes, TEST_MEMSPACE>;
-    using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
     using Solver_t =
         Canopy::Solver<TEST_MEMSPACE, TEST_EXECSPACE, double, 6, 1>;
 
@@ -3296,82 +2685,41 @@ TEST( SolveFusedM2L, multipleSolvesIdempotent )
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
 
     const int N = 300;
-    AoSoA_ht particles_h( "particles_h", N );
-    {
-        auto hp = Cabana::slice<0>( particles_h );
-        auto hq = Cabana::slice<1>( particles_h );
-        std::mt19937 gen( 99 + rank );
-        std::uniform_real_distribution<double> pos_dist( 0.05, 0.95 );
-        std::uniform_real_distribution<double> q_dist( -1.0, 1.0 );
-        for ( int i = 0; i < N; i++ )
-        {
-            hp( i, 0 ) = pos_dist( gen );
-            hp( i, 1 ) = pos_dist( gen );
-            hp( i, 2 ) = pos_dist( gen );
-            hq( i, 0 ) = q_dist( gen );
-        }
-    }
     AoSoA_t particles( "particles", N );
-    Cabana::deep_copy( particles, particles_h );
+    generate_signed_charges( particles, N, 99 + rank );
 
-    Canopy::FmmConfig cfg;
-    cfg.ncrit = 16;
-    cfg.max_depth = 6;
-    cfg.xmin_tol = cfg.xmax_tol = 0.1;
-    cfg.ymin_tol = cfg.ymax_tol = 0.1;
-    cfg.zmin_tol = cfg.zmax_tol = 0.1;
-    cfg.ncrit_tol = 0.1;
-    cfg.replication_depth = 2;
-    cfg.imbalance_tolerance = 0.05;
-    cfg.mac_theta = 0.5;
-    cfg.softening = 0.0;
-    Solver_t solver( MPI_COMM_WORLD, cfg );
+    Solver_t solver( MPI_COMM_WORLD, standard_config( 16, 6, 0.1, 0.5 ) );
     solver.template setup<0, 1>( particles, N );
 
-    auto snapshot = [&]( std::vector<double>& pot,
-                         std::vector<double>& grad ) {
-        const int n_local = solver.num_local_particles();
-        auto h_pot = Kokkos::create_mirror_view_and_copy(
-            Kokkos::HostSpace(), solver.potential() );
-        auto h_grad = Kokkos::create_mirror_view_and_copy(
-            Kokkos::HostSpace(), solver.gradient() );
-        pot.resize( n_local );
-        grad.resize( 3 * n_local );
-        for ( int i = 0; i < n_local; i++ )
-        {
-            pot[i] = h_pot( i, 0 );
-            grad[3 * i + 0] = h_grad( i, 0, 0 );
-            grad[3 * i + 1] = h_grad( i, 0, 1 );
-            grad[3 * i + 2] = h_grad( i, 0, 2 );
-        }
+    // Potential, then the gradient, per local particle.
+    auto snapshot = [&]()
+    {
+        solver.template solve<0, 1>( particles, /*compute_gradient=*/true );
+        return host_fields( solver.potential(), solver.gradient() );
     };
+    const auto f1 = snapshot();
+    const auto f2 = snapshot();
+    const auto f3 = snapshot();
 
-    std::vector<double> pot1, grad1, pot2, grad2, pot3, grad3;
-    solver.template solve<0, 1>( particles, /*compute_gradient=*/true );
-    snapshot( pot1, grad1 );
-    solver.template solve<0, 1>( particles, true );
-    snapshot( pot2, grad2 );
-    solver.template solve<0, 1>( particles, true );
-    snapshot( pot3, grad3 );
-
-    ASSERT_EQ( pot1.size(), pot2.size() );
-    ASSERT_EQ( pot1.size(), pot3.size() );
+    ASSERT_EQ( f1.size(), f2.size() );
+    ASSERT_EQ( f1.size(), f3.size() );
 
     // Field-scale drift of solves 2 and 3 against solve 1, the field_scales
     // rule of tstLaplaceSolve.hpp: max_i |x_k - x_1| / max_i |x_1| over all
     // ranks, dimensionless, with |.| the magnitude of the potential or of
-    // the gradient vector.
+    // the gradient vector: components [first, first + dim) of each
+    // 4-entry row.
     auto drift = [&]( const std::vector<double>& a,
-                      const std::vector<double>& b, int dim ) {
+                      const std::vector<double>& b, int first, int dim ) {
         double num = 0.0, scale = 0.0;
-        for ( size_t i = 0; i < a.size() / dim; i++ )
+        for ( size_t i = 0; i < a.size() / 4; i++ )
         {
             double d2 = 0.0, m2 = 0.0;
-            for ( int c = 0; c < dim; c++ )
+            for ( int c = first; c < first + dim; c++ )
             {
-                const double d = b[dim * i + c] - a[dim * i + c];
+                const double d = b[4 * i + c] - a[4 * i + c];
                 d2 += d * d;
-                m2 += a[dim * i + c] * a[dim * i + c];
+                m2 += a[4 * i + c] * a[4 * i + c];
             }
             num = std::max( num, std::sqrt( d2 ) );
             scale = std::max( scale, std::sqrt( m2 ) );
@@ -3381,9 +2729,9 @@ TEST( SolveFusedM2L, multipleSolvesIdempotent )
         return ( gmax[1] > 0.0 ) ? gmax[0] / gmax[1] : gmax[0];
     };
     const double pot_drift =
-        std::max( drift( pot1, pot2, 1 ), drift( pot1, pot3, 1 ) );
+        std::max( drift( f1, f2, 0, 1 ), drift( f1, f3, 0, 1 ) );
     const double grad_drift =
-        std::max( drift( grad1, grad2, 3 ), drift( grad1, grad3, 3 ) );
+        std::max( drift( f1, f2, 1, 3 ), drift( f1, f3, 1, 3 ) );
 
     int nprocs;
     MPI_Comm_size( MPI_COMM_WORLD, &nprocs );

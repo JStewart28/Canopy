@@ -25,16 +25,13 @@
 #                      sentinel, asserted explicitly, and the identity is not
 #                      evaluated.
 #
-# The new case is m2lFallbackReasonBreakdown. It reuses
-# testM2LOpCountCapConstrained's configuration -- a count cap of
+# The breakdown is checked in m2lOpCountCapConstrained, whose configuration --
+# a count cap of
 # LS_COUNT_CAP_KEYS columns against the default 2 GB byte budget -- which
 # already realizes exactly that many columns with non-zero fallback at every
 # rank count, so the COUNT CAP reason is driven and the identity has a
 # non-trivial right-hand side. The two ungated preconditions (eff_cap and
 # fallback > 0) are checked in both trees.
-#
-# The suite is now NINE gtest cases per rank count; the six ctest "tests" are
-# the six rank counts.
 #
 # One job, two ctest invocations. CTest launches each test through
 # MPIEXEC_EXECUTABLE (`flux run --ntasks N --nodes=1 --exclusive
@@ -81,7 +78,7 @@ echo "=================="
 
 rc_total=0
 
-# -V so the per-rank "[laplace-solve] ... m2l_fallback_reasons" lines reach
+# -V so the per-rank "[laplace-solve] ... m2l_count_cap_constrained" lines reach
 # this log even when every rank count passes: they carry the three counters,
 # the fallback total they must sum to, and breakdown_available, which are the
 # exit criterion's evidence.
@@ -98,7 +95,7 @@ done
 
 echo ""
 echo "=== combined rc = ${rc_total} ==="
-echo "Read, per tree, the 21 (nprocs, rank) m2l_fallback_reasons lines:"
+echo "Read, per tree, the 21 (nprocs, rank) m2l_count_cap_constrained lines:"
 echo "  ON  tree: fb_range_guard + fb_count_cap == fallback at every pair,"
 echo "            fb_dropped=0, fb_count_cap>0, breakdown_available=1."
 echo "  OFF tree: fb_range_guard=fb_count_cap=fb_dropped=-1 and NOT 0, with"

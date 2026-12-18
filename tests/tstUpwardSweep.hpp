@@ -16,6 +16,8 @@
 #include "Canopy_TreePartitioner.hpp"
 #include "Canopy_UpwardSweep.hpp"
 
+#include "CanopyTest_Common.hpp"
+
 #include <Cabana_Core.hpp>
 #include <Kokkos_Core.hpp>
 
@@ -25,7 +27,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <iostream>
 #include <random>
 #include <type_traits>
 #include <vector>
@@ -62,29 +63,53 @@ using DataTypes =
 using AoSoA_t = Cabana::AoSoA<DataTypes, TEST_MEMSPACE>;
 using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
 
-// Generate particles with random positions in [0, 1)^3 and charges in [-1, 1].
+// Positions in [0, 1)^3 and charges in [-1, 1), seeded 42 + rank.
 void generate_test_particles( AoSoA_t& particles, int num_particles, int rank )
 {
-    AoSoA_ht particles_h( "particles_h", num_particles );
-    auto h_pos = Cabana::slice<Position>( particles_h );
-    auto h_q = Cabana::slice<Charge>( particles_h );
+    CanopyTest::generate_uniform_charged<Position, Charge, 1>(
+        particles, num_particles, 42 + rank, -1.0, 1.0 );
+}
 
-    std::mt19937 gen( 42 + rank );
-    std::uniform_real_distribution<double> pos_dist( 0.0, 1.0 );
-    std::uniform_real_distribution<double> q_dist( -1.0, 1.0 );
+// Builds the tree, partitions and migrates `particles`, rebuilds the tree on
+// the migrated particles, then builds the communication plan and sets up the
+// sweep.
+struct Pipeline
+{
+    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder;
+    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner;
+    CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan;
+    UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> sweep;
+    AoSoA_t& particles;
+    int num_local;
 
-    for ( int i = 0; i < num_particles; i++ )
+    Pipeline( AoSoA_t& particles_in, int num_particles_per_rank, int ncrit,
+              int max_depth, double tolerance, int replication_depth )
+        : builder( MPI_COMM_WORLD, ncrit, max_depth,
+                   std::array<double, 6>{ tolerance, tolerance, tolerance,
+                                          tolerance, tolerance, tolerance },
+                   tolerance )
+        , partitioner( MPI_COMM_WORLD, replication_depth )
+        , comm_plan( MPI_COMM_WORLD )
+        , sweep( MPI_COMM_WORLD )
+        , particles( particles_in )
     {
-        h_pos( i, 0 ) = pos_dist( gen );
-        h_pos( i, 1 ) = pos_dist( gen );
-        h_pos( i, 2 ) = pos_dist( gen );
-        // Component 0 is the only component for a single Laplace solve.
-        h_q( i, 0 ) = q_dist( gen );
+        builder.build( Cabana::slice<Position>( particles ),
+                       num_particles_per_rank );
+        partitioner.partition( builder, particles, num_particles_per_rank );
+        num_local = partitioner.num_local_particles();
+        builder.build( Cabana::slice<Position>( particles ), num_local );
+        comm_plan.build( builder.cells(), partitioner.cell_owner_map(),
+                         replication_depth );
+        sweep.setup( builder.cells(), partitioner.cell_owner_map(),
+                     builder.particle_keys(), num_local );
     }
 
-    particles.resize( num_particles );
-    Cabana::deep_copy( particles, particles_h );
-}
+    void execute()
+    {
+        sweep.execute( Cabana::slice<Charge>( particles ),
+                       Cabana::slice<Position>( particles ), comm_plan );
+    }
+};
 
 // Half-width of the ROOT_KEY cell in cells, or -1 if it is absent.
 double root_half_width( const std::vector<CellInfo>& cells )
@@ -139,214 +164,6 @@ void direct_p2m_to_center( const AoSoA_ht& particles_h, int num_particles,
 }
 
 } // namespace UpwardSweepTest
-
-//---------------------------------------------------------------------------//
-/**
- * Verify that the FMM root multipole produced by the full upward sweep
- * matches the reference multipole computed by direct P2M from all particles
- * directly to the root center. Both are scale-normalized,
- * M_{n,m} / w_root^{n+1}, with w_root the root cell's half-width.
- *
- * This equality is exact (up to floating-point round-off) for any tree
- * depth, any ncrit, and any particle distribution, because M2M is an exact
- * translation of the multipole expansion. The test is only meaningful with
- * one MPI rank (where each rank has the complete particle set) and is
- * silently skipped otherwise.
- *
- * Checks:
- *   1. The root cell is present in the sweep (cell_index() >= 0).
- *   2. Max relative error between FMM and direct P2M over all coefficients
- *      is below 1e-10.
- */
-void testRootMultipoleMatchesDirectP2M( int num_particles_per_rank, int ncrit,
-                                        int max_depth, double tolerance,
-                                        int replication_depth )
-{
-    using namespace UpwardSweepTest;
-
-    int rank, nprocs;
-    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
-
-    if ( nprocs != 1 )
-        return;
-
-    AoSoA_t particles( "particles", num_particles_per_rank );
-    generate_test_particles( particles, num_particles_per_rank, rank );
-
-    auto positions = Cabana::slice<Position>( particles );
-    auto charges = Cabana::slice<Charge>( particles );
-
-    // Phase 1: Build tree
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
-        MPI_COMM_WORLD, ncrit, max_depth, std::array<double, 6>{tolerance, tolerance, tolerance, tolerance, tolerance, tolerance}, tolerance );
-    builder.build( positions, num_particles_per_rank );
-
-    // Phase 2: Partition
-    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
-        MPI_COMM_WORLD, replication_depth );
-    partitioner.partition( builder, particles, num_particles_per_rank );
-    int num_local = partitioner.num_local_particles();
-
-    // Reslice after migration and rebuild tree on redistributed particles
-    positions = Cabana::slice<Position>( particles );
-    charges = Cabana::slice<Charge>( particles );
-    builder.build( positions, num_local );
-
-    // Phase 3: Build communication plan
-    CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
-        MPI_COMM_WORLD );
-    comm_plan.build( builder.cells(),
-                     partitioner.cell_owner_map(), replication_depth );
-
-    // Phase 4: Setup and execute upward sweep
-    UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> sweep( MPI_COMM_WORLD );
-    sweep.setup( builder.cells(), partitioner.cell_owner_map(),
-                 builder.particle_keys(), num_local );
-    sweep.execute( charges, positions, comm_plan );
-
-    // Phase 5: Compute reference via direct P2M to root center
-    const BoundingBox& box = builder.root_box();
-    const double cx = 0.5 * ( box.min[0] + box.max[0] );
-    const double cy = 0.5 * ( box.min[1] + box.max[1] );
-    const double cz = 0.5 * ( box.min[2] + box.max[2] );
-
-    AoSoA_ht particles_h( "particles_h", num_local );
-    Cabana::deep_copy( particles_h, particles );
-
-    const double w_root = root_half_width( builder.cells() );
-    ASSERT_GT( w_root, 0.0 ) << "Root cell not found in builder.cells()";
-
-    std::vector<Kokkos::complex<double>> M_ref;
-    direct_p2m_to_center( particles_h, num_local, cx, cy, cz, w_root, M_ref );
-
-    // Phase 6: Compare coefficient by coefficient.
-    // Multipoles are stored as (cell_idx, coeff_idx, comp_idx); use comp 0.
-    int root_idx = sweep.cell_index( ROOT_KEY );
-    ASSERT_GE( root_idx, 0 ) << "Root cell not found in sweep index";
-
-    auto h_M = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                    sweep.multipoles() );
-
-    double max_rel_err = 0.0;
-    for ( int idx = 0; idx < Kernel::num_coeffs_per_cell; idx++ )
-    {
-        auto fmm = h_M( root_idx, idx, 0 );
-        auto ref = M_ref[idx];
-        auto diff = fmm - ref;
-
-        const double abs_err =
-            std::sqrt( diff.real() * diff.real() + diff.imag() * diff.imag() );
-        const double ref_mag =
-            std::sqrt( ref.real() * ref.real() + ref.imag() * ref.imag() );
-        const double rel_err =
-            ( ref_mag > 1e-14 ) ? abs_err / ref_mag : abs_err;
-
-        if ( rel_err > max_rel_err )
-            max_rel_err = rel_err;
-    }
-
-    std::cout << "[root-multipole] np=1 max_rel_err=" << max_rel_err
-              << " w_root=" << w_root << std::endl;
-    EXPECT_LT( max_rel_err, 1.0e-10 )
-        << "FMM root multipole deviates from direct P2M; "
-           "max relative error = "
-        << max_rel_err;
-}
-
-//---------------------------------------------------------------------------//
-/**
- * Verify that the root multipole is non-zero after a sweep over a particle
- * distribution with strictly positive charges.
- *
- * If the sweep incorrectly leaves coefficients zeroed or fails to accumulate
- * contributions from leaf cells upward, the root will be all-zeros even for
- * a non-trivial source distribution. Using positive-only charges ensures the
- * monopole moment (and therefore at least one coefficient) is non-zero,
- * ruling out a false pass due to accidental charge cancellation.
- *
- * Checks:
- *   1. The root cell is present in the sweep (cell_index() >= 0).
- *   2. At least one root multipole coefficient has magnitude > 0.
- */
-void testMultipolesNonzeroAfterSweep( int num_particles_per_rank, int ncrit,
-                                      int max_depth, double tolerance,
-                                      int replication_depth )
-{
-    using namespace UpwardSweepTest;
-
-    int rank;
-    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-
-    // Build particles with strictly positive charges so the monopole
-    // moment is guaranteed non-zero after an MPI_Allreduce across ranks.
-    AoSoA_ht particles_h( "particles_h", num_particles_per_rank );
-    {
-        auto h_pos = Cabana::slice<Position>( particles_h );
-        auto h_q = Cabana::slice<Charge>( particles_h );
-
-        std::mt19937 gen( 99 + rank );
-        std::uniform_real_distribution<double> pos_dist( 0.0, 1.0 );
-        std::uniform_real_distribution<double> q_dist( 0.1, 1.0 );
-
-        for ( int i = 0; i < num_particles_per_rank; i++ )
-        {
-            h_pos( i, 0 ) = pos_dist( gen );
-            h_pos( i, 1 ) = pos_dist( gen );
-            h_pos( i, 2 ) = pos_dist( gen );
-            h_q( i, 0 ) = q_dist( gen );
-        }
-    }
-
-    AoSoA_t particles( "particles", num_particles_per_rank );
-    Cabana::deep_copy( particles, particles_h );
-
-    auto positions = Cabana::slice<Position>( particles );
-    auto charges = Cabana::slice<Charge>( particles );
-
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
-        MPI_COMM_WORLD, ncrit, max_depth, std::array<double, 6>{tolerance, tolerance, tolerance, tolerance, tolerance, tolerance}, tolerance );
-    builder.build( positions, num_particles_per_rank );
-
-    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
-        MPI_COMM_WORLD, replication_depth );
-    partitioner.partition( builder, particles, num_particles_per_rank );
-    int num_local = partitioner.num_local_particles();
-
-    positions = Cabana::slice<Position>( particles );
-    charges = Cabana::slice<Charge>( particles );
-    builder.build( positions, num_local );
-
-    CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
-        MPI_COMM_WORLD );
-    comm_plan.build( builder.cells(),
-                     partitioner.cell_owner_map(), replication_depth );
-
-    UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> sweep( MPI_COMM_WORLD );
-    sweep.setup( builder.cells(), partitioner.cell_owner_map(),
-                 builder.particle_keys(), num_local );
-    sweep.execute( charges, positions, comm_plan );
-
-    int root_idx = sweep.cell_index( ROOT_KEY );
-    ASSERT_GE( root_idx, 0 ) << "Root cell not found in sweep index";
-
-    auto h_M = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                    sweep.multipoles() );
-
-    double max_abs = 0.0;
-    for ( int idx = 0; idx < Kernel::num_coeffs_per_cell; idx++ )
-    {
-        const auto c = h_M( root_idx, idx, 0 );
-        const double m = std::sqrt( c.real() * c.real() + c.imag() * c.imag() );
-        if ( m > max_abs )
-            max_abs = m;
-    }
-
-    EXPECT_GT( max_abs, 0.0 )
-        << "All root multipole coefficients are zero after sweep "
-           "with non-zero charges";
-}
-
 //---------------------------------------------------------------------------//
 /**
  * Verify that calling execute() a second time on the same sweep object and
@@ -370,48 +187,25 @@ void testIdempotentExecution( int num_particles_per_rank, int ncrit,
 {
     using namespace UpwardSweepTest;
 
-    int rank, nprocs;
+    int rank;
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
 
     AoSoA_t particles( "particles", num_particles_per_rank );
     generate_test_particles( particles, num_particles_per_rank, rank );
-
-    auto positions = Cabana::slice<Position>( particles );
-    auto charges = Cabana::slice<Charge>( particles );
-
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
-        MPI_COMM_WORLD, ncrit, max_depth, std::array<double, 6>{tolerance, tolerance, tolerance, tolerance, tolerance, tolerance}, tolerance );
-    builder.build( positions, num_particles_per_rank );
-
-    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
-        MPI_COMM_WORLD, replication_depth );
-    partitioner.partition( builder, particles, num_particles_per_rank );
-    int num_local = partitioner.num_local_particles();
-
-    positions = Cabana::slice<Position>( particles );
-    charges = Cabana::slice<Charge>( particles );
-    builder.build( positions, num_local );
-
-    CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
-        MPI_COMM_WORLD );
-    comm_plan.build( builder.cells(),
-                     partitioner.cell_owner_map(), replication_depth );
-
-    UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> sweep( MPI_COMM_WORLD );
-    sweep.setup( builder.cells(), partitioner.cell_owner_map(),
-                 builder.particle_keys(), num_local );
+    Pipeline pipe( particles, num_particles_per_rank, ncrit, max_depth,
+                   tolerance, replication_depth );
+    auto& sweep = pipe.sweep;
 
     // First execute — snapshot the multipoles. create_mirror always
     // allocates; create_mirror_view would alias sweep.multipoles() on a host
     // memory space, and the comparison would be against itself.
-    sweep.execute( charges, positions, comm_plan );
+    pipe.execute();
     auto h_M_first =
         Kokkos::create_mirror( Kokkos::HostSpace(), sweep.multipoles() );
     Kokkos::deep_copy( h_M_first, sweep.multipoles() );
 
     // Second execute — must reproduce the first
-    sweep.execute( charges, positions, comm_plan );
+    pipe.execute();
     auto h_M_second = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
                                                            sweep.multipoles() );
 
@@ -446,11 +240,6 @@ void testIdempotentExecution( int num_particles_per_rank, int ncrit,
     MPI_Bcast( loc, 3, MPI_INT, global_diff.rank, MPI_COMM_WORLD );
 
     const double rel = global_diff.value / global_mag;
-    if ( rank == 0 )
-        std::cout << "[idempotent] np=" << nprocs << " rel_diff=" << rel
-                  << " max_abs_diff=" << global_diff.value
-                  << " max_mag=" << global_mag << std::endl;
-
     const bool exact = std::is_same_v<TEST_EXECSPACE, Kokkos::Serial>;
     EXPECT_TRUE( exact ? rel == 0.0 : rel < LS_IDEMPOTENT_TOL )
         << "execute() is not idempotent on " << TEST_EXECSPACE::name()
@@ -484,54 +273,24 @@ void testZeroChargesGiveZeroMultipoles( int num_particles_per_rank, int ncrit,
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
 
     // Random positions but all charges set to zero
-    AoSoA_ht particles_h( "particles_h", num_particles_per_rank );
-    {
-        auto h_pos = Cabana::slice<Position>( particles_h );
-        auto h_q = Cabana::slice<Charge>( particles_h );
-
-        std::mt19937 gen( 42 + rank );
-        std::uniform_real_distribution<double> pos_dist( 0.0, 1.0 );
-
-        for ( int i = 0; i < num_particles_per_rank; i++ )
-        {
-            h_pos( i, 0 ) = pos_dist( gen );
-            h_pos( i, 1 ) = pos_dist( gen );
-            h_pos( i, 2 ) = pos_dist( gen );
-            h_q( i, 0 ) = 0.0;
-        }
-    }
-
+    std::mt19937 gen( 42 + rank );
+    std::uniform_real_distribution<double> pos_dist( 0.0, 1.0 );
     AoSoA_t particles( "particles", num_particles_per_rank );
-    Cabana::deep_copy( particles, particles_h );
+    CanopyTest::fill_particles( particles, num_particles_per_rank,
+                                [&]( auto& h, int i )
+                                {
+                                    auto h_pos = Cabana::slice<Position>( h );
+                                    for ( int d = 0; d < 3; ++d )
+                                        h_pos( i, d ) = pos_dist( gen );
+                                    Cabana::slice<Charge>( h )( i, 0 ) = 0.0;
+                                } );
 
-    auto positions = Cabana::slice<Position>( particles );
-    auto charges = Cabana::slice<Charge>( particles );
-
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
-        MPI_COMM_WORLD, ncrit, max_depth, std::array<double, 6>{tolerance, tolerance, tolerance, tolerance, tolerance, tolerance}, tolerance );
-    builder.build( positions, num_particles_per_rank );
-
-    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
-        MPI_COMM_WORLD, replication_depth );
-    partitioner.partition( builder, particles, num_particles_per_rank );
-    int num_local = partitioner.num_local_particles();
-
-    positions = Cabana::slice<Position>( particles );
-    charges = Cabana::slice<Charge>( particles );
-    builder.build( positions, num_local );
-
-    CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
-        MPI_COMM_WORLD );
-    comm_plan.build( builder.cells(),
-                     partitioner.cell_owner_map(), replication_depth );
-
-    UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> sweep( MPI_COMM_WORLD );
-    sweep.setup( builder.cells(), partitioner.cell_owner_map(),
-                 builder.particle_keys(), num_local );
-    sweep.execute( charges, positions, comm_plan );
+    Pipeline pipe( particles, num_particles_per_rank, ncrit, max_depth,
+                   tolerance, replication_depth );
+    pipe.execute();
 
     auto h_M = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                    sweep.multipoles() );
+                                                    pipe.sweep.multipoles() );
 
     const int num_cells = static_cast<int>( h_M.extent( 0 ) );
     for ( int c = 0; c < num_cells; c++ )
@@ -550,28 +309,24 @@ void testZeroChargesGiveZeroMultipoles( int num_particles_per_rank, int ncrit,
 
 //---------------------------------------------------------------------------//
 /**
- * Verify that the FMM root multipole matches a globally-gathered direct P2M
- * reference when running on multiple MPI ranks.
+ * Verify that the FMM root multipole produced by the full upward sweep
+ * matches the reference multipole computed by direct P2M from every
+ * particle on every rank to the root center. Both are scale-normalized,
+ * M_{n,m} / w_root^{n+1}, with w_root the root cell's half-width.
  *
- * After partitioning, each rank owns only a subset of the global particle
- * set. The upward sweep exchanges multipole data between ranks at layer
- * boundaries and allreduces shared cells (depth <= replication_depth),
- * so the root multipole — which is always a shared cell — must equal the
- * expansion computed by applying P2M to every particle in the simulation
- * directly to the root center.
- *
- * To form the global reference, each rank copies its local post-migration
- * particles to host and packs them into a flat buffer. MPI_Gatherv collects
- * all positions and charges onto rank 0, which then computes the reference
- * direct P2M and compares it to the FMM root multipole. Ranks other than
- * rank 0 participate in the gather but skip the comparison. The test is
- * silently skipped on a single rank (testRootMultipoleMatchesDirectP2M
- * covers that case).
+ * The equality is exact up to round-off for any tree depth, ncrit and
+ * particle distribution, because M2M is an exact translation of the
+ * multipole expansion. On several ranks each rank owns a subset of the
+ * particles; the sweep exchanges multipoles at layer boundaries and
+ * allreduces shared cells (depth <= replication_depth), so the root, always
+ * shared, must still equal the global direct P2M. The post-migration
+ * positions and charges are gathered to rank 0, which forms the reference.
+ * An all-zero root fails check 2, since the reference monopole is nonzero.
  *
  * Checks (on rank 0):
  *   1. The root cell is present in the sweep (cell_index() >= 0).
- *   2. Max relative error between FMM and globally-gathered direct P2M
- *      over all coefficients is below 1e-10.
+ *   2. Max relative error between FMM and the gathered direct P2M over all
+ *      coefficients is below 1e-10.
  */
 void testRootMultipoleMatchesDirectP2MMultiRank( int num_particles_per_rank,
                                                  int ncrit, int max_depth,
@@ -580,155 +335,54 @@ void testRootMultipoleMatchesDirectP2MMultiRank( int num_particles_per_rank,
 {
     using namespace UpwardSweepTest;
 
-    int rank, nprocs;
+    int rank;
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
-
-    if ( nprocs == 1 )
-        return;
 
     AoSoA_t particles( "particles", num_particles_per_rank );
     generate_test_particles( particles, num_particles_per_rank, rank );
+    Pipeline pipe( particles, num_particles_per_rank, ncrit, max_depth,
+                   tolerance, replication_depth );
+    pipe.execute();
+    const int num_local = pipe.num_local;
 
-    auto positions = Cabana::slice<Position>( particles );
-    auto charges = Cabana::slice<Charge>( particles );
-
-    // Phase 1: Build tree
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
-        MPI_COMM_WORLD, ncrit, max_depth, std::array<double, 6>{tolerance, tolerance, tolerance, tolerance, tolerance, tolerance}, tolerance );
-    builder.build( positions, num_particles_per_rank );
-
-    // Phase 2: Partition
-    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
-        MPI_COMM_WORLD, replication_depth );
-    partitioner.partition( builder, particles, num_particles_per_rank );
-    int num_local = partitioner.num_local_particles();
-
-    // Reslice after migration and rebuild tree on redistributed particles
-    positions = Cabana::slice<Position>( particles );
-    charges = Cabana::slice<Charge>( particles );
-    builder.build( positions, num_local );
-
-    // Phase 3: Build communication plan
-    CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
-        MPI_COMM_WORLD );
-    comm_plan.build( builder.cells(),
-                     partitioner.cell_owner_map(), replication_depth );
-
-    // Phase 4: Setup and execute upward sweep
-    UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> sweep( MPI_COMM_WORLD );
-    sweep.setup( builder.cells(), partitioner.cell_owner_map(),
-                 builder.particle_keys(), num_local );
-    sweep.execute( charges, positions, comm_plan );
-
-    // Phase 5: Gather all post-migration particle data to rank 0
-    //
-    // Each rank packs its local positions (3 doubles/particle) and charges
-    // (1 double/particle, component 0) into flat host buffers, then
-    // MPI_Gatherv sends them to rank 0 for the global reference computation.
-
-    // Workaround to copy the device-side position slice into a host view
-    Kokkos::View<double* [3], TEST_MEMSPACE> d_pos( "d_pos", num_local );
-    Kokkos::parallel_for(
-        "SlicePosToView", Kokkos::RangePolicy<TEST_EXECSPACE>( 0, num_local ),
-        KOKKOS_LAMBDA( int i ) {
-            d_pos( i, 0 ) = positions( i, 0 );
-            d_pos( i, 1 ) = positions( i, 1 );
-            d_pos( i, 2 ) = positions( i, 2 );
-        } );
-    Kokkos::fence();
-    auto h_pos =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), d_pos );
-
-    // Workaround to copy the device-side charge slice (component 0) into a
-    // host view
-    Kokkos::View<double*, TEST_MEMSPACE> d_crg( "d_crg", num_local );
-    Kokkos::parallel_for(
-        "SliceCrgToView", Kokkos::RangePolicy<TEST_EXECSPACE>( 0, num_local ),
-        KOKKOS_LAMBDA( int i ) { d_crg( i ) = charges( i, 0 ); } );
-    Kokkos::fence();
-    auto h_q =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), d_crg );
-
-    std::vector<double> local_pos_buf( 3 * num_local );
-    std::vector<double> local_q_buf( num_local );
-    for ( int i = 0; i < num_local; i++ )
-    {
-        local_pos_buf[3 * i + 0] = h_pos( i, 0 );
-        local_pos_buf[3 * i + 1] = h_pos( i, 1 );
-        local_pos_buf[3 * i + 2] = h_pos( i, 2 );
-        local_q_buf[i] = h_q( i );
-    }
-
-    // Gather particle counts to rank 0
-    std::vector<int> all_num_local( nprocs, 0 );
-    MPI_Gather( &num_local, 1, MPI_INT, all_num_local.data(), 1, MPI_INT, 0,
-                MPI_COMM_WORLD );
-
-    // Build displacement arrays and receive buffers on rank 0
-    int total_particles = 0;
-    std::vector<int> pos_counts( nprocs, 0 ), pos_displs( nprocs, 0 );
-    std::vector<int> q_counts( nprocs, 0 ), q_displs( nprocs, 0 );
-    std::vector<double> gathered_pos, gathered_q;
+    const auto gathered_pos = CanopyTest::gatherv_to_root(
+        CanopyTest::to_host_vector( Cabana::slice<Position>( particles ),
+                                    num_local ) );
+    const auto gathered_q = CanopyTest::gatherv_to_root(
+        CanopyTest::to_host_vector( Cabana::slice<Charge>( particles ),
+                                    num_local ) );
 
     if ( rank == 0 )
     {
-        for ( int r = 0; r < nprocs; r++ )
-        {
-            pos_counts[r] = 3 * all_num_local[r];
-            q_counts[r] = all_num_local[r];
-            total_particles += all_num_local[r];
-        }
-        for ( int r = 1; r < nprocs; r++ )
-        {
-            pos_displs[r] = pos_displs[r - 1] + pos_counts[r - 1];
-            q_displs[r] = q_displs[r - 1] + q_counts[r - 1];
-        }
-        gathered_pos.resize( 3 * total_particles );
-        gathered_q.resize( total_particles );
-    }
-
-    MPI_Gatherv( local_pos_buf.data(), 3 * num_local, MPI_DOUBLE,
-                 gathered_pos.data(), pos_counts.data(), pos_displs.data(),
-                 MPI_DOUBLE, 0, MPI_COMM_WORLD );
-
-    MPI_Gatherv( local_q_buf.data(), num_local, MPI_DOUBLE, gathered_q.data(),
-                 q_counts.data(), q_displs.data(), MPI_DOUBLE, 0,
-                 MPI_COMM_WORLD );
-
-    // Phase 6: On rank 0, compute reference and compare to FMM root multipole
-    if ( rank == 0 )
-    {
-        // Populate a host AoSoA from the gathered flat buffers
+        const int total_particles = static_cast<int>( gathered_q.size() );
         AoSoA_ht all_particles_h( "all_particles_h", total_particles );
         auto all_pos = Cabana::slice<Position>( all_particles_h );
         auto all_q = Cabana::slice<Charge>( all_particles_h );
         for ( int i = 0; i < total_particles; i++ )
         {
-            all_pos( i, 0 ) = gathered_pos[3 * i + 0];
-            all_pos( i, 1 ) = gathered_pos[3 * i + 1];
-            all_pos( i, 2 ) = gathered_pos[3 * i + 2];
+            for ( int d = 0; d < 3; ++d )
+                all_pos( i, d ) = gathered_pos[3 * i + d];
             all_q( i, 0 ) = gathered_q[i];
         }
 
         // Root cell center (the global bounding box is the same on all ranks)
-        const BoundingBox& box = builder.root_box();
+        const BoundingBox& box = pipe.builder.root_box();
         const double cx = 0.5 * ( box.min[0] + box.max[0] );
         const double cy = 0.5 * ( box.min[1] + box.max[1] );
         const double cz = 0.5 * ( box.min[2] + box.max[2] );
 
-        const double w_root = root_half_width( builder.cells() );
+        const double w_root = root_half_width( pipe.builder.cells() );
         ASSERT_GT( w_root, 0.0 ) << "Root cell not found in builder.cells()";
 
         std::vector<Kokkos::complex<double>> M_ref;
         direct_p2m_to_center( all_particles_h, total_particles, cx, cy, cz,
                               w_root, M_ref );
 
-        int root_idx = sweep.cell_index( ROOT_KEY );
+        int root_idx = pipe.sweep.cell_index( ROOT_KEY );
         ASSERT_GE( root_idx, 0 ) << "Root cell not found in sweep index";
 
-        auto h_M = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                        sweep.multipoles() );
+        auto h_M = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace(), pipe.sweep.multipoles() );
 
         double max_rel_err = 0.0;
         for ( int idx = 0; idx < Kernel::num_coeffs_per_cell; idx++ )
@@ -748,9 +402,6 @@ void testRootMultipoleMatchesDirectP2MMultiRank( int num_particles_per_rank,
                 max_rel_err = rel_err;
         }
 
-        std::cout << "[root-multipole] np=" << nprocs
-                  << " max_rel_err=" << max_rel_err << " w_root=" << w_root
-                  << std::endl;
         EXPECT_LT( max_rel_err, 1.0e-10 )
             << "FMM root multipole deviates from globally-gathered direct "
                "P2M reference; max relative error = "
@@ -762,16 +413,6 @@ void testRootMultipoleMatchesDirectP2MMultiRank( int num_particles_per_rank,
 // RUN TESTS
 //---------------------------------------------------------------------------//
 
-TEST( UpwardSweep, testRootMultipoleMatchesDirectP2MBasic )
-{
-    testRootMultipoleMatchesDirectP2M( 1000, 32, 6, 0.1, 2 );
-}
-
-TEST( UpwardSweep, testRootMultipoleMatchesDirectP2MSmall )
-{
-    testRootMultipoleMatchesDirectP2M( 200, 16, 4, 0.1, 1 );
-}
-
 TEST( UpwardSweep, testRootMultipoleMatchesDirectP2MMultiRankBasic )
 {
     testRootMultipoleMatchesDirectP2MMultiRank( 1000, 32, 6, 0.1, 2 );
@@ -780,16 +421,6 @@ TEST( UpwardSweep, testRootMultipoleMatchesDirectP2MMultiRankBasic )
 TEST( UpwardSweep, testRootMultipoleMatchesDirectP2MMultiRankSmall )
 {
     testRootMultipoleMatchesDirectP2MMultiRank( 200, 16, 4, 0.1, 1 );
-}
-
-TEST( UpwardSweep, testMultipolesNonzeroAfterSweepBasic )
-{
-    testMultipolesNonzeroAfterSweep( 1000, 32, 6, 0.1, 2 );
-}
-
-TEST( UpwardSweep, testMultipolesNonzeroAfterSweepSmall )
-{
-    testMultipolesNonzeroAfterSweep( 200, 16, 4, 0.1, 1 );
 }
 
 TEST( UpwardSweep, testIdempotentExecutionBasic )

@@ -17,7 +17,7 @@
 #                    build_aux_tables' signature), one of which shares its
 #                    operator value with that suite's host reference, so this
 #                    is re-RUN rather than merely re-compiled.
-#   DownwardSweep    DownwardSweepCaching.rebuildsAfterInvalidate carries the
+#   DownwardSweep    DownwardSweepCaching.setupTopologyNoneKeepsList carries the
 #                    cache check: the interaction-list build count increments
 #                    while m2l_op_keys_built_count() does not move.
 #
@@ -57,8 +57,8 @@ echo "=================="
 
 cd ${CANOPY_BUILD}
 
-# -V so the per-rank "[laplace-solve]", "[far-field-contract]" and
-# "[downward-caching]" measurement lines reach this log even when every rank
+# -V so the per-rank "[laplace-solve]" and "[downward-caching]" measurement
+# lines reach this log even when every rank
 # count passes. They carry n_unique_ops per rank, fallback_pairs, the extents,
 # the cross-rank and direct-sum deviations, and the operator-cache counters.
 echo "### LaplaceSolve ###"
