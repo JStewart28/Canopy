@@ -151,7 +151,7 @@ void testFullSolve( bool compute_gradient, int num_particles_per_rank,
     builder.build( positions, num_local );
 
     // Step 6: build communication plan
-    comm_plan.build( builder.cells(), partitioner.ownership(),
+    comm_plan.build( builder.cells(),
                      partitioner.cell_owner_map(), replication_depth );
 
     // Step 7: setup sweeps and P2P

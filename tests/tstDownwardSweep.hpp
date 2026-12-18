@@ -161,7 +161,7 @@ void testZeroChargesGiveZeroLocalsAndPotential( int num_particles_per_rank,
 
     CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
         MPI_COMM_WORLD, get_test_mac_theta() );
-    comm_plan.build( builder.cells(), partitioner.ownership(),
+    comm_plan.build( builder.cells(),
                      partitioner.cell_owner_map(), replication_depth );
 
     UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> upward( MPI_COMM_WORLD );
@@ -253,7 +253,7 @@ void testLocalsAndPotentialNonzeroAfterExecute( int num_particles_per_rank,
 
     CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
         MPI_COMM_WORLD, get_test_mac_theta() );
-    comm_plan.build( builder.cells(), partitioner.ownership(),
+    comm_plan.build( builder.cells(),
                      partitioner.cell_owner_map(), replication_depth );
 
     UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> upward( MPI_COMM_WORLD );
@@ -354,7 +354,7 @@ void testIdempotentExecution( int num_particles_per_rank, int ncrit,
 
     CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
         MPI_COMM_WORLD, get_test_mac_theta() );
-    comm_plan.build( builder.cells(), partitioner.ownership(),
+    comm_plan.build( builder.cells(),
                      partitioner.cell_owner_map(), replication_depth );
 
     UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> upward( MPI_COMM_WORLD );
@@ -495,7 +495,7 @@ void testL2PApproximatesDirectSumSingleRank( int num_sources, int num_targets,
 
     CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
         MPI_COMM_WORLD, get_test_mac_theta() );
-    comm_plan.build( builder.cells(), partitioner.ownership(),
+    comm_plan.build( builder.cells(),
                      partitioner.cell_owner_map(), replication_depth );
 
     UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> upward( MPI_COMM_WORLD );
@@ -664,7 +664,7 @@ void testL2PApproximatesDirectSumMultiRank( int num_sources, int num_targets,
 
     CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
         MPI_COMM_WORLD, get_test_mac_theta() );
-    comm_plan.build( builder.cells(), partitioner.ownership(),
+    comm_plan.build( builder.cells(),
                      partitioner.cell_owner_map(), replication_depth );
 
     UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> upward( MPI_COMM_WORLD );
@@ -841,7 +841,7 @@ void testM2LListInvariants( int num_particles, int ncrit, int max_depth,
 
     CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
         MPI_COMM_WORLD, get_test_mac_theta() );
-    comm_plan.build( builder.cells(), partitioner.ownership(),
+    comm_plan.build( builder.cells(),
                      partitioner.cell_owner_map(), replication_depth );
 
     const auto& ilists = comm_plan.m2l_interaction_lists();
@@ -1016,7 +1016,7 @@ void testL2PApproximatesDirectSumAdaptive( int num_dense_sources,
 
     CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
         MPI_COMM_WORLD, get_test_mac_theta() );
-    comm_plan.build( builder.cells(), partitioner.ownership(),
+    comm_plan.build( builder.cells(),
                      partitioner.cell_owner_map(), replication_depth );
 
     UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> upward( MPI_COMM_WORLD );
@@ -1227,7 +1227,7 @@ struct CachingFixture
         positions = Cabana::slice<Position>( particles );
         builder.build( positions, num_local );
 
-        comm_plan.build( builder.cells(), partitioner.ownership(),
+        comm_plan.build( builder.cells(),
                          partitioner.cell_owner_map(), replication_depth );
 
         if ( softening > 0.0 )
@@ -1483,7 +1483,7 @@ void testOccupancyCompaction()
     const int num_local = partitioner.num_local_particles();
     positions = Cabana::slice<Position>( particles );
     builder.build( positions, num_local );
-    comm_plan.build( builder.cells(), partitioner.ownership(),
+    comm_plan.build( builder.cells(),
                      partitioner.cell_owner_map(), replication_depth );
     upward.setup( builder.cells(), partitioner.cell_owner_map(),
                   builder.particle_keys(), num_local );
@@ -1656,32 +1656,31 @@ TEST( DownwardSweepCaching, rebuildsAfterInvalidate )
 }
 
 //---------------------------------------------------------------------------//
-// DownwardSweepCaching.deviceOpTableAssemblyBitwise: the operator table
-// assembled with set_device_op_table_assembly( true ) is bitwise equal to the
-// host-assembled one through the cache's whole lifecycle — a first fill, a
+// DownwardSweepCaching.opTableCacheLifecycle: the operator table assembled
+// from the persistent cache is bitwise equal to the one a fresh sweep builds
+// at the same cap, through the cache's whole lifecycle — a first fill, a
 // growth (_grow_m2l_op_cache), a rebuild that realizes no new key, an explicit
 // clear_m2l_op_cache(), and the cap-overflow clear. A device column that
 // missed a clear or a growth gives a plausible field, so the guard is this
-// comparison, not a field tolerance. On a host backend the device path
-// gathers from the host cache and holds no copy; the comparison still holds.
+// comparison, not a field tolerance. On a host backend the sweep gathers from
+// the host cache and holds no device copy; the comparison still holds.
 //---------------------------------------------------------------------------//
 
 namespace DownwardSweepTest
 {
-// Columns of device_path's table that are not bitwise equal to host_path's
-// column for the same key, or whose key host_path lacks. Columns are matched
-// by key: each table's order is its own build's merge order.
+// Columns of b's table that are not bitwise equal to a's column for the same
+// key, or whose key a lacks. Columns are matched by key.
 template <class DS>
-int countOpTableMismatches( const DS& host_path, const DS& device_path )
+int countOpTableMismatches( const DS& a, const DS& b )
 {
-    const auto& keys_h = host_path.m2l_realized_keys();
-    const auto& keys_d = device_path.m2l_realized_keys();
+    const auto& keys_h = a.m2l_realized_keys();
+    const auto& keys_d = b.m2l_realized_keys();
     EXPECT_EQ( keys_h.size(), keys_d.size() );
 
     auto h = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                  host_path.m2l_op_table() );
+                                                  a.m2l_op_table() );
     auto d = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                  device_path.m2l_op_table() );
+                                                  b.m2l_op_table() );
     EXPECT_EQ( h.extent( 0 ), d.extent( 0 ) );
     EXPECT_EQ( h.extent( 1 ), d.extent( 1 ) );
     EXPECT_EQ( h.extent( 2 ), d.extent( 2 ) );
@@ -1710,35 +1709,29 @@ int countOpTableMismatches( const DS& host_path, const DS& device_path )
 }
 
 template <class TEST_MS, class TEST_ES>
-void testDeviceOpTableAssemblyBitwise()
+void testOpTableCacheLifecycle()
 {
     CachingFixture<TEST_MS, TEST_ES> fix;
     using DS = DownwardSweep<TEST_MS, TEST_ES, Kernel>;
 
     DS& device_path = fix.downward;
-    EXPECT_TRUE( device_path.device_op_table_assembly() );
-
-    DS host_path( MPI_COMM_WORLD );
-    host_path.setup( fix.upward, fix.num_local,
-        TopologyChange::Changed );
-    host_path.set_device_op_table_assembly( false );
+    int cur_cap = device_path.m2l_op_count_cap();
 
     auto set_cap = [&]( int cap )
     {
-        host_path.set_m2l_op_count_cap( cap );
+        cur_cap = cap;
         device_path.set_m2l_op_count_cap( cap );
     };
     auto build_and_compare = [&]( const char* stage )
     {
-        host_path.invalidate_interaction_list();
+        DS fresh( MPI_COMM_WORLD );
+        fresh.setup( fix.upward, fix.num_local, TopologyChange::Changed );
+        fresh.set_m2l_op_count_cap( cur_cap );
+        fresh.build_interaction_list_device( fix.comm_plan );
         device_path.invalidate_interaction_list();
-        host_path.build_interaction_list_device( fix.comm_plan );
         device_path.build_interaction_list_device( fix.comm_plan );
         EXPECT_GT( device_path.m2l_n_unique_ops(), 0 ) << stage;
-        EXPECT_EQ( host_path.m2l_op_cache_size(),
-                   device_path.m2l_op_cache_size() )
-            << stage;
-        EXPECT_EQ( countOpTableMismatches( host_path, device_path ), 0 )
+        EXPECT_EQ( countOpTableMismatches( fresh, device_path ), 0 )
             << stage;
     };
 
@@ -1761,7 +1754,6 @@ void testDeviceOpTableAssemblyBitwise()
     EXPECT_EQ( device_path.m2l_op_cache_size(), full );
 
     // Forced clear, then a refill.
-    host_path.clear_m2l_op_cache();
     device_path.clear_m2l_op_cache();
     build_and_compare( "after clear_m2l_op_cache" );
     EXPECT_EQ( device_path.m2l_op_keys_built_count(), built + full );
@@ -1778,169 +1770,10 @@ void testDeviceOpTableAssemblyBitwise()
 }
 } // namespace DownwardSweepTest
 
-TEST( DownwardSweepCaching, deviceOpTableAssemblyBitwise )
+TEST( DownwardSweepCaching, opTableCacheLifecycle )
 {
-    DownwardSweepTest::testDeviceOpTableAssemblyBitwise<TEST_MEMSPACE,
-                                                        TEST_EXECSPACE>();
-}
-
-//---------------------------------------------------------------------------//
-// DownwardSweepCaching.denseKeyClassify{Laplace,CartesianTaylor}: stage 3's
-// dense key table (set_dense_key_classify( true )) builds the same
-// interaction list as the per-thread hash maps — the same (target, source)
-// pairs in the same CSR order, the same canonical key per pair, the same
-// fallback pairs in the same per-depth slices, and an operator table equal
-// column for column with columns matched by key (raw op_idx is not
-// compared). Checked on one tree at the default cap, on a rebuild that reuses
-// the dense table, under a count cap that sends keys to the fallback (where
-// which keys get a column depends on admission order), and with the knob
-// toggled on one sweep. LaplaceKernel keeps dd and drops the level;
-// CartesianTaylorBasis keeps the level and drops dd, so the two cover both
-// axes of the table.
-//---------------------------------------------------------------------------//
-
-namespace DownwardSweepTest
-{
-template <class DS>
-void expectSameInteractionList( const DS& hash_path, const DS& dense_path,
-                                const char* stage )
-{
-    const auto a = hash_path.m2l_interaction_list();
-    const auto b = dense_path.m2l_interaction_list();
-
-    auto same_view = [&]( const auto& x, const auto& y, const char* what )
-    {
-        auto hx = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), x );
-        auto hy = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), y );
-        ASSERT_EQ( hx.extent( 0 ), hy.extent( 0 ) ) << stage << ": " << what;
-        int bad = 0;
-        for ( std::size_t i = 0; i < hx.extent( 0 ); i++ )
-            if ( hx( i ) != hy( i ) )
-                bad++;
-        EXPECT_EQ( bad, 0 ) << stage << ": " << what;
-    };
-    same_view( a.ns_targets, b.ns_targets, "nonshared targets" );
-    same_view( a.ns_offsets, b.ns_offsets, "nonshared offsets" );
-    same_view( a.ns_sources, b.ns_sources, "nonshared sources" );
-    same_view( a.sh_targets, b.sh_targets, "shared targets" );
-    same_view( a.sh_offsets, b.sh_offsets, "shared offsets" );
-    same_view( a.sh_sources, b.sh_sources, "shared sources" );
-    EXPECT_EQ( a.sh_depth_offsets, b.sh_depth_offsets ) << stage;
-    same_view( a.fallback_targets, b.fallback_targets, "fallback targets" );
-    same_view( a.fallback_sources, b.fallback_sources, "fallback sources" );
-    EXPECT_EQ( a.fallback_offsets, b.fallback_offsets ) << stage;
-
-    // The canonical key each pair's op_idx names, or "none" for a fallback.
-    const auto& keys_a = hash_path.m2l_realized_keys();
-    const auto& keys_b = dense_path.m2l_realized_keys();
-    auto same_keys = [&]( const auto& x, const auto& y, const char* what )
-    {
-        auto hx = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), x );
-        auto hy = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), y );
-        ASSERT_EQ( hx.extent( 0 ), hy.extent( 0 ) ) << stage << ": " << what;
-        auto key_of = []( const auto& keys, int op )
-        {
-            if ( op < 0 )
-                return std::array<int, 5>{ INT_MIN, 0, 0, 0, 0 };
-            const auto& k = keys.at( op );
-            return std::array<int, 5>{ k.max_d, k.dd, k.ii, k.jj, k.kk };
-        };
-        int bad = 0;
-        for ( std::size_t i = 0; i < hx.extent( 0 ); i++ )
-            if ( key_of( keys_a, hx( i ) ) != key_of( keys_b, hy( i ) ) )
-                bad++;
-        EXPECT_EQ( bad, 0 ) << stage << ": " << what;
-    };
-    same_keys( a.ns_op_idx, b.ns_op_idx, "nonshared pair keys" );
-    same_keys( a.sh_op_idx, b.sh_op_idx, "shared pair keys" );
-
-    EXPECT_EQ( countOpTableMismatches( hash_path, dense_path ), 0 ) << stage;
-    EXPECT_EQ( hash_path.total_fallback_pair_count(),
-               dense_path.total_fallback_pair_count() )
-        << stage;
-    EXPECT_EQ( hash_path.m2l_n_demanded_ops(),
-               dense_path.m2l_n_demanded_ops() )
-        << stage;
-    EXPECT_EQ( hash_path.m2l_n_fallback_pairs_range_guard(),
-               dense_path.m2l_n_fallback_pairs_range_guard() )
-        << stage;
-    EXPECT_EQ( hash_path.m2l_n_fallback_pairs_count_cap(),
-               dense_path.m2l_n_fallback_pairs_count_cap() )
-        << stage;
-}
-
-template <class TEST_MS, class TEST_ES, class KernelT>
-void testDenseKeyClassify( double softening )
-{
-    CachingFixture<TEST_MS, TEST_ES, KernelT> fix( softening );
-    using DS = DownwardSweep<TEST_MS, TEST_ES, KernelT>;
-
-    DS& dense_path = fix.downward;
-    EXPECT_TRUE( dense_path.dense_key_classify() );
-
-    DS hash_path( MPI_COMM_WORLD );
-    hash_path.set_m2l_kernel_params( dense_path.m2l_kernel_params() );
-    hash_path.set_root_half_width( dense_path.root_half_width() );
-    hash_path.setup( fix.upward, fix.num_local,
-        TopologyChange::Changed );
-    hash_path.set_dense_key_classify( false );
-
-    auto build_and_compare = [&]( const char* stage )
-    {
-        hash_path.invalidate_interaction_list();
-        dense_path.invalidate_interaction_list();
-        hash_path.build_interaction_list_device( fix.comm_plan );
-        dense_path.build_interaction_list_device( fix.comm_plan );
-        EXPECT_GT( dense_path.m2l_n_unique_ops(), 0 ) << stage;
-        expectSameInteractionList( hash_path, dense_path, stage );
-    };
-
-    build_and_compare( "default cap" );
-    const int n_keys = dense_path.m2l_n_unique_ops();
-
-    // The dense table returned its slots to the empty sentinel (INT_MAX); a
-    // stale slot would hand this build a previous build's op index.
-    build_and_compare( "rebuild on the same table" );
-
-    const int default_cap = dense_path.m2l_op_count_cap();
-    const int small_cap = std::max( 1, n_keys / 2 );
-    hash_path.set_m2l_op_count_cap( small_cap );
-    dense_path.set_m2l_op_count_cap( small_cap );
-    build_and_compare( "count cap" );
-    EXPECT_EQ( dense_path.m2l_n_unique_ops(), small_cap );
-    const long long fallback_at_cap = dense_path.total_fallback_pair_count();
-    EXPECT_GT( fallback_at_cap, 0 );
-
-    hash_path.set_m2l_op_count_cap( default_cap );
-    dense_path.set_m2l_op_count_cap( default_cap );
-    dense_path.set_dense_key_classify( false );
-    build_and_compare( "knob off on the dense sweep" );
-    dense_path.set_dense_key_classify( true );
-    build_and_compare( "knob back on" );
-
-    int rank = 0;
-    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-    std::printf( "[dense-key-classify] rank %d keys=%d pairs=%lld "
-                 "fallback_at_cap_%d=%lld\n",
-                 rank, n_keys, dense_path.total_m2l_pair_count(), small_cap,
-                 fallback_at_cap );
-    std::fflush( stdout );
-}
-} // namespace DownwardSweepTest
-
-TEST( DownwardSweepCaching, denseKeyClassifyLaplace )
-{
-    DownwardSweepTest::testDenseKeyClassify<TEST_MEMSPACE, TEST_EXECSPACE,
-                                            DownwardSweepTest::Kernel>( 0.0 );
-}
-
-TEST( DownwardSweepCaching, denseKeyClassifyCartesianTaylor )
-{
-    // CartesianTaylorBasis has no expansion of the unsoftened kernel; the
-    // two-scale fixture's softening.
-    DownwardSweepTest::testDenseKeyClassify<
-        TEST_MEMSPACE, TEST_EXECSPACE, CartesianTaylorBasis<double, 3>>(
-        1.0e-3 );
+    DownwardSweepTest::testOpTableCacheLifecycle<TEST_MEMSPACE,
+                                                 TEST_EXECSPACE>();
 }
 
 //---------------------------------------------------------------------------//
@@ -1953,14 +1786,11 @@ TEST( DownwardSweepCaching, denseKeyClassifyCartesianTaylor )
 // canonical key's column in m2l_realized_keys(), or -1 when the range guards
 // refuse it or the key has no column. Fallback pairs (op_idx < 0) whose
 // target depth is in [0, max_depth] fill the fallback table by target depth,
-// targets in that order and each target's pairs in plan order. Checked for
-// both set_dense_key_classify settings, at the default count cap and under
-// the cap the denseKeyClassify tests use, for LaplaceKernel and
-// CartesianTaylorBasis. The comparator must also reject the reference with
-// two pairs of one row swapped. A second sweep, built from a plan with
-// indexed_comm_plan off on the same cells, must give the same list element
-// for element under both classify settings, and that plan's m2l_emissions()
-// must throw std::logic_error.
+// targets in that order and each target's pairs in plan order. Checked at
+// the default count cap and under half the realized key count, for
+// LaplaceKernel and CartesianTaylorBasis. The comparator must also reject
+// the reference with two pairs of one row swapped. The plan's
+// m2l_emissions() hold exactly the pairs of its interaction lists.
 //---------------------------------------------------------------------------//
 
 namespace DownwardSweepTest
@@ -2173,12 +2003,9 @@ void testCsrMatchesPlan( double softening, const char* basis )
     int rank = 0;
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
 
-    auto build_and_compare = [&]( bool dense, const char* cap )
+    auto build_and_compare = [&]( const char* cap )
     {
-        const std::string stage = std::string( basis ) + ", " +
-                                  ( dense ? "dense" : "hash-map" ) +
-                                  " classify, " + cap;
-        sweep.set_dense_key_classify( dense );
+        const std::string stage = std::string( basis ) + ", " + cap;
         sweep.invalidate_interaction_list();
         sweep.build_interaction_list_device( fix.comm_plan );
         const auto actual = hostInteractionList( sweep );
@@ -2219,102 +2046,18 @@ void testCsrMatchesPlan( double softening, const char* basis )
         std::fflush( stdout );
     };
 
-    build_and_compare( true, "default cap" );
-    build_and_compare( false, "default cap" );
+    build_and_compare( "default cap" );
 
-    // A plan built with indexed_comm_plan off on the same cells and owner
-    // map: stage 1 flattens its lists instead of reading the emissions, and
-    // a sweep set up from it builds the same list, element for element.
-    // m2l_emissions() refuses that plan.
-    {
-        CommunicationPlan<TEST_MS, TEST_ES> hash_plan( MPI_COMM_WORLD,
-                                                       get_test_mac_theta() );
-        hash_plan.set_indexed_build( false );
-        hash_plan.build( fix.builder.cells(), fix.partitioner.ownership(),
-                         fix.partitioner.cell_owner_map(),
-                         fix.replication_depth );
-        int emissions_throw = 0;
-        try
-        {
-            (void)hash_plan.m2l_emissions();
-        }
-        catch ( const std::logic_error& )
-        {
-            emissions_throw = 1;
-        }
-        EXPECT_EQ( emissions_throw, 1 );
-        ASSERT_TRUE( fix.comm_plan.indexed_build() );
-        const std::size_t n_emissions = fix.comm_plan.m2l_emissions().size();
-        std::size_t n_list_pairs = 0;
-        for ( const auto& kv : fix.comm_plan.m2l_interaction_lists() )
-            n_list_pairs += kv.second.size();
-        EXPECT_EQ( n_emissions, n_list_pairs );
-
-        DownwardSweep<TEST_MS, TEST_ES, KernelT> hash_sweep( MPI_COMM_WORLD );
-        if ( softening > 0.0 )
-        {
-            M2LKernelParams kernel_params;
-            kernel_params.softening = softening;
-            hash_sweep.set_m2l_kernel_params( kernel_params );
-        }
-        hash_sweep.set_root_half_width( fix.builder.root_half_width() );
-        hash_sweep.setup( fix.upward, fix.num_local, TopologyChange::Changed );
-
-        for ( const bool dense : { true, false } )
-        {
-            const std::string stage = std::string( basis ) + ", " +
-                                      ( dense ? "dense" : "hash-map" ) +
-                                      " classify, indexed vs hash-driven plan";
-            sweep.set_dense_key_classify( dense );
-            sweep.invalidate_interaction_list();
-            sweep.build_interaction_list_device( fix.comm_plan );
-            hash_sweep.set_dense_key_classify( dense );
-            hash_sweep.invalidate_interaction_list();
-            hash_sweep.build_interaction_list_device( hash_plan );
-            const auto indexed_list = hostInteractionList( sweep );
-            const auto hash_list = hostInteractionList( hash_sweep );
-            const int diffs = countInteractionListDiffs(
-                hash_list, indexed_list, stage, true );
-            EXPECT_EQ( diffs, 0 );
-
-            auto swapped = indexed_list;
-            bool found = false;
-            for ( auto* row : { &swapped.ns_offsets, &swapped.sh_offsets } )
-            {
-                auto& src = row == &swapped.ns_offsets ? swapped.ns_sources
-                                                       : swapped.sh_sources;
-                for ( std::size_t r = 0; !found && r + 1 < row->size(); r++ )
-                    if ( ( *row )[r + 1] - ( *row )[r] >= 2 )
-                    {
-                        std::swap( src[( *row )[r]], src[( *row )[r] + 1] );
-                        found = true;
-                    }
-            }
-            ASSERT_TRUE( found ) << stage << ": no row with two pairs";
-            const int swapped_diffs =
-                countInteractionListDiffs( hash_list, swapped, stage, false );
-            EXPECT_GT( swapped_diffs, 0 ) << stage;
-
-            std::printf( "[csr-indexed-vs-hash] rank %d %s: emissions=%zu "
-                         "list_pairs=%zu ns_pairs=%zu sh_pairs=%zu "
-                         "fallback=%zu diffs=%d swapped_diffs=%d "
-                         "emissions_throw=%d\n",
-                         rank, stage.c_str(), n_emissions, n_list_pairs,
-                         hash_list.ns_sources.size(),
-                         hash_list.sh_sources.size(),
-                         hash_list.fallback_targets.size(), diffs,
-                         swapped_diffs, emissions_throw );
-            std::fflush( stdout );
-        }
-    }
+    std::size_t n_list_pairs = 0;
+    for ( const auto& kv : fix.comm_plan.m2l_interaction_lists() )
+        n_list_pairs += kv.second.size();
+    EXPECT_EQ( fix.comm_plan.m2l_emissions().size(), n_list_pairs );
 
     const int n_keys = sweep.m2l_n_unique_ops();
     ASSERT_GT( n_keys, 0 );
     const int small_cap = std::max( 1, n_keys / 2 );
     sweep.set_m2l_op_count_cap( small_cap );
-    build_and_compare( true, "count cap" );
-    EXPECT_GT( sweep.total_fallback_pair_count(), 0 );
-    build_and_compare( false, "count cap" );
+    build_and_compare( "count cap" );
     EXPECT_GT( sweep.total_fallback_pair_count(), 0 );
 }
 } // namespace DownwardSweepTest
@@ -2324,7 +2067,7 @@ TEST( DownwardSweepCaching, csrMatchesPlan )
     DownwardSweepTest::testCsrMatchesPlan<TEST_MEMSPACE, TEST_EXECSPACE,
                                           DownwardSweepTest::Kernel>(
         0.0, "LaplaceKernel" );
-    // The softening of the denseKeyClassifyCartesianTaylor test.
+    // CartesianTaylorBasis has no expansion of the unsoftened kernel.
     DownwardSweepTest::testCsrMatchesPlan<
         TEST_MEMSPACE, TEST_EXECSPACE, CartesianTaylorBasis<double, 3>>(
         1.0e-3, "CartesianTaylorBasis" );
@@ -2337,8 +2080,8 @@ namespace DownwardSweepTest
 // The device interaction list built from an M2LListStorage::EmissionsOnly
 // plan equals, array for array (CSR, every op_idx, the fallback table), the
 // one built from the fixture's Materialized plan of the same cells and owner
-// map, under both classifies, with the default operator cap and with a
-// count cap that sends pairs to the fallback.
+// map, with the default operator cap and with a count cap that sends pairs
+// to the fallback.
 template <class TEST_MS, class TEST_ES, class KernelT>
 void testEmissionsOnlyListMatches( double softening, const char* basis )
 {
@@ -2346,14 +2089,13 @@ void testEmissionsOnlyListMatches( double softening, const char* basis )
     auto& sweep = fix.downward;
     int rank = 0;
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-    ASSERT_TRUE( fix.comm_plan.indexed_build() );
     ASSERT_EQ( fix.comm_plan.built_m2l_list_storage(),
                M2LListStorage::Materialized );
 
     CommunicationPlan<TEST_MS, TEST_ES> lean_plan( MPI_COMM_WORLD,
                                                    get_test_mac_theta() );
     lean_plan.set_m2l_list_storage( M2LListStorage::EmissionsOnly );
-    lean_plan.build( fix.builder.cells(), fix.partitioner.ownership(),
+    lean_plan.build( fix.builder.cells(),
                      fix.partitioner.cell_owner_map(), fix.replication_depth );
     ASSERT_EQ( lean_plan.built_m2l_list_storage(),
                M2LListStorage::EmissionsOnly );
@@ -2368,16 +2110,12 @@ void testEmissionsOnlyListMatches( double softening, const char* basis )
     lean_sweep.set_root_half_width( fix.builder.root_half_width() );
     lean_sweep.setup( fix.upward, fix.num_local, TopologyChange::Changed );
 
-    auto build_and_compare = [&]( bool dense, const char* cap )
+    auto build_and_compare = [&]( const char* cap )
     {
-        const std::string stage = std::string( basis ) + ", " +
-                                  ( dense ? "dense" : "hash-map" ) +
-                                  " classify, " + cap +
+        const std::string stage = std::string( basis ) + ", " + cap +
                                   ", Materialized vs EmissionsOnly plan";
-        sweep.set_dense_key_classify( dense );
         sweep.invalidate_interaction_list();
         sweep.build_interaction_list_device( fix.comm_plan );
-        lean_sweep.set_dense_key_classify( dense );
         lean_sweep.invalidate_interaction_list();
         lean_sweep.build_interaction_list_device( lean_plan );
         const auto full_list = hostInteractionList( sweep );
@@ -2393,17 +2131,15 @@ void testEmissionsOnlyListMatches( double softening, const char* basis )
         std::fflush( stdout );
     };
 
-    build_and_compare( true, "default cap" );
-    build_and_compare( false, "default cap" );
+    build_and_compare( "default cap" );
 
     const int n_keys = sweep.m2l_n_unique_ops();
     ASSERT_GT( n_keys, 0 );
     const int small_cap = std::max( 1, n_keys / 2 );
     sweep.set_m2l_op_count_cap( small_cap );
     lean_sweep.set_m2l_op_count_cap( small_cap );
-    build_and_compare( true, "count cap" );
+    build_and_compare( "count cap" );
     EXPECT_GT( lean_sweep.total_fallback_pair_count(), 0 );
-    build_and_compare( false, "count cap" );
 }
 } // namespace DownwardSweepTest
 
@@ -2710,7 +2446,7 @@ struct TwoScaleFixture
         positions = Cabana::slice<Position>( particles );
         tree.build( positions, num_local );
 
-        comm_plan.build( tree.cells(), partitioner.ownership(),
+        comm_plan.build( tree.cells(),
                          partitioner.cell_owner_map(), replication_depth );
 
         // As Solver::_push_root_half_width: a key_needs_level basis builds

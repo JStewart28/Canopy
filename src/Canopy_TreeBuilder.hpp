@@ -45,9 +45,7 @@ namespace Canopy
 //   children of key k = 8*k + 0 .. 8*k + 7
 //   parent of key k   = k / 8   (integer division, k > 1)
 //   depth of key k    = floor(log8(k))
-//
-// This supports trees up to depth 20 (8^20 fits in 63 bits with the
-// leading-1 convention), which is far more than any practical FMM needs.
+// A depth-d key uses 3d+1 bits; TreeBuilder caps max_depth at 19.
 using MortonKey = uint64_t;
 
 static constexpr MortonKey ROOT_KEY = 1;
@@ -75,12 +73,6 @@ int key_depth( MortonKey k )
         ++d;
     }
     return d;
-}
-
-KOKKOS_INLINE_FUNCTION
-int key_octant( MortonKey k )
-{
-    return static_cast<int>( k & 7 ); // last 3 bits
 }
 
 // Lattice coordinates of a cell at its own depth, in [0, 2^depth) per axis.
@@ -113,9 +105,7 @@ inline MortonKey lattice_to_key( const uint64_t ijk[3], int depth )
 // no two depths differ by this much, so build() never balances.
 static constexpr int TREE_BALANCE_OFF = std::numeric_limits<int>::max();
 
-// ============================================================================
-// Cell data (global tree topology)
-// ============================================================================
+// One cell of the global tree topology.
 struct CellInfo
 {
     MortonKey key;
@@ -136,11 +126,10 @@ inline std::uint64_t next_cell_occupancy_generation()
 }
 } // namespace detail
 
-// Which cells hold particles (global_count > 0). occupied(i) is 1 or 0, in
-// MemorySpace, one entry per cell. generation is 0 before the first update()
-// and otherwise unique per content across all instances (process-wide
-// counter), so a consumer holding a generation knows the content is
-// unchanged while the generation is.
+// Which cells hold particles (global_count > 0): occupied(i) is 1 or 0, one
+// entry per cell. generation is 0 before the first update() and otherwise
+// unique per content process-wide, so an unchanged generation means
+// unchanged content.
 template <class MemorySpace>
 struct CellOccupancy
 {
@@ -236,27 +225,20 @@ void for_each_touching_leaf( const CellInfo& leaf, Lookup&& lookup, F&& f )
             }
 }
 
-// ============================================================================
-// RebinResult — returned by TreeBuilder::rebin(); both values are global
-// ============================================================================
+// Returned by TreeBuilder::rebin(); both values are global.
 struct RebinResult
 {
     long long strays;   // particles outside the root cube or in a missing child
     int max_leaf_count; // largest leaf global_count after the re-bin
 };
 
-// ============================================================================
-// Axis-aligned bounding box
-// ============================================================================
 struct BoundingBox
 {
     double min[3];
     double max[3];
 };
 
-// ============================================================================
-// TreeBalanceStats — what the balancing pass at the end of build() did
-// ============================================================================
+// What the balancing pass at the end of build() did.
 struct TreeBalanceStats
 {
     long long cells_before = 0; // cell count before the pass
@@ -265,9 +247,7 @@ struct TreeBalanceStats
     long long stuck = 0;        // leaves left unbalanced at the depth limit
 };
 
-// ============================================================================
-// UpdateResult — returned by update() to report what happened
-// ============================================================================
+// Returned by TreeBuilder::update().
 struct UpdateResult
 {
     int particles_migrated; // particles that moved to a different leaf
@@ -284,41 +264,35 @@ class TreeBuilder
     using memory_space = MemorySpace;
     using execution_space = ExecutionSpace;
 
-    // Host mirror types for tree data
     using host_execution_space = Kokkos::DefaultHostExecutionSpace;
     using host_memory_space = typename host_execution_space::memory_space;
 
-    // The particle-to-leaf mapping lives on device for fast particle kernels
     using key_view_type = Kokkos::View<MortonKey*, memory_space>;
     using key_host_view_type = Kokkos::View<MortonKey*, host_memory_space>;
 
   private:
-    // MPI
     MPI_Comm _comm;
     int _rank;
     int _comm_size;
 
-    //! Max number of particles per cell
+    //! Max number of particles per leaf
     int _ncrit;
-    //! Maximum tree depth
     int _max_depth;
-    //! Per-face bounding-box padding factors, ordered
-    //! {xmin, xmax, ymin, ymax, zmin, zmax}. Each is a fraction of the
-    //! axis width applied to that face of the root box in build().
+    //! Per-face root-box padding, as fractions of the axis width, ordered
+    //! {xmin, xmax, ymin, ymax, zmin, zmax}.
     std::array<double, 6> _bb_tf;
-    //! Tolerance factor on gncrit
+    //! update()'s coarsening hysteresis: merge at <= ncrit * (1 - _ncrit_tf).
     double _ncrit_tf;
 
-    // Tree state
     bool _tree_valid;
 
     //! Global tree topology (identical on every rank)
     std::vector<CellInfo> _cells;
 
-    // Fast lookup: MortonKey -> index into _cells
+    // MortonKey -> index into _cells
     std::unordered_map<MortonKey, int> _cell_lookup;
 
-    //! Particle -> leaf key mapping (device view)
+    //! Particle -> leaf key
     key_view_type _particle_keys;
 
     //! Global bounding box, after the _bb_tf expansion. Not cubic, and not
@@ -329,12 +303,10 @@ class TreeBuilder
     //! quantized_half_width(). FmmConfig::quantize_root_half_width.
     bool _quantize_root_hw;
 
-    //! Half-width of the root cell, domain units: the value build() stamped
-    //! on it, and the one source every reader of the root width uses. The
-    //! largest half extent of _root_box, rounded up to a power of two when
-    //! _quantize_root_hw is set. Quantized, the root cell is deliberately up
-    //! to 2x wider than _root_box (same centre), which can cost one extra,
-    //! possibly empty, level at the top of the tree (tree-opt.md R5).
+    //! Half-width of the root cell, domain units; the one source every reader
+    //! of the root width uses. The largest half extent of _root_box, rounded
+    //! up to a power of two when _quantize_root_hw is set; quantized, the root
+    //! cell is up to 2x wider than _root_box (same centre).
     double _root_half_width = 0.0;
 
     //! Balance: largest level difference, in levels (>= 1), allowed between
@@ -363,12 +335,10 @@ class TreeBuilder
     //! The mirrors match _cells: set by build(), cleared by update().
     bool _rebin_mirrors_valid = false;
 
-    // Rebuild the rebin() mirrors from _cells and _cell_lookup.
     void build_rebin_mirrors();
 
   public:
-    // Constructor. tree_balance_max_level_delta: see
-    // FmmConfig::tree_balance_max_level_delta; below 1 throws.
+    // tree_balance_max_level_delta: see FmmConfig; below 1 throws.
     // complete_octants: see FmmConfig::complete_octants.
     TreeBuilder( MPI_Comm comm, const int ncrit, const int max_depth,
                  const std::array<double, 6> bb_tolerance_factor,
@@ -390,15 +360,13 @@ class TreeBuilder
         MPI_Comm_rank( _comm, &_rank );
         MPI_Comm_size( _comm, &_comm_size );
 
-        // Check that max depth is not greater than Morton key storage size
         if ( _max_depth > 19 )
         {
             throw std::runtime_error(
-                "Canopy::TreeBuilder only supports depths up to 20!" );
+                "Canopy::TreeBuilder only supports depths up to 19!" );
         }
 
-        // 0 would mean every leaf at one depth: abandoning adaptivity, and
-        // far more likely a typo than a request.
+        // 0 would force every leaf to one depth: almost surely a typo.
         if ( _balance_max_level_delta < 1 )
             throw std::runtime_error(
                 "Canopy::TreeBuilder: tree_balance_max_level_delta must be "
@@ -407,27 +375,21 @@ class TreeBuilder
                 std::to_string( _balance_max_level_delta ) );
     }
 
-    // -----------------------------------------------------------------------
-    // Getters
-    // -----------------------------------------------------------------------
     const std::vector<CellInfo>& cells() const { return _cells; }
     const key_view_type& particle_keys() const { return _particle_keys; }
     const BoundingBox& root_box() const { return _root_box; }
     // Half-width of the root cell as built, domain units. Read this, never a
     // re-derivation from root_box(), which differs once quantized.
     double root_half_width() const { return _root_half_width; }
-    bool tree_valid() const { return _tree_valid; }
     int balance_max_level_delta() const { return _balance_max_level_delta; }
     bool complete_octants() const { return _complete_octants; }
     // What the balancing pass of the most recent build() did.
     const TreeBalanceStats& balance_stats() const { return _balance_stats; }
 
-    // Test hooks for the balancing pass. The pass bound is in refining passes
-    // (default 8 * (max_depth + 1)); exceeding it throws. The depth limit is
-    // the deepest depth the pass refines into (default max_depth); a leaf
-    // that must be refined but sits at it is reported, not refined. Through
-    // build() alone a leaf at max_depth is never the shallower side of a
-    // pair, so a lower limit is the only way to exercise that report.
+    // Test hooks for the balancing pass. The pass bound (default
+    // 8 * (max_depth + 1)) throws when exceeded. A leaf that must be refined
+    // but sits at the depth limit (default max_depth) is reported, not
+    // refined; a lower limit is the only way to exercise that report.
     void set_balance_max_passes( int passes )
     {
         if ( passes < 0 )
@@ -444,10 +406,9 @@ class TreeBuilder
         _balance_depth_limit = depth;
     }
 
-    // The smallest power of two >= hw, domain units; hw itself when it is
-    // already a power of two, or is not positive and finite. Exact: frexp
-    // gives hw = m 2^e with m in [0.5, 1), and m == 0.5 only for a power of
-    // two. Up, never down: a smaller root cell would not hold the particles.
+    // The smallest power of two >= hw (rounding up keeps every particle in
+    // the root cell); hw itself if not positive and finite. Exact: frexp
+    // gives hw = m 2^e with m in [0.5, 1), m == 0.5 only for a power of two.
     static double quantized_half_width( const double hw )
     {
         if ( !( hw > 0.0 ) || !std::isfinite( hw ) )
@@ -457,44 +418,35 @@ class TreeBuilder
         return m == 0.5 ? hw : std::ldexp( 1.0, e );
     }
 
-    // -----------------------------------------------------------------------
-    // Helpers
-    // -----------------------------------------------------------------------
-
-    // Determine which octant of a cell a point falls in based on point
-    // position relative to cell center.
+    // Octant bit 0 is x, bit 1 y, bit 2 z; set when the point is >= the
+    // centre on that axis.
     KOKKOS_INLINE_FUNCTION
     static int which_octant( double px, double py, double pz, double cx,
                              double cy, double cz );
 
-    // Compute child cell center given parent center, half_width, and octant
     KOKKOS_INLINE_FUNCTION
     static void child_center( double parent_cx, double parent_cy,
                               double parent_cz, double parent_hw, int octant,
                               double& cx, double& cy, double& cz );
 
-    // Compute global bounding box from distributed particles
+    // Collective. Aborts on a non-finite bounding box.
     template <class PositionType>
     BoundingBox compute_global_bounding_box( PositionType positions,
                                              int num_local_particles );
 
-    // Rebuild cell_lookup map of cell morton key to index into cells vector.
     void rebuild_cell_lookup();
 
-    // Walk each particle from the root of the tree down to its correct leaf.
-    // This runs on host because the tree structure is in _cells and
-    // _cell_lookup which are on the host. The resulting leaf keys are then
-    // copied back to the device view.
+    // Walk each particle from the root down to its leaf, on host (the tree
+    // lives in _cells), adding a leaf for a particle in a missing child.
     template <class PositionType>
     void reassign_all_particle_keys( PositionType positions,
                                      int num_local_particles );
 
-    // Merge 8 sibling leaves back into their parent only if the parent will
-    // have at least than ncrit*(1 - nc_tf) particles after merge.
-    // Return true if coarsened.
+    // Merge the children of parent_key_val, all leaves, into it if their
+    // total is <= ncrit * (1 - _ncrit_tf). Returns true if coarsened.
     bool try_coarsen( MortonKey parent_key_val );
 
-    // Split a leaf cell into an internal cell + 8 children
+    // Split a leaf into an internal cell + 8 empty leaf children.
     void refine_leaf( MortonKey leaf_key );
 
     // The balancing pass at the end of build(): refine every leaf more than
@@ -514,39 +466,21 @@ class TreeBuilder
                                  PositionType positions,
                                  int num_local_particles );
 
-    // -----------------------------------------------------------------------
-    // Main functions
-    // -----------------------------------------------------------------------
-
-    // build()
-    //
-    // Main entry point. Takes particle positions (a Cabana slice) and the
-    // number of local particles. Returns after all ranks agree on the tree
-    // topology and each rank's particles are tagged with their leaf cell key.
-    //
-    // After calling build():
-    //   - cells()           returns the global tree (vector of CellInfo)
-    //   - particle_keys()   returns a device view mapping particle index
-    //                       to the Morton key of its enclosing leaf cell
-    //   - root_box()        returns the global bounding box
-    //   - root_half_width() returns the root cell's half-width
-    //   - balance_stats()   reports the balancing pass, which runs last
-    //                       unless tree_balance_max_level_delta is off
-    //
-    // With complete_octants, every internal cell has all eight children; an
-    // empty child is a leaf with global_count 0 and is never split by the
-    // build. The balancing pass keeps complete octants: a leaf it refines
-    // gets all eight children.
+    // Collective. Builds the global tree (identical on every rank) from
+    // positions (a Cabana slice) and tags each local particle with its leaf
+    // key (particle_keys()); _cells ends in ascending key order. The
+    // balancing pass runs last unless tree_balance_max_level_delta is off.
+    // With complete_octants, every internal cell has all eight children, an
+    // empty one a leaf with global_count 0; balance keeps this.
     template <class PositionType>
     void build( PositionType positions, int num_local_particles );
 
-    // Check if particles have left the root bounding box
+    // Collective. True if any particle on any rank is outside root_box().
     template <class PositionType>
     bool needs_rebuild( PositionType positions, int num_local_particles ) const;
 
-    // rebin() — bin the particles into the tree of the last build(), on the
-    // execution space, without changing the cell list. Each particle descends
-    // from the root by which_octant, as in build(). A particle outside the
+    // Bin the particles into the tree of the last build(), on the execution
+    // space, without changing the cell list. A particle outside the
     // closed root cube, or one that reaches a missing child, is a stray: its
     // key is ROOT_KEY and it counts in no cell. Every cell's global_count is
     // set to its particle total over all ranks. Collective; both results are
@@ -555,24 +489,17 @@ class TreeBuilder
     template <class PositionType>
     RebinResult rebin( PositionType positions, int num_local_particles );
 
-    // update() — incremental tree adaptation. Does NOT balance: a tree that
-    // build() balanced can leave balance here. Solver changes the tree only
-    // through build().
+    // Incremental tree adaptation (refine, coarsen; full build() if the root
+    // box is left). Does not balance. Solver changes the tree only through
+    // build().
     template <class PositionType>
     UpdateResult update( PositionType positions, int num_local_particles );
 
-    // Permute _particle_keys by an externally-supplied permutation:
-    //   new_keys(i) = old_keys(perm(i)).
-    // Used by TreePartitioner::sort_particles_by_leaf to keep particle_keys
-    // consistent with the AoSoA reorder without re-running a full build()
-    // (the tree topology is unchanged across the sort).
+    // new_keys(i) = old_keys(perm(i)); keeps particle_keys in step with
+    // TreePartitioner::sort_particles_by_leaf's AoSoA reorder.
     void apply_particle_permutation(
         Kokkos::View<int*, memory_space> perm );
 };
-
-// ============================================================================
-// Implementation
-// ============================================================================
 
 template <class MemorySpace, class ExecutionSpace>
 KOKKOS_INLINE_FUNCTION int
@@ -639,7 +566,6 @@ TreeBuilder<MemorySpace, ExecutionSpace>::compute_global_bounding_box(
         Kokkos::Max<double>( local_max[1] ),
         Kokkos::Max<double>( local_max[2] ) );
 
-    // Copy Kokkos arrays into c-style arrays
     double lmin[3], lmax[3];
     for ( int i = 0; i < 3; i++ )
     {
@@ -651,11 +577,8 @@ TreeBuilder<MemorySpace, ExecutionSpace>::compute_global_bounding_box(
     MPI_Allreduce( lmin, box.min, 3, MPI_DOUBLE, MPI_MIN, _comm );
     MPI_Allreduce( lmax, box.max, 3, MPI_DOUBLE, MPI_MAX, _comm );
 
-    // Guard against non-finite particle coordinates (e.g. a divergent
-    // gravitational acceleration producing Inf/NaN positions). A non-finite
-    // bounding box silently degenerates the Morton-key / cell geometry and
-    // surfaces later as an opaque out-of-bounds GPU memory fault, so fail
-    // loudly here with an actionable message instead.
+    // A non-finite box (e.g. from divergent accelerations) would corrupt the
+    // cell geometry and surface later as an opaque GPU memory fault.
     for ( int d = 0; d < 3; ++d )
     {
         if ( !std::isfinite( box.min[d] ) || !std::isfinite( box.max[d] ) )
@@ -698,7 +621,7 @@ template <class PositionType>
 void TreeBuilder<MemorySpace, ExecutionSpace>::reassign_all_particle_keys(
     PositionType positions, int num_local_particles )
 {
-    // Workaround to copy a device-side slice into a host-side view
+    // A slice cannot be mirrored directly: copy it into a View first.
     using value_type = typename decltype( positions )::value_type;
     Kokkos::View<value_type* [3], memory_space> d_pos( "d_pos",
                                                        num_local_particles );
@@ -714,10 +637,8 @@ void TreeBuilder<MemorySpace, ExecutionSpace>::reassign_all_particle_keys(
     auto h_positions =
         Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), d_pos );
 
-    // Allocate host keys
     key_host_view_type h_keys( "h_particle_keys", num_local_particles );
 
-    // Find the root cell info
     auto root_it = _cell_lookup.find( ROOT_KEY );
     if ( root_it == _cell_lookup.end() )
     {
@@ -732,16 +653,14 @@ void TreeBuilder<MemorySpace, ExecutionSpace>::reassign_all_particle_keys(
         double py = h_positions( i, 1 );
         double pz = h_positions( i, 2 );
 
-        // Walk down from root
         MortonKey current = ROOT_KEY;
         while ( true )
         {
             auto it = _cell_lookup.find( current );
             if ( it == _cell_lookup.end() )
             {
-                // Cell doesn't exist in the tree — walk back to parent.
-                // This shouldn't happen after the fix below, but is a
-                // safety fallback.
+                // Unreachable (missing children are created below); fall
+                // back to the parent.
                 current = parent_key( current );
                 break;
             }
@@ -750,18 +669,14 @@ void TreeBuilder<MemorySpace, ExecutionSpace>::reassign_all_particle_keys(
             if ( ci.is_leaf )
                 break; // found the leaf
 
-            // Determine which child octant this particle falls into
             int oct = which_octant( px, py, pz, ci.center[0], ci.center[1],
                                     ci.center[2] );
             MortonKey child = child_key( current, oct );
 
-            // Check if this child exists
             auto child_it = _cell_lookup.find( child );
             if ( child_it == _cell_lookup.end() )
             {
-                // Child was pruned (empty at build time) but a particle
-                // has now moved into this octant. Create a new leaf cell
-                // for it so the particle has a proper leaf assignment.
+                // A child pruned as empty now holds a particle: add a leaf.
                 CellInfo new_leaf;
                 new_leaf.key = child;
                 new_leaf.depth = ci.depth + 1;
@@ -785,7 +700,6 @@ void TreeBuilder<MemorySpace, ExecutionSpace>::reassign_all_particle_keys(
         h_keys( i ) = current;
     }
 
-    // Copy back to device
     if ( static_cast<int>( _particle_keys.extent( 0 ) ) != num_local_particles )
     {
         _particle_keys = key_view_type( "particle_keys", num_local_particles );
@@ -797,22 +711,20 @@ template <class MemorySpace, class ExecutionSpace>
 bool TreeBuilder<MemorySpace, ExecutionSpace>::try_coarsen(
     MortonKey parent_key_val )
 {
-    // Can't coarsen root cell
+    // Key 0 is not a cell (it marks removed cells).
     if ( parent_key_val < ROOT_KEY )
         return false;
 
-    // Cell not in _cells
     auto parent_it = _cell_lookup.find( parent_key_val );
     if ( parent_it == _cell_lookup.end() )
         return false;
 
     CellInfo& parent_ci = _cells[parent_it->second];
 
-    // Parent must currently be a non-leaf cell
     if ( parent_ci.is_leaf )
         return false;
 
-    // All 8 children must exist and be leaves
+    // Every existing child must be a leaf; a missing (pruned) child holds 0.
     int total_count = 0;
     std::vector<MortonKey> child_keys_to_remove;
 
@@ -822,8 +734,6 @@ bool TreeBuilder<MemorySpace, ExecutionSpace>::try_coarsen(
         auto child_it = _cell_lookup.find( ck );
         if ( child_it == _cell_lookup.end() )
         {
-            // Child doesn't exist (was pruned). It had 0
-            // particles. We can still coarsen if we want.
             continue;
         }
 
@@ -835,16 +745,14 @@ bool TreeBuilder<MemorySpace, ExecutionSpace>::try_coarsen(
         child_keys_to_remove.push_back( ck );
     }
 
-    // Only coarsen if the combined count falls below the lower
-    // hysteresis threshold. This prevents thrashing: a cell that was
-    // just split won't immediately re-merge if a few particles leave.
+    // Hysteresis below ncrit: a just-split cell does not re-merge when a few
+    // particles leave.
     int coarsen_threshold = static_cast<int>( _ncrit * ( 1.0 - _ncrit_tf ) );
     if ( total_count > coarsen_threshold )
         return false;
 
-    // Remove children from lookup (mark for lazy cleanup)
-    // Don't actually erase from _cells to avoid invalidating indices.
-    // Instead mark them with key=0 and rebuild the lookup later.
+    // Mark children with key 0 instead of erasing, so _cells indices stay
+    // valid; update() erases them and rebuilds the lookup.
     for ( auto ck : child_keys_to_remove )
     {
         auto child_it = _cell_lookup.find( ck );
@@ -855,7 +763,6 @@ bool TreeBuilder<MemorySpace, ExecutionSpace>::try_coarsen(
         }
     }
 
-    // Convert parent back to leaf
     parent_ci.is_leaf = true;
     parent_ci.global_count = total_count;
 
@@ -878,10 +785,8 @@ void TreeBuilder<MemorySpace, ExecutionSpace>::refine_leaf( MortonKey leaf_key )
     if ( ci.depth >= _max_depth )
         return; // can't refine further
 
-    // Convert to internal cell
     ci.is_leaf = false;
 
-    // Create 8 children
     double parent_cx = ci.center[0];
     double parent_cy = ci.center[1];
     double parent_cz = ci.center[2];
@@ -910,12 +815,9 @@ template <class PositionType>
 void TreeBuilder<MemorySpace, ExecutionSpace>::build( PositionType positions,
                                                       int num_local_particles )
 {
-    // Compute global bounding box
     _root_box = compute_global_bounding_box( positions, num_local_particles );
 
-    // Expand the root box by per-face tolerance factors so particles have
-    // room to move before leaving the domain. _bb_tf is ordered
-    // {xmin, xmax, ymin, ymax, zmin, zmax}.
+    // Pad each face so particles have room to move before leaving the root.
     for ( int d = 0; d < 3; ++d )
     {
         double width = _root_box.max[d] - _root_box.min[d];
@@ -927,12 +829,11 @@ void TreeBuilder<MemorySpace, ExecutionSpace>::build( PositionType positions,
             _root_box.max[d] += tmax * width;
     }
 
-    // Coordinates of root box center
     double root_cx = 0.5 * ( _root_box.min[0] + _root_box.max[0] );
     double root_cy = 0.5 * ( _root_box.min[1] + _root_box.max[1] );
     double root_cz = 0.5 * ( _root_box.min[2] + _root_box.max[2] );
 
-    // Use the max dimension to compute the half-width of the root box
+    // The root cell is a cube spanning the widest axis.
     double root_hw = 0.0;
     for ( int d = 0; d < 3; ++d )
     {
@@ -944,12 +845,9 @@ void TreeBuilder<MemorySpace, ExecutionSpace>::build( PositionType positions,
         root_hw = quantized_half_width( root_hw );
     _root_half_width = root_hw;
 
-    // Initialize particle-to-cell mapping on device
     _particle_keys = key_view_type( "particle_keys", num_local_particles );
-    // All particles initially live in root box
     Kokkos::deep_copy( _particle_keys, ROOT_KEY );
 
-    // Clear existing topology
     _cells.clear();
 
     struct Cell
@@ -967,8 +865,9 @@ void TreeBuilder<MemorySpace, ExecutionSpace>::build( PositionType positions,
     // by the depth limit, not by ncrit.
     long long n_depth_limited = 0;
 
-    // Iteratively refine the root box until all cells have less than ncrit
-    // particles
+    // Level by level, split every cell holding more than ncrit particles
+    // over all ranks. Cells are appended depth by depth, so _cells ends in
+    // ascending key order.
     for ( int depth = 0; depth <= _max_depth; depth++ )
     {
         if ( cells_to_refine.empty() )
@@ -976,7 +875,6 @@ void TreeBuilder<MemorySpace, ExecutionSpace>::build( PositionType positions,
 
         int num_candidates = static_cast<int>( cells_to_refine.size() );
 
-        // Move candidate cells into views
         Kokkos::View<MortonKey*, memory_space> cand_keys( "cand_keys",
                                                           num_candidates );
         Kokkos::View<double* [3], memory_space> cand_centers( "cand_centers",
@@ -1052,15 +950,12 @@ void TreeBuilder<MemorySpace, ExecutionSpace>::build( PositionType positions,
             Kokkos::HostSpace(), local_counts );
         std::vector<int> global_counts( num_candidates );
 
-        // All reduce the number of particles in each cell.
         MPI_Allreduce( h_local_counts.data(), global_counts.data(),
                        num_candidates, MPI_INT, MPI_SUM, _comm );
 
         std::vector<int> should_split( num_candidates, 0 );
         std::vector<Cell> next_cells_to_refine;
 
-        // Loop over candidate cells. If there are globally greater than
-        // 'ncrit' particles in a candidate cell, refine the cell.
         for ( int c = 0; c < num_candidates; ++c )
         {
             // An empty cell is dropped, or with complete octants kept as an
@@ -1084,7 +979,6 @@ void TreeBuilder<MemorySpace, ExecutionSpace>::build( PositionType positions,
                 continue;
             }
 
-            // Get info for this cell
             CellInfo ci;
             ci.key = cells_to_refine[c].key;
             ci.depth = depth;
@@ -1094,8 +988,6 @@ void TreeBuilder<MemorySpace, ExecutionSpace>::build( PositionType positions,
             ci.half_width = cells_to_refine[c].half_width;
             ci.global_count = global_counts[c];
 
-            // Check if the cell should be refined, and add it to
-            // the list of cells.
             if ( global_counts[c] <= _ncrit || depth == _max_depth )
             {
                 if ( global_counts[c] > _ncrit )
@@ -1115,8 +1007,6 @@ void TreeBuilder<MemorySpace, ExecutionSpace>::build( PositionType positions,
                 double parent_hw = cells_to_refine[c].half_width;
                 double ch_hw = parent_hw * 0.5;
 
-                // Split cell into its 8 children and add them to
-                // next_cells_to_refine vector as refinement candidates.
                 for ( int oct = 0; oct < 8; oct++ )
                 {
                     Cell cell;
@@ -1130,7 +1020,7 @@ void TreeBuilder<MemorySpace, ExecutionSpace>::build( PositionType positions,
             }
         }
 
-        // Update particle keys to be in a child cell if the cell was split.
+        // Move particles of split cells to their child keys.
         Kokkos::View<int*, memory_space> splits( "splits", num_candidates );
         auto h_splits = Kokkos::create_mirror_view( splits );
         for ( int c = 0; c < num_candidates; ++c )
@@ -1157,8 +1047,6 @@ void TreeBuilder<MemorySpace, ExecutionSpace>::build( PositionType positions,
             } );
         Kokkos::fence();
 
-        // Move next_cells_to_refine into cells_to_refine for next
-        // iteration.
         cells_to_refine = std::move( next_cells_to_refine );
 
     } // end tree build loop
@@ -1176,7 +1064,6 @@ void TreeBuilder<MemorySpace, ExecutionSpace>::build( PositionType positions,
         std::fflush( stderr );
     }
 
-    // Build the host-side lookup map
     rebuild_cell_lookup();
 
     balance( positions, num_local_particles );
@@ -1546,7 +1433,6 @@ template <class PositionType>
 bool TreeBuilder<MemorySpace, ExecutionSpace>::needs_rebuild(
     PositionType positions, int num_local_particles ) const
 {
-    // Check against the root box
     double bmin0 = _root_box.min[0], bmin1 = _root_box.min[1],
            bmin2 = _root_box.min[2];
     double bmax0 = _root_box.max[0], bmax1 = _root_box.max[1],
@@ -1581,13 +1467,8 @@ UpdateResult
 TreeBuilder<MemorySpace, ExecutionSpace>::update( PositionType positions,
                                                   int num_local_particles )
 {
-    // Particles moved to different leaf
-    // Leaf cells split
-    // Cells coarsened
-    // Full rebuild due to bounding box change
     UpdateResult result = { 0, 0, 0, false };
 
-    // Step 0: If the tree was never built, do a full build
     if ( !_tree_valid )
     {
         build( positions, num_local_particles );
@@ -1595,8 +1476,6 @@ TreeBuilder<MemorySpace, ExecutionSpace>::update( PositionType positions,
         return result;
     }
 
-    // Step 1: Check if any particles escaped the root bounding box, which
-    // also requires a full rebuild
     if ( needs_rebuild( positions, num_local_particles ) )
     {
         build( positions, num_local_particles );
@@ -1604,15 +1483,8 @@ TreeBuilder<MemorySpace, ExecutionSpace>::update( PositionType positions,
         return result;
     }
 
-    // --------------------------------------------------------------------------
-    // Step 2: Detect which particles have left their current leaf cell.
-    // If so, it needs reassignment.
-    // --------------------------------------------------------------------------
-
-    // Build a device-side lookup for leaf cells.
-    // We need center and half_width for each leaf on the device.
-
-    // Collect leaf cells
+    // Count particles that have left their leaf, using a device copy of each
+    // leaf's centre and half-width.
     std::vector<MortonKey> leaf_keys_vec;
     std::vector<double> leaf_cx, leaf_cy, leaf_cz, leaf_hw;
     for ( const auto& ci : _cells )
@@ -1629,8 +1501,7 @@ TreeBuilder<MemorySpace, ExecutionSpace>::update( PositionType positions,
 
     int num_leaves = static_cast<int>( leaf_keys_vec.size() );
 
-    // Build a device version of _particle_keys hash map
-    // for leaf cells only: leaf key -> index into leaf arrays
+    // Leaf key -> index into the leaf arrays.
     Kokkos::UnorderedMap<MortonKey, int, memory_space> leaf_map( num_leaves *
                                                                  2 );
 
@@ -1641,7 +1512,6 @@ TreeBuilder<MemorySpace, ExecutionSpace>::update( PositionType positions,
     Kokkos::View<double*, memory_space> d_leaf_cz( "d_leaf_cz", num_leaves );
     Kokkos::View<double*, memory_space> d_leaf_hw( "d_leaf_hw", num_leaves );
 
-    // Create host mirrors, copy data, move to device.
     {
         auto h_lk = Kokkos::create_mirror_view( d_leaf_keys );
         auto h_cx = Kokkos::create_mirror_view( d_leaf_cx );
@@ -1670,8 +1540,6 @@ TreeBuilder<MemorySpace, ExecutionSpace>::update( PositionType positions,
         KOKKOS_LAMBDA( int j ) { leaf_map.insert( d_leaf_keys( j ), j ); } );
     Kokkos::fence();
 
-    // Check for each particle if it has moved into a new cell.
-    // Flag these and count them.
     Kokkos::View<int*, memory_space> escaped_flag( "escaped_flag",
                                                    num_local_particles );
     auto particle_keys = _particle_keys;
@@ -1685,8 +1553,7 @@ TreeBuilder<MemorySpace, ExecutionSpace>::update( PositionType positions,
             auto idx = leaf_map.find( my_key );
             if ( !leaf_map.valid_at( idx ) )
             {
-                // Particle's key doesn't correspond to a current leaf
-                // (tree structure changed). Mark as needing reassignment.
+                // Not a current leaf: the tree changed under the particle.
                 escaped_flag( i ) = 1;
                 count++;
                 return;
@@ -1702,7 +1569,6 @@ TreeBuilder<MemorySpace, ExecutionSpace>::update( PositionType positions,
             double py = positions( i, 1 );
             double pz = positions( i, 2 );
 
-            // Check if outside its cell
             if ( px < cx - hw || px > cx + hw || py < cy - hw || py > cy + hw ||
                  pz < cz - hw || pz > cz + hw )
             {
@@ -1713,30 +1579,20 @@ TreeBuilder<MemorySpace, ExecutionSpace>::update( PositionType positions,
         local_migrated );
     Kokkos::fence();
 
-    // Global count of migrated particles (for reporting)
     int global_migrated = 0;
     MPI_Allreduce( &local_migrated, &global_migrated, 1, MPI_INT, MPI_SUM,
                    _comm );
     result.particles_migrated = global_migrated;
 
-    // Step 3: If no particles migrated, return. The tree is unchanged.
     if ( global_migrated == 0 )
         return result;
 
-    // Step 4: Otherwise, reassign all particle keys by walking the tree.
-    // The cost is O(N * tree_depth). From here on the cell list may change.
+    // O(N * tree_depth). From here on the cell list may change.
     _rebin_mirrors_valid = false;
     reassign_all_particle_keys( positions, num_local_particles );
 
-    // ==================================================================
-    // Step 5: Recount particles per leaf cell (global)
-    //
-    // Since reassign_all_particle_keys may have created new leaf cells
-    // (for previously empty octants that now have particles), do the
-    // recount on the host side using the authoritative _cell_lookup.
-    // ==================================================================
-
-    // Reset all leaf counts
+    // Recount every leaf globally on host: reassign_all_particle_keys may
+    // have added leaves.
     for ( auto& ci : _cells )
     {
         if ( ci.is_leaf )
@@ -1746,14 +1602,12 @@ TreeBuilder<MemorySpace, ExecutionSpace>::update( PositionType positions,
     auto h_pkeys = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
                                                         _particle_keys );
 
-    // Local counts per cell key
     std::unordered_map<MortonKey, int> local_counts_map;
     for ( int i = 0; i < num_local_particles; ++i )
         local_counts_map[h_pkeys( i )]++;
 
-    // Gather all unique keys and their local counts for allreduce.
-    // Use allgather + merge since the number of unique keys is
-    // bounded by the (modest) number of leaf cells.
+    // Allgather the (key, count) pairs, padded to the largest rank's count
+    // with key 0, and merge.
     std::vector<MortonKey> count_keys;
     std::vector<int> count_vals;
     for ( auto& [k, v] : local_counts_map )
@@ -1796,15 +1650,12 @@ TreeBuilder<MemorySpace, ExecutionSpace>::update( PositionType positions,
             _cells[it->second].global_count = cnt;
     }
 
-    // ==================================================================
-    // Step 6: Refine leaves that now exceed ncrit
-    // ==================================================================
+    // Refine leaves that now exceed ncrit, recounting until none does.
     bool changed = true;
     while ( changed )
     {
         changed = false;
 
-        // Collect leaves that need refinement
         std::vector<MortonKey> to_refine;
         for ( const auto& ci : _cells )
         {
@@ -1825,13 +1676,9 @@ TreeBuilder<MemorySpace, ExecutionSpace>::update( PositionType positions,
         if ( !changed )
             break;
 
-        // After refinement, reassign particles and recount to see if
-        // new children also need splitting
         rebuild_cell_lookup();
         reassign_all_particle_keys( positions, num_local_particles );
 
-        // Recount for newly created leaves
-        // Reset all leaf counts to 0
         for ( auto& ci : _cells )
         {
             if ( ci.is_leaf )
@@ -1841,12 +1688,11 @@ TreeBuilder<MemorySpace, ExecutionSpace>::update( PositionType positions,
         auto h_pk = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
                                                          _particle_keys );
 
-        // Local counts
         std::unordered_map<MortonKey, int> local_leaf_counts;
         for ( int i = 0; i < num_local_particles; ++i )
             local_leaf_counts[h_pk( i )]++;
 
-        // Allreduce — gather all unique keys across ranks
+        // Same padded allgather + merge as above.
         std::vector<MortonKey> count_keys;
         std::vector<int> count_vals;
         for ( auto& [k, v] : local_leaf_counts )
@@ -1855,7 +1701,6 @@ TreeBuilder<MemorySpace, ExecutionSpace>::update( PositionType positions,
             count_vals.push_back( v );
         }
 
-        // Use allgather + merge (same small-set approach)
         int num_local_keys = static_cast<int>( count_keys.size() );
         int num_max_keys = 0;
         MPI_Allreduce( &num_local_keys, &num_max_keys, 1, MPI_INT, MPI_MAX,
@@ -1892,12 +1737,7 @@ TreeBuilder<MemorySpace, ExecutionSpace>::update( PositionType positions,
         }
     }
 
-    // ==================================================================
-    // Coarsen — check if sibling groups can be merged into a
-    // single parent cell
-    // ==================================================================
-
-    // Collect unique parent keys of all leaves
+    // Coarsen: try every parent of a leaf.
     std::unordered_set<MortonKey> candidate_parents;
     for ( const auto& ci : _cells )
     {
@@ -1913,14 +1753,13 @@ TreeBuilder<MemorySpace, ExecutionSpace>::update( PositionType positions,
 
     if ( result.cells_coarsened > 0 )
     {
-        // Remove zero-particle cells and rebuild lookup
+        // Erase the cells try_coarsen marked with key 0.
         _cells.erase( std::remove_if( _cells.begin(), _cells.end(),
                                       []( const CellInfo& ci )
                                       { return ci.key == 0; } ),
                       _cells.end() );
         rebuild_cell_lookup();
 
-        // Reassign particle keys one final time after coarsening
         reassign_all_particle_keys( positions, num_local_particles );
     }
 

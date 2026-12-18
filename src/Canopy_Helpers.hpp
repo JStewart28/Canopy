@@ -41,19 +41,14 @@ create_mirror_view_and_copy( MemorySpace, const SliceType& slice,
         // slice.extent(0) = num_soa, not particle count; use size() instead.
         auto ext0 = static_cast<int>( slice.size() );
 
-        // Allocate the destination first, in the target memory space with
-        // its native layout.
         dst_view_type dst_view( label, ext0 );
 
-        // Mirror of dst_view living in the slice's memory space. The mirror
-        // inherits dst_view's layout, so the eventual cross-space deep_copy
-        // is a plain memcpy with no transposition.
+        // The mirror inherits dst_view's layout, so the cross-space
+        // deep_copy below is a plain memcpy with no transposition.
         auto src_mirror =
             Kokkos::create_mirror_view( src_memory_space(), dst_view );
 
-        // Fill the mirror element-wise from the slice. This must run in the
-        // slice's execution space because that's the only space that can
-        // dereference the slice.
+        // Only the slice's execution space can dereference the slice.
         Kokkos::parallel_for(
             "SliceToView_1D",
             Kokkos::RangePolicy<src_execution_space>( 0, ext0 ),

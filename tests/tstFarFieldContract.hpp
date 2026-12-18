@@ -338,7 +338,7 @@ struct ContractFixture
         positions = Cabana::slice<Position>( particles );
         builder.build( positions, num_local );
 
-        comm_plan.build( builder.cells(), partitioner.ownership(),
+        comm_plan.build( builder.cells(),
                          partitioner.cell_owner_map(), replication_depth );
 
         upward.setup( builder.cells(), partitioner.cell_owner_map(),

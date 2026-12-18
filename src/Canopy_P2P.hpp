@@ -34,33 +34,16 @@
 namespace Canopy
 {
 
-// ============================================================================
-// P2P
+// Direct (near-field) interactions between each owned leaf and its P2P
+// neighbour leaves, added into caller-provided potential and gradient views.
+// Both kernels run one thread per target particle that writes only its own
+// output slot, so no atomics are needed.
 //
-// Computes direct (near-field) particle-particle interactions between
-// each leaf and its P2P neighbor leaves. Accumulates contributions into
-// caller-provided potential and gradient views so it composes naturally
-// with DownwardSweep's L2P output.
+// Ghost particles are gathered by a custom MPI exchange (not Cabana::Halo)
+// so they are grouped by source leaf.
 //
-// Newton's third law is applied to intra-leaf pairs only. Each pair
-// (i, j) with i < j within a leaf is computed once and updates both
-// endpoints via atomic accumulation. Inter-leaf pairs are computed
-// once per direction (one team writes to its own leaf's particles
-// without atomics).
-//
-// Ghost particle data is gathered from remote ranks via a custom MPI
-// exchange (not Cabana::Halo) so that ghost particles are grouped by
-// source leaf for efficient kernel access.
-//
-// Preconditions:
-//   - TreePartitioner::partition()/repartition() has been called.
-//   - TreePartitioner::sort_particles_by_leaf() has been called.
-//   - CommunicationPlan::build() has been called.
-//
-// Template Parameters:
-//   MemorySpace, ExecutionSpace - Kokkos memory/execution spaces
-//   KernelType                  - e.g. LaplaceKernel<double, P>
-// ============================================================================
+// Preconditions: TreePartitioner::partition()/repartition() and
+// sort_particles_by_leaf(), and CommunicationPlan::build(), have run.
 
 template <class MemorySpace, class ExecutionSpace, class KernelType>
 class P2P
@@ -73,20 +56,15 @@ class P2P
 
     static constexpr int NComps = KernelType::num_components;
 
-    // Ghost particle storage (grouped by ghost leaf)
     using position_view_type = Kokkos::View<scalar_type* [3], memory_space>;
     using charge_view_type = Kokkos::View<scalar_type* [NComps], memory_space>;
     using offset_view_type = Kokkos::View<int*, memory_space>;
 
-    // Output views (caller-owned, passed to execute())
     using potential_view_type =
         Kokkos::View<scalar_type* [NComps], memory_space>;
     using gradient_view_type =
         Kokkos::View<scalar_type* [NComps][3], memory_space>;
 
-    // -----------------------------------------------------------------------
-    // Constructor
-    // -----------------------------------------------------------------------
     P2P( MPI_Comm comm )
         : _comm( comm )
         , _num_ghost_particles( 0 )
@@ -95,38 +73,21 @@ class P2P
         MPI_Comm_size( _comm, &_comm_size );
     }
 
-    // -----------------------------------------------------------------------
-    // set_softening(): set the Plummer softening length eps used by the
-    // near-field kernel. The pairwise 1/r and 1/r^3 terms are evaluated
-    // with r^2 -> r^2 + eps^2, which bounds the force for close encounters
-    // (eps = 0 reproduces the unsoftened kernel). Stored squared so the
-    // device kernel does no extra work per pair.
-    // -----------------------------------------------------------------------
+    // Plummer softening length eps: pairwise terms use r^2 -> r^2 + eps^2,
+    // bounding the force for close encounters. eps = 0 is unsoftened.
     void set_softening( scalar_type eps )
     {
         _softening2 = eps * eps;
     }
 
-    // -----------------------------------------------------------------------
-    // setup()
-    //
-    // Build the exchange plan and allocate ghost buffers. Call once after
-    // partition + sort + comm_plan build. If tree topology or ownership
-    // changes, call setup() again.
-    //
-    // Parameters:
-    //   tree_builder  - provides cell info and particle_keys
-    //   partitioner   - provides ownership map and leaf_particle_offsets
-    //   comm_plan     - provides P2PPlan with neighbor_lists + exchange
-    // -----------------------------------------------------------------------
+    // Build the exchange plan and device neighbour lists. Call after
+    // partition + sort + comm_plan build, and again whenever tree topology or
+    // ownership changes. Borrows the partitioner's leaf_particle_offsets().
     void
     setup( const TreeBuilder<MemorySpace, ExecutionSpace>& tree_builder,
            const TreePartitioner<MemorySpace, ExecutionSpace>& partitioner,
            const CommunicationPlan<MemorySpace, ExecutionSpace>& comm_plan );
 
-    // -----------------------------------------------------------------------
-    // refresh_particles()
-    //
     // Take the partitioner's leaf_particle_offsets() after a
     // sort_particles_by_leaf on the cell list, ownership and communication
     // plan of the last setup(), and rebuild the particle -> league map on
@@ -134,22 +95,16 @@ class P2P
     //
     // Throws std::logic_error if the offsets' extent differs from that of
     // the last setup() (the cell count changed, so setup() is needed).
-    // -----------------------------------------------------------------------
     void refresh_particles(
         const TreePartitioner<MemorySpace, ExecutionSpace>& partitioner );
 
-    // -----------------------------------------------------------------------
-    // set_cell_occupancy()
-    //
-    // Record which cells hold particles (global_count > 0; only that field
-    // is read). From then on compact_neighbor_lists() drops every neighbour
-    // entry whose leaf is empty from the lists the kernels run; an empty
-    // leaf contributes nothing, so the results are unchanged. A call with
-    // the stored occupancy changes nothing.
+    // Record which cells hold particles (only global_count > 0 is read).
+    // From then on compact_neighbor_lists() drops neighbour entries whose
+    // leaf is empty; results are unchanged. A call with the stored occupancy
+    // changes nothing.
     //
     // Throws std::logic_error if setup() never ran and std::invalid_argument
     // if cells.size() differs from the cell count of the last setup().
-    // -----------------------------------------------------------------------
     void set_cell_occupancy( const std::vector<CellInfo>& cells )
     {
         if ( _leaf_particle_offsets.data() == nullptr )
@@ -192,14 +147,9 @@ class P2P
         return _cell_occupancy.generation;
     }
 
-    // -----------------------------------------------------------------------
-    // compact_neighbor_lists()
-    //
-    // With no occupancy set, returns at once and the kernels run the lists
-    // setup() built. Otherwise points the neighbour-list members at
-    // compacted copies of the built lists: per target league, the local and
-    // ghost entries whose leaf is empty are removed and the order of the
-    // rest is kept. Leagues and the particle -> league map are unchanged.
+    // With no occupancy set, a no-op. Otherwise points the neighbour-list
+    // members at copies of the built lists with empty-leaf entries removed,
+    // order kept; leagues and the particle -> league map are unchanged.
     // Recomputed only after setup() or an occupancy change. execute() calls
     // it first.
     //
@@ -208,7 +158,6 @@ class P2P
     // buffers), or if a built list shares storage with an output buffer.
     // Public because CUDA forbids extended lambdas in private member
     // functions.
-    // -----------------------------------------------------------------------
     void compact_neighbor_lists();
 
     // Local plus ghost neighbour entries the inter-leaf kernel runs.
@@ -218,39 +167,18 @@ class P2P
                static_cast<long long>( _ghost_nbr_leaf_idx.extent( 0 ) );
     }
 
-    // -----------------------------------------------------------------------
-    // execute()
-    //
-    // Run the P2P near-field computation:
-    //   1. Gather ghost particles from remote ranks.
-    //   2. Intra-leaf pairs with Newton's third law (atomic accumulation).
-    //   3. Inter-leaf pairs, one-way (no atomics needed).
-    //
-    // Contributions are ADDED to potential_out and gradient_out.
-    // compute_gradient controls whether the gradient branch runs;
-    // gradient_out may have zero extent if unused.
-    //
-    // Parameters:
-    //   positions         - Cabana slice of local particle positions
-    //   charges           - Cabana slice of local particle charges, shape
-    //                       (num_local, NComps) where NComps comes from
-    //                       KernelType::num_components. All NComps solves
-    //                       are evaluated in a single execute() call,
-    //                       sharing one ghost-particle halo exchange.
-    //   potential_out     - caller-owned output; P2P adds its contribution.
-    //   gradient_out      - caller-owned output (x, y, z); ignored if
-    //                       compute_gradient is false.
-    //   compute_gradient  - true to evaluate gradient contributions.
-    // -----------------------------------------------------------------------
+    // Gather ghosts (point-to-point with every peer, so all ranks call this
+    // together), then run the
+    // intra-leaf and inter-leaf kernels. Contributions are added to
+    // potential_out and gradient_out; gradient_out is untouched, and may
+    // have zero extent, when compute_gradient is false. charges has shape
+    // (num_local, NComps): all components share one ghost exchange.
     template <class PositionSlice, class ChargeSlice>
     void execute( const PositionSlice& positions, const ChargeSlice& charges,
                   const potential_view_type& potential_out,
                   const gradient_view_type& gradient_out,
                   bool compute_gradient );
 
-    // -----------------------------------------------------------------------
-    // Accessors
-    // -----------------------------------------------------------------------
     int num_ghost_particles() const { return _num_ghost_particles; }
     const position_view_type& ghost_positions() const
     {
@@ -263,61 +191,40 @@ class P2P
     int _rank;
     int _comm_size;
 
-    // Plummer softening length squared (eps^2). 0 => unsoftened kernel.
-    scalar_type _softening2 = static_cast<scalar_type>( 0 );
+    scalar_type _softening2 = static_cast<scalar_type>( 0 ); // eps^2
 
-    // -----------------------------------------------------------------------
-    // Borrowed references from the partitioner / tree
-    // -----------------------------------------------------------------------
+    // Borrowed from the partitioner.
     Kokkos::View<int*, memory_space> _leaf_particle_offsets; // (num_cells+1)
 
-    // -----------------------------------------------------------------------
-    // Ghost particle storage (grouped by ghost leaf)
-    // -----------------------------------------------------------------------
+    // Ghost particles, grouped by ghost leaf.
     int _num_ghost_particles;
     position_view_type _ghost_positions;  // (num_ghost_particles, 3)
-    charge_view_type _ghost_charges;      // (num_ghost_particles)
+    charge_view_type _ghost_charges;      // (num_ghost_particles, NComps)
     offset_view_type _ghost_leaf_offsets; // (num_ghost_leaves + 1)
 
-    // Persistent, grow-only staging buffers for the ghost-particle MPI
-    // exchange in gather_ghost_particles(). One stable registered region per
-    // direction (data buffer + pack index), reused every step so the CXI NIC
-    // registration cache does not churn. See Canopy_RegisteredBufferPool.hpp.
+    // Grow-only staging for gather_ghost_particles(), reused every step so
+    // the CXI NIC registration cache does not churn.
     detail::RegisteredBufferPool<scalar_type, memory_space> _ghost_send_pool;
     detail::RegisteredBufferPool<scalar_type, memory_space> _ghost_recv_pool;
     detail::RegisteredBufferPool<int, memory_space> _ghost_send_idx_pool;
     detail::RegisteredBufferPool<int, memory_space> _ghost_recv_idx_pool;
 
-    // -----------------------------------------------------------------------
-    // Exchange plan metadata (host-side)
-    // -----------------------------------------------------------------------
-
-    // Incoming ghost leaves, in the order they appear in the ghost buffer
+    // Incoming ghost leaves, in ghost-buffer order.
     std::vector<MortonKey> _ghost_leaf_keys;
     std::vector<int> _ghost_leaf_owners;
-    std::unordered_map<MortonKey, int> _ghost_leaf_key_to_idx;
 
-    // Outgoing sends: for each, (local cell index, destination rank)
     struct SendEntry
     {
         int cell_idx;
         int dest_rank;
-        MortonKey leaf_key; // retained for MPI tag computation
+        MortonKey leaf_key; // orders the per-peer pack
     };
     std::vector<SendEntry> _send_entries;
 
-    // -----------------------------------------------------------------------
-    // Neighbor lists for each local leaf, flattened on device.
-    //
-    // For each local leaf with cell index c, we store separately:
-    //   - local neighbor cell indices (particles accessed via
-    //     leaf_particle_offsets + main AoSoA)
-    //   - ghost neighbor leaf indices (particles accessed via
-    //     ghost_leaf_offsets + ghost views)
-    //
-    // The "self" leaf is handled in the intra-leaf kernel (Phase 1) and
-    // is not included in the inter-leaf neighbor list.
-    // -----------------------------------------------------------------------
+    // Per target league, CSR neighbour lists split into local cell indices
+    // (into leaf_particle_offsets) and ghost leaf indices (into
+    // _ghost_leaf_offsets). The target leaf itself is excluded; the
+    // intra-leaf kernel covers it.
     Kokkos::View<int*, memory_space> _local_leaf_cells; // target leaves
     Kokkos::View<int*, memory_space>
         _local_nbr_offsets; // prefix into local nbrs
@@ -328,20 +235,16 @@ class P2P
     Kokkos::View<int*, memory_space>
         _ghost_nbr_leaf_idx; // flat ghost neighbor indexes
 
-    // Maps each local particle index to its league (index into
-    // _local_leaf_cells). Entry is -1 for particles not owned by any local
-    // leaf. Built in setup(); used by inter-leaf kernel for flat
-    // thread-per-particle decomposition.
+    // Local particle -> league (index into _local_leaf_cells), -1 for a
+    // particle in no target leaf.
     Kokkos::View<int*, memory_space> _particle_to_league;
 
-    // Occupancy compaction state (set_cell_occupancy,
-    // compact_neighbor_lists). On a complete-octant tree setup() fills
-    // _d_ghost_leaf_cell (cell index of each ghost leaf), keeps handle
-    // copies of the built lists in _built_*, and allocates the _active_*
-    // output buffers sized to them; the members become subviews of these.
-    // _cell_occupancy holds only the public fields of the occupancy last
-    // handed in (generation 0: none); _own_cell_occupancy backs the
-    // std::vector<CellInfo> overload.
+    // Occupancy compaction state. setup() keeps handles to the built lists in
+    // _built_*; on a complete-octant tree it also fills _d_ghost_leaf_cell
+    // (cell index of each ghost leaf) and allocates the _active_* output
+    // buffers, of which the neighbour-list members become subviews.
+    // _cell_occupancy copies the occupancy last handed in (generation 0:
+    // none); _own_cell_occupancy backs the std::vector<CellInfo> overload.
     CellOccupancy<memory_space> _cell_occupancy;
     CellOccupancy<memory_space> _own_cell_occupancy;
     bool _nbr_active_stale = true;
@@ -356,9 +259,6 @@ class P2P
     Kokkos::View<int*, memory_space> _active_ghost_nbr_leaf_idx;
 
   public:
-    // -----------------------------------------------------------------------
-    // Internal helpers
-    // -----------------------------------------------------------------------
     void build_exchange_plan(
         const CommunicationPlan<MemorySpace, ExecutionSpace>& comm_plan,
         const std::unordered_map<MortonKey, int>& key_to_idx );
@@ -366,7 +266,6 @@ class P2P
     // ghost_cell: cell index of each ghost leaf (_ghost_leaf_keys order).
     void build_neighbor_lists_device(
         const CommunicationPlan<MemorySpace, ExecutionSpace>& comm_plan,
-        const std::unordered_map<MortonKey, int>& cell_key_to_idx,
         const std::vector<int>& ghost_cell );
 
     template <class PositionSlice, class ChargeSlice>
@@ -435,53 +334,38 @@ int compact_nbr_list_by_occupancy( const OccView& occ,
 
 } // namespace detail
 
-// ============================================================================
-// Implementation
-// ============================================================================
-
 template <class MemorySpace, class ExecutionSpace, class KernelType>
 void P2P<MemorySpace, ExecutionSpace, KernelType>::setup(
     const TreeBuilder<MemorySpace, ExecutionSpace>& tree_builder,
     const TreePartitioner<MemorySpace, ExecutionSpace>& partitioner,
     const CommunicationPlan<MemorySpace, ExecutionSpace>& comm_plan )
 {
-    // Borrow leaf offsets from the partitioner
     _leaf_particle_offsets = partitioner.leaf_particle_offsets();
 
-    // Build a host-side key -> cell_idx map for convenience
     const auto& cells = tree_builder.cells();
     std::unordered_map<MortonKey, int> key_to_idx;
     key_to_idx.reserve( cells.size() );
     for ( int i = 0; i < static_cast<int>( cells.size() ); i++ )
         key_to_idx[cells[i].key] = i;
 
-    // Build exchange plan (ghost recv / send lists), resolving cell indices
     build_exchange_plan( comm_plan, key_to_idx );
 
-    // Cell index of each ghost leaf, -1 where its key is not in `cells`. An
-    // indexed plan and a complete-octant tree need every one resolved.
-    const bool indexed_plan = comm_plan.has_p2p_neighbor_csr();
     std::vector<int> ghost_cell( _ghost_leaf_keys.size(), -1 );
     for ( std::size_t g = 0; g < _ghost_leaf_keys.size(); ++g )
     {
         auto it = key_to_idx.find( _ghost_leaf_keys[g] );
-        if ( it != key_to_idx.end() )
-            ghost_cell[g] = it->second;
-        else if ( indexed_plan || tree_builder.complete_octants() )
+        if ( it == key_to_idx.end() )
             throw std::logic_error(
                 "P2P::setup: a ghost leaf key is not in the cell list" );
+        ghost_cell[g] = it->second;
     }
 
-    // Build neighbor lists on device (maps target leaf -> local + ghost
-    // neighbors): from the plan's CSR on an indexed plan, through key_to_idx
-    // and _ghost_leaf_key_to_idx otherwise.
     {
         CANOPY_SCOPED_TIMER_DETAILED(
             Canopy::Profiling::TIMER_P2P_SETUP_NBR_LISTS );
-        build_neighbor_lists_device( comm_plan, key_to_idx, ghost_cell );
+        build_neighbor_lists_device( comm_plan, ghost_cell );
     }
 
-    // Build particle -> league mapping for the flat inter-leaf kernel.
     {
         auto leaf_off_h = Kokkos::create_mirror_view_and_copy(
             Kokkos::HostSpace(), _leaf_particle_offsets );
@@ -654,15 +538,6 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::refresh_particles(
         } );
 }
 
-// --------------------------------------------------------------------------
-// build_exchange_plan
-//
-// Ingest the P2PPlan from CommunicationPlan:
-//   - ghost_leaf_keys + ghost_leaf_owners -> our recv list
-//   - send_leaves                         -> our send list
-//
-// Resolves send cell indices using the provided key_to_idx map.
-// --------------------------------------------------------------------------
 template <class MemorySpace, class ExecutionSpace, class KernelType>
 void P2P<MemorySpace, ExecutionSpace, KernelType>::build_exchange_plan(
     const CommunicationPlan<MemorySpace, ExecutionSpace>& comm_plan,
@@ -670,16 +545,9 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::build_exchange_plan(
 {
     const auto& p2p = comm_plan.p2p_plan();
 
-    // Ghost receive list
     _ghost_leaf_keys = p2p.ghost_leaf_keys;
     _ghost_leaf_owners = p2p.ghost_leaf_owners;
 
-    _ghost_leaf_key_to_idx.clear();
-    _ghost_leaf_key_to_idx.reserve( _ghost_leaf_keys.size() );
-    for ( int i = 0; i < static_cast<int>( _ghost_leaf_keys.size() ); i++ )
-        _ghost_leaf_key_to_idx[_ghost_leaf_keys[i]] = i;
-
-    // Send list — resolve cell indices now
     _send_entries.clear();
     _send_entries.reserve( p2p.send_leaves.size() );
     for ( const auto& ct : p2p.send_leaves )
@@ -695,34 +563,17 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::build_exchange_plan(
     }
 }
 
-// --------------------------------------------------------------------------
-// build_neighbor_lists_device
-//
-// For each leaf we own (target), build the list of its neighbors,
-// partitioned into:
-//   - local neighbors (owned by us): reference local cell indices
-//   - ghost neighbors (owned by remote): reference indices into the
-//     ghost buffer
-//
-// An indexed plan is walked through its CSR in ascending target index, each
-// source classified by a per-cell ghost-buffer index; a hash-driven plan's
-// neighbor_lists through _ghost_leaf_key_to_idx and cell_key_to_idx. Each
-// target's neighbours keep key order either way, and each particle sums
-// only its own league's list, so target order does not reach the result.
-//
-// Self is EXCLUDED from both neighbor lists. Intra-leaf pairs are
-// handled by Phase 1 of the kernel via _local_leaf_cells.
-// --------------------------------------------------------------------------
+// Walks the plan's CSR in ascending target index, splitting each target's
+// sources (self excluded) into local cells and ghost-buffer indices; each
+// list keeps key order.
 template <class MemorySpace, class ExecutionSpace, class KernelType>
 void P2P<MemorySpace, ExecutionSpace, KernelType>::build_neighbor_lists_device(
     const CommunicationPlan<MemorySpace, ExecutionSpace>& comm_plan,
-    const std::unordered_map<MortonKey, int>& cell_key_to_idx,
     const std::vector<int>& ghost_cell )
 {
     const auto& p2p = comm_plan.p2p_plan();
     const int nleaves = static_cast<int>( p2p.neighbor_lists.size() );
 
-    // Collect target leaves (those we own) and flatten neighbor lists
     std::vector<int> target_cells;
     std::vector<int> local_offsets;
     std::vector<int> local_flat;
@@ -736,79 +587,44 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::build_neighbor_lists_device(
     local_offsets.push_back( 0 );
     ghost_offsets.push_back( 0 );
 
-    if ( comm_plan.has_p2p_neighbor_csr() )
+    // The CSR indexes the plan's `cells`, which must be the cells the
+    // leaf particle offsets describe (num_cells + 1 entries each).
+    const auto& csr = comm_plan.p2p_neighbor_csr();
+    const std::size_t n_offsets = _leaf_particle_offsets.extent( 0 );
+    if ( csr.offsets.size() != n_offsets &&
+         ( !csr.sources.empty() || !ghost_cell.empty() ) )
+        throw std::logic_error(
+            "P2P::build_neighbor_lists_device: the plan's P2P CSR has " +
+            std::to_string( csr.offsets.size() ) +
+            " offsets, the leaf particle offsets " +
+            std::to_string( n_offsets ) );
+    // -1 for a cell that is not a ghost.
+    std::vector<int> cell_ghost( n_offsets, -1 );
+    for ( std::size_t g = 0; g < ghost_cell.size(); ++g )
+        cell_ghost[ghost_cell[g]] = static_cast<int>( g );
+
+    local_flat.reserve( csr.sources.size() );
+    const int n_targets = static_cast<int>( csr.offsets.size() ) - 1;
+    for ( int t = 0; t < n_targets; ++t )
     {
-        // The CSR indexes the plan's `cells`, which must be the cells the
-        // leaf particle offsets describe (num_cells + 1 entries each).
-        const auto& csr = comm_plan.p2p_neighbor_csr();
-        const std::size_t n_offsets = _leaf_particle_offsets.extent( 0 );
-        if ( csr.offsets.size() != n_offsets &&
-             ( !csr.sources.empty() || !ghost_cell.empty() ) )
-            throw std::logic_error(
-                "P2P::build_neighbor_lists_device: the plan's P2P CSR has " +
-                std::to_string( csr.offsets.size() ) +
-                " offsets, the leaf particle offsets " +
-                std::to_string( n_offsets ) );
-        // Ghost-buffer index per cell, -1 for a cell that is not a ghost.
-        std::vector<int> cell_ghost( n_offsets, -1 );
-        for ( std::size_t g = 0; g < ghost_cell.size(); ++g )
-            cell_ghost[ghost_cell[g]] = static_cast<int>( g );
-
-        local_flat.reserve( csr.sources.size() );
-        const int n_targets = static_cast<int>( csr.offsets.size() ) - 1;
-        for ( int t = 0; t < n_targets; ++t )
+        const int first = csr.offsets[t];
+        const int last = csr.offsets[t + 1];
+        if ( first == last )
+            continue;
+        target_cells.push_back( t );
+        for ( int n = first; n < last; ++n )
         {
-            const int first = csr.offsets[t];
-            const int last = csr.offsets[t + 1];
-            if ( first == last )
+            const int s = csr.sources[n];
+            if ( s == t )
                 continue;
-            target_cells.push_back( t );
-            for ( int n = first; n < last; ++n )
-            {
-                const int s = csr.sources[n];
-                if ( s == t )
-                    continue;
-                const int g = cell_ghost[s];
-                if ( g >= 0 )
-                    ghost_flat.push_back( g );
-                else
-                    local_flat.push_back( s );
-            }
-            local_offsets.push_back( static_cast<int>( local_flat.size() ) );
-            ghost_offsets.push_back( static_cast<int>( ghost_flat.size() ) );
+            const int g = cell_ghost[s];
+            if ( g >= 0 )
+                ghost_flat.push_back( g );
+            else
+                local_flat.push_back( s );
         }
-    }
-    else
-    {
-        for ( const auto& [target_key, neighbors] : p2p.neighbor_lists )
-        {
-            auto tit = cell_key_to_idx.find( target_key );
-            if ( tit == cell_key_to_idx.end() )
-                continue;
-            target_cells.push_back( tit->second );
-
-            for ( MortonKey nk : neighbors )
-            {
-                if ( nk == target_key )
-                    continue; // exclude self (handled by Phase 1)
-
-                // Is nk a local cell (owned by us) or a ghost?
-                auto g_it = _ghost_leaf_key_to_idx.find( nk );
-                if ( g_it != _ghost_leaf_key_to_idx.end() )
-                {
-                    ghost_flat.push_back( g_it->second );
-                }
-                else
-                {
-                    auto l_it = cell_key_to_idx.find( nk );
-                    if ( l_it != cell_key_to_idx.end() )
-                        local_flat.push_back( l_it->second );
-                }
-            }
-
-            local_offsets.push_back( static_cast<int>( local_flat.size() ) );
-            ghost_offsets.push_back( static_cast<int>( ghost_flat.size() ) );
-        }
+        local_offsets.push_back( static_cast<int>( local_flat.size() ) );
+        ghost_offsets.push_back( static_cast<int>( ghost_flat.size() ) );
     }
 
     const int ntargets = static_cast<int>( target_cells.size() );
@@ -837,16 +653,8 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::build_neighbor_lists_device(
     (void)ntargets; // silence unused warning
 }
 
-// --------------------------------------------------------------------------
-// gather_ghost_particles
-//
-// Custom MPI exchange to populate ghost buffers:
-//   1. Exchange particle counts per ghost leaf via MPI point-to-point.
-//   2. Compute ghost buffer offsets (prefix sum).
-//   3. Allocate ghost buffers.
-//   4. Pack local particle data per send, MPI_Isend; post MPI_Irecv into
-//      temp buffers; wait; unpack into ghost views.
-// --------------------------------------------------------------------------
+// Exchange per-leaf particle counts (tag 0), size the ghost views, then
+// exchange packed positions and charges (tag 1), one message per peer each.
 template <class MemorySpace, class ExecutionSpace, class KernelType>
 template <class PositionSlice, class ChargeSlice>
 void P2P<MemorySpace, ExecutionSpace, KernelType>::gather_ghost_particles(
@@ -859,11 +667,9 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::gather_ghost_particles(
     const int num_ghost_leaves = static_cast<int>( _ghost_leaf_keys.size() );
     const int num_send_entries = static_cast<int>( _send_entries.size() );
 
-    // Group sends/receives by peer rank, sorted by MortonKey so that both
-    // sides agree on the in-buffer order without an extra metadata exchange.
-    // One MPI_Isend / MPI_Irecv per peer instead of one per leaf — the
-    // per-leaf pattern exhausts the MPI request freelist at large
-    // particle counts.
+    // Group by peer, sorted by MortonKey so both sides agree on buffer order
+    // without a metadata exchange. One request per peer, not per leaf, which
+    // would exhaust the MPI request freelist at scale.
     std::map<int, std::vector<std::pair<MortonKey, int>>> sends_by_peer_kv;
     for ( int i = 0; i < num_send_entries; i++ )
         sends_by_peer_kv[_send_entries[i].dest_rank].emplace_back(
@@ -884,7 +690,7 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::gather_ghost_particles(
                        const std::pair<MortonKey, int>& b )
                    { return a.first < b.first; } );
 
-    // --- Count exchange phase (one message per peer, host-side) ---
+    // Count exchange (host-side).
     std::map<int, std::vector<int>> recv_count_bufs;
     std::vector<MPI_Request> recv_count_reqs;
     recv_count_reqs.reserve( recvs_by_peer_kv.size() );
@@ -923,7 +729,6 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::gather_ghost_particles(
         MPI_Waitall( send_count_reqs.size(), send_count_reqs.data(),
                      MPI_STATUSES_IGNORE );
 
-    // Scatter received per-peer counts into per-ghost-leaf array
     std::vector<int> recv_counts( num_ghost_leaves, 0 );
     for ( const auto& kv : recvs_by_peer_kv )
     {
@@ -932,7 +737,6 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::gather_ghost_particles(
             recv_counts[kv.second[i].second] = buf[i];
     }
 
-    // Build ghost offsets and allocate ghost buffers
     _ghost_leaf_offsets = Kokkos::View<int*, memory_space>(
         "ghost_leaf_offsets", num_ghost_leaves + 1 );
     auto h_goff = Kokkos::create_mirror_view( _ghost_leaf_offsets );
@@ -951,7 +755,6 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::gather_ghost_particles(
     }
     else
     {
-        // Ensure views have valid zero-extent storage even when no ghosts
         _ghost_positions = position_view_type( "ghost_positions", 0 );
         _ghost_charges = charge_view_type( "ghost_charges", 0 );
     }
@@ -960,19 +763,12 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::gather_ghost_particles(
     MPI_Datatype mpi_scalar =
         ( sizeof( scalar_type ) == 8 ) ? MPI_DOUBLE : MPI_FLOAT;
 
-    // --- Particle data exchange (one message per peer, device-side pack) ---
-    //
-    // Pack and unpack run on the execution space of the views; the .data()
-    // pointers passed to MPI are device pointers on GPU backends. This
-    // requires MPICH_GPU_SUPPORT_ENABLED=1 at runtime on GPU backends
-    // (Cray MPICH on Slingshot/HSN). On host backends the pointers are
-    // host pointers and no env var is needed.
+    // Particle data exchange. Pack/unpack run on device, so MPI gets device
+    // pointers on GPU backends (needs MPICH_GPU_SUPPORT_ENABLED=1).
     const int n_send_peers = static_cast<int>( sends_by_peer_kv.size() );
     const int n_recv_peers = static_cast<int>( recvs_by_peer_kv.size() );
 
-    // Per-peer buffers are unmanaged sub-ranges of the persistent grow-only
-    // pools (one registered region per direction) instead of fresh per-peer
-    // allocations — this keeps the CXI NIC registration footprint bounded.
+    // Per-peer buffers are unmanaged sub-ranges of the pools.
     using uidx_view_type =
         Kokkos::View<int*, memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
     using ubuf_view_type = Kokkos::View<scalar_type*, memory_space,
@@ -988,8 +784,7 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::gather_ghost_particles(
     std::vector<int> recv_peer_ranks( n_recv_peers );
     std::vector<size_t> recv_peer_nparticles( n_recv_peers );
 
-    // --- Send: size the pools first (so the base address is stable for every
-    // subview handed out below), then carve per-peer ranges and pack indices.
+    // Size each pool before carving subviews so its base address is stable.
     {
         std::vector<size_t> send_peer_off( n_send_peers ); // particle offset
         size_t total_send = 0;
@@ -1040,7 +835,6 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::gather_ghost_particles(
         }
     }
 
-    // --- Recv: size the pools, carve per-peer ranges, then post receives.
     std::vector<MPI_Request> recv_data_reqs;
     recv_data_reqs.reserve( n_recv_peers );
     {
@@ -1095,7 +889,6 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::gather_ghost_particles(
         }
     }
 
-    // Pack send buffers on device.
     for ( int q = 0; q < n_send_peers; q++ )
     {
         const size_t n = send_peer_nparticles[q];
@@ -1123,7 +916,6 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::gather_ghost_particles(
     }
     Kokkos::fence();
 
-    // Post sends with device pointers.
     std::vector<MPI_Request> send_data_reqs;
     send_data_reqs.reserve( n_send_peers );
     for ( int q = 0; q < n_send_peers; q++ )
@@ -1145,7 +937,6 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::gather_ghost_particles(
         MPI_Waitall( send_data_reqs.size(), send_data_reqs.data(),
                      MPI_STATUSES_IGNORE );
 
-    // Unpack on device.
     auto ghost_pos_v = _ghost_positions;
     auto ghost_chg_v = _ghost_charges;
     for ( int q = 0; q < n_recv_peers; q++ )
@@ -1173,9 +964,6 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::gather_ghost_particles(
     Kokkos::fence();
 }
 
-// --------------------------------------------------------------------------
-// execute
-// --------------------------------------------------------------------------
 template <class MemorySpace, class ExecutionSpace, class KernelType>
 template <class PositionSlice, class ChargeSlice>
 void P2P<MemorySpace, ExecutionSpace, KernelType>::execute(
@@ -1188,26 +976,11 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::execute(
     CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_P2P_TOTAL );
     compact_neighbor_lists();
 
-    // Plummer softening: r^2 -> r^2 + eps^2 in every pairwise term. With
-    // eps == 0 this is the unsoftened kernel and the r2 < 1e-24
-    // self-coincidence guard below still fires; with eps > 0 the guard
-    // never trips because r2 + eps2 >= eps2 > 0.
+    // The r2 < 1e-24 guard skips coincident pairs whatever eps.
     const scalar_type eps2 = _softening2;
 
-    // ------------------------------------------------------------------
-    // 1. Gather ghost particles
-    // ------------------------------------------------------------------
     gather_ghost_particles( positions, charges );
 
-    // ------------------------------------------------------------------
-    // 2. Phase 1: intra-leaf pairs with Newton's third law
-    //
-    // Launch one team per local leaf. Team threads iterate over pair
-    // indices (i, j) with i < j. Because team threads from one team
-    // may both target the same output slot (e.g., pair (0,1) and pair
-    // (0,2) both update particle 0), we use atomics within the leaf.
-    // Contention is bounded by the number of particles in a single leaf.
-    // ------------------------------------------------------------------
     auto leaf_offsets = _leaf_particle_offsets;
     auto local_leaf_cells = _local_leaf_cells;
 
@@ -1217,12 +990,9 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::execute(
         CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_P2P_INTRA_KERNEL );
         if ( num_target_leaves > 0 )
         {
-        // Particle-centric intra-leaf kernel. Each thread handles one
-        // local particle pi: it iterates all other particles in pi's leaf
-        // and accumulates into pi's own output slot (single-writer, no
-        // atomics). 2x FLOPs vs the Newton-3rd-law pair scheme, but
-        // avoids the unified-memory atomic-contention hang observed on
-        // MI300A APUs under the previous TeamPolicy+atomic_add design.
+        // Intra-leaf: one thread per particle, summing over the rest of its
+        // leaf into its own slot. Twice the FLOPs of a Newton's-third-law
+        // pair scheme, but no atomics, whose contention hangs MI300A APUs.
         auto particle_to_league_v = _particle_to_league;
         const int n_local_intra = static_cast<int>( positions.size() );
 
@@ -1290,7 +1060,6 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::execute(
                     }
                 }
 
-                // Single-writer: no atomic needed.
                 for ( int c = 0; c < NComps; c++ )
                 {
                     potential_out( pi, c ) += phi[c];
@@ -1307,17 +1076,8 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::execute(
         } // if ( num_target_leaves > 0 )
     } // TIMER_P2P_INTRA_KERNEL
 
-    // ------------------------------------------------------------------
-    // 3. Phase 2: inter-leaf pairs (one-way, no atomics needed)
-    //
-    // For each local target leaf, iterate over:
-    //   - Local neighbors (other leaves on this rank)
-    //   - Ghost neighbors (leaves from remote ranks)
-    //
-    // Team parallelism: one team per target leaf. Team threads over
-    // target particles. Each team writes only to its own target's
-    // output slots — no contention with other teams.
-    // ------------------------------------------------------------------
+    // Inter-leaf: one thread per particle over its league's local and ghost
+    // neighbour leaves, writing only its own slot.
     auto local_nbr_off = _local_nbr_offsets;
     auto local_nbr_idx = _local_nbr_cell_idx;
     auto ghost_nbr_off = _ghost_nbr_offsets;
@@ -1358,7 +1118,6 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::execute(
                     gz[c] = static_cast<scalar_type>( 0 );
                 }
 
-                // --- Local neighbors ---
                 const int l_start = local_nbr_off( league );
                 const int l_end = local_nbr_off( league + 1 );
                 for ( int nn = l_start; nn < l_end; nn++ )
@@ -1399,7 +1158,6 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::execute(
                     }
                 }
 
-                // --- Ghost neighbors ---
                 const int g_start = ghost_nbr_off( league );
                 const int g_end = ghost_nbr_off( league + 1 );
                 for ( int nn = g_start; nn < g_end; nn++ )
@@ -1433,7 +1191,6 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::execute(
                     }
                 }
 
-                // Single-writer: no atomic needed
                 for ( int c = 0; c < NComps; c++ )
                 {
                     potential_out( pi, c ) += phi[c];
@@ -1452,21 +1209,11 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::execute(
     } // TIMER_P2P_TOTAL
 
 #if CANOPY_PROFILING_LEVEL >= 3
-    // Diagnostic (level 3 only): re-run the inter-leaf kernel into scratch
-    // outputs (warm: identical distribution and already-allocated neighbor /
-    // ghost buffers) and count the inter-leaf trip pairs. Placed OUTSIDE the
-    // TIMER_P2P_TOTAL scope so it never inflates the production totals; the
-    // per-execute locals from that scope are therefore re-derived from members
-    // here. A fast rerun vs the timed kernel implies the first launch paid a
-    // one-time first-touch / allocation cost; an equally slow rerun implies
-    // genuinely heavier kernel work at this step. The real potential_out /
-    // gradient_out are untouched, so the solve results are unchanged.
-    //
-    // The kernel body is duplicated here (rather than shared via a local
-    // lambda) because nvcc forbids defining an extended __device__ lambda
-    // (KOKKOS_LAMBDA) inside another lambda; a direct parallel_for in this
-    // member-function scope is well-formed. It compiles to nothing below
-    // level 3, so production builds carry no duplication.
+    // Diagnostic: re-run the inter-leaf kernel warm into scratch outputs and
+    // count inter-leaf pairs, outside TIMER_P2P_TOTAL. A rerun much faster
+    // than the timed kernel points to a first-touch/allocation cost. Results
+    // are unchanged. The body is duplicated because nvcc forbids a
+    // KOKKOS_LAMBDA inside another lambda.
     {
         const int n_local_d = static_cast<int>( positions.size() );
         if ( n_local_d > 0 )

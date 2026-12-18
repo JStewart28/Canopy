@@ -38,17 +38,9 @@
 namespace Canopy
 {
 
-// ============================================================================
-// Ownership constants
-// ============================================================================
-
-// Cells at or above the replication cutoff depth are owned by all ranks.
-// This value indicates shared (replicated) ownership.
+// Owner of an internal cell at depth <= replication_depth: replicated on all
+// ranks.
 static constexpr int OWNER_SHARED = -1;
-
-// ============================================================================
-// CellOwnership
-// ============================================================================
 
 struct CellOwnership
 {
@@ -56,13 +48,8 @@ struct CellOwnership
     int owner_rank;
 };
 
-// ============================================================================
-// PartitionBand
-//
-// A contiguous range of tree depths [depth_lo, depth_hi] (inclusive) whose
-// cells share one ParMETIS balance constraint.
-// ============================================================================
-
+// Tree depths [depth_lo, depth_hi] (inclusive) whose cells share one ParMETIS
+// balance constraint.
 struct PartitionBand
 {
     int depth_lo;
@@ -92,10 +79,6 @@ inline uint64_t owner_map_hash( const std::unordered_map<MortonKey, int>& owners
     return h;
 }
 
-// ============================================================================
-// RedistributeResult
-// ============================================================================
-
 struct RedistributeResult
 {
     int particles_sent;
@@ -103,25 +86,11 @@ struct RedistributeResult
     int num_local_after;
 };
 
-// ============================================================================
-// TreePartitioner
-//
-// Given a globally-agreed adaptive octree (from TreeBuilder), partitions
-// every non-shared cell (each leaf, and each internal cell deeper than
-// replication_depth) across MPI ranks with a distributed ParMETIS graph
-// partition, keeps cells at depth <= replication_depth replicated, migrates
-// particles to their owning ranks, and sorts particles by leaf cell index.
-// docs/design.md, "Load Balancing", describes the graph.
-//
-// Sort-by-leaf invariant (after partition/repartition + sort_by_leaf):
-//   For each cell index i, particles in that cell live in the AoSoA at
-//   contiguous indices [leaf_particle_offsets(i), leaf_particle_offsets(i+1)).
-//   Cells this rank does not own have zero-length ranges.
-//
-// Template Parameters:
-//   MemorySpace, ExecutionSpace - Kokkos memory/execution spaces
-// ============================================================================
-
+// Partitions every non-shared cell of TreeBuilder's global tree (each leaf,
+// and each internal cell deeper than replication_depth) across ranks with a
+// ParMETIS graph partition, keeps internal cells at depth <=
+// replication_depth replicated, migrates particles to their owning ranks, and
+// sorts them by leaf. docs/design.md, "Load Balancing", describes the graph.
 template <class MemorySpace, class ExecutionSpace>
 class TreePartitioner
 {
@@ -129,19 +98,11 @@ class TreePartitioner
     using memory_space = MemorySpace;
     using execution_space = ExecutionSpace;
 
-    // -----------------------------------------------------------------------
-    // Constructor
-    //
-    // replication_depth: cells at depth <= this value are replicated on all
-    //     ranks (OWNER_SHARED). Deeper cells get unique owners. Typical
-    //     values should 2-4. At depth 3 there are at most 585 cells (1 + 8 +
-    //     64 + 512), so the allreduce cost at coarse layers
-    //     is relatively small.
-    //
-    // imbalance_tolerance: allowed relative excess of each balance
-    //     constraint's per-rank load over its mean (e.g., 0.05 means max/mean
-    //     <= 1.05); passed to ParMETIS as ubvec
-    // -----------------------------------------------------------------------
+    // replication_depth: internal cells at depth <= this are replicated on all
+    //     ranks (OWNER_SHARED); typically 2-4 (depth 3 has at most 585
+    //     cells, so the coarse-level allreduce stays small).
+    // imbalance_tolerance: allowed max/mean - 1 of each balance constraint's
+    //     per-rank load (0.05: max/mean <= 1.05); ParMETIS ubvec.
     TreePartitioner( MPI_Comm comm, int replication_depth = 3,
                      double imbalance_tolerance = 0.05 )
         : _comm( comm )
@@ -152,15 +113,10 @@ class TreePartitioner
         MPI_Comm_size( _comm, &_comm_size );
     }
 
-    // -----------------------------------------------------------------------
-    // Accessors
-    // -----------------------------------------------------------------------
-
-    // Full ownership map, indexed parallel to tree_builder.cells()
+    // Indexed like tree_builder.cells()
     const std::vector<CellOwnership>& ownership() const { return _ownership; }
 
-    // Lookup owner of a specific cell by Morton key.
-    // Returns OWNER_SHARED for replicated cells, or the owning rank.
+    // The owning rank, or OWNER_SHARED for replicated or unknown cells.
     int cell_owner( MortonKey key ) const
     {
         auto it = _cell_owner_map.find( key );
@@ -169,13 +125,11 @@ class TreePartitioner
         return OWNER_SHARED;
     }
 
-    // Access the full owner map (for CommunicationPlan)
     const std::unordered_map<MortonKey, int>& cell_owner_map() const
     {
         return _cell_owner_map;
     }
 
-    // Replication depth (for CommunicationPlan)
     int replication_depth() const { return _replication_depth; }
 
     // Depth bands of the most recent partition: constraint 1 + b weighs the
@@ -185,29 +139,17 @@ class TreePartitioner
 
     int num_local_particles() const { return _num_local_after; }
 
-    // -----------------------------------------------------------------------
-    // leaf_particle_offsets()
-    //
-    // View of size (num_cells + 1). For cell index i, particles in that
-    // leaf live at indices [offsets(i), offsets(i+1)) in the sorted AoSoA.
-    // Cells that are not owned by this rank (or aren't leaves) have
-    // zero-length ranges.
-    //
-    // Valid only after sort_particles_by_leaf() has been called following
-    // partition()/repartition() and builder.build().
-    // -----------------------------------------------------------------------
+    // Size num_cells + 1: the particles of cell i are at
+    // [offsets(i), offsets(i+1)) in the sorted AoSoA; cells this rank does
+    // not own, and internal cells, have empty ranges. Valid after
+    // sort_particles_by_leaf().
     const Kokkos::View<int*, memory_space>& leaf_particle_offsets() const
     {
         return _leaf_particle_offsets;
     }
 
-    // -----------------------------------------------------------------------
-    // particle_leaf_cell_idx()
-    //
-    // View of size num_local_particles. For particle p (in sorted order),
-    // particle_leaf_cell_idx(p) is the cell index of p's containing leaf.
-    // Convenient for kernels that need the leaf index of each particle.
-    // -----------------------------------------------------------------------
+    // Size num_local_particles: the cell index of each (sorted) particle's
+    // leaf.
     const Kokkos::View<int*, memory_space>& particle_leaf_cell_idx() const
     {
         return _particle_leaf_cell_idx;
@@ -218,19 +160,15 @@ class TreePartitioner
     int sorted_key_table_builds() const { return _sorted_key_table_builds; }
 
   private:
-    // MPI
     MPI_Comm _comm;
     int _rank;
     int _comm_size;
 
-    // Parameters
     int _replication_depth;
     double _imbalance_tolerance;
 
-    // Output: ownership for each cell
     std::vector<CellOwnership> _ownership;
 
-    // Fast lookup: MortonKey -> owner rank
     std::unordered_map<MortonKey, int> _cell_owner_map;
 
     // Cell assignment from the most recent partition_cells() call, plus the
@@ -242,10 +180,8 @@ class TreePartitioner
     // Depth bands of the most recent partition_cells() call.
     std::vector<PartitionBand> _bands;
 
-    // Post-migration local particle count
     int _num_local_after;
 
-    // Sort outputs (valid after sort_particles_by_leaf)
     Kokkos::View<int*, memory_space> _leaf_particle_offsets;
     Kokkos::View<int*, memory_space> _particle_leaf_cell_idx;
 
@@ -258,141 +194,91 @@ class TreePartitioner
     std::vector<MortonKey> _sorted_cell_keys_source;
     int _sorted_key_table_builds = 0;
 
-    // Persistent, grow-only staging buffers for the coalesced particle
-    // migration in migrate_particles(). One stable registered device region
-    // per direction (send/recv tuple data), reused across every rebalance so
-    // the CXI NIC registration footprint stays O(1) per direction regardless
-    // of peer count — the same treatment coalesced_view_exchange and the P2P
-    // ghost gather already give the solve() exchanges. The data pools are
-    // byte-typed because the AoSoA tuple type is only known inside the
-    // migrate_particles template method; per call they are reinterpreted to
-    // an unmanaged View of that tuple type. The int pool holds the packed
-    // send-index list. See Canopy_RegisteredBufferPool.hpp.
+    // Persistent, grow-only staging buffers for migrate_particles(): one
+    // registered device region per direction, reused across rebalances, so
+    // NIC registrations stay O(1) per direction regardless of peer count.
+    // The data pools are bytes, reinterpreted per call as the AoSoA tuple
+    // type (known only in the template); the int pool holds the send indices.
     detail::RegisteredBufferPool<char, memory_space> _migrate_send_pool;
     detail::RegisteredBufferPool<char, memory_space> _migrate_recv_pool;
     detail::RegisteredBufferPool<int, memory_space> _migrate_send_idx_pool;
 
   public:
-    // -----------------------------------------------------------------------
-    // partition_cells
-    //
     // ParMETIS graph partition of every non-shared cell. adaptive selects
     // ParMETIS_V3_AdaptiveRepart starting from the current _cell_owner_map;
     // otherwise ParMETIS_V3_PartKway from a block distribution. Collective.
     // Returns non-shared cell MortonKey -> owning rank, identical on every
     // rank. Throws std::runtime_error if ranks disagree on the vertex count,
     // ParMETIS fails on any rank, or a part falls outside [0, comm_size).
-    // -----------------------------------------------------------------------
     std::unordered_map<MortonKey, int>
     partition_cells( const std::vector<CellInfo>& cells, bool adaptive );
 
-    // -----------------------------------------------------------------------
-    // vote_internal_owners
-    //
     // The majority-vote rule: each internal cell deeper than
     // replication_depth goes to the rank owning the most descendant particles
     // (leaf global_count), ties to the lowest rank. Reads only the leaf
     // entries of owners. Returns internal cell MortonKey -> rank for every
     // such cell with a voting descendant.
-    // -----------------------------------------------------------------------
     std::unordered_map<MortonKey, int>
     vote_internal_owners( const std::vector<CellInfo>& cells,
                           const std::unordered_map<MortonKey, int>& owners ) const;
 
-    // -----------------------------------------------------------------------
-    // derive_internal_ownership
-    //
     // Fills _ownership and _cell_owner_map for cells. Every leaf must have an
     // entry in owners (throws otherwise). Internal cells at depth <=
     // replication_depth are OWNER_SHARED; deeper ones take their owners entry
     // if present, else the vote rule.
-    // -----------------------------------------------------------------------
     void derive_internal_ownership(
         const std::vector<CellInfo>& cells,
         const std::unordered_map<MortonKey, int>& owners );
 
-    // -----------------------------------------------------------------------
-    // migrate_particles — coalesced, registration-bounded particle migration
-    // (RegisteredBufferPool-backed; one registered region per direction)
-    // -----------------------------------------------------------------------
+    // Collective. Sends each particle to the owner of its leaf
+    // (_cell_owner_map); OWNER_SHARED or unknown keys stay. Returns the
+    // number sent. The AoSoA becomes (kept ++ received), in no specified
+    // order: callers rebuild keys and re-sort.
     template <class AoSoAType>
     int migrate_particles(
         const TreeBuilder<MemorySpace, ExecutionSpace>& tree_builder,
         AoSoAType& particles, int num_local_particles_before );
 
-    // -----------------------------------------------------------------------
-    // partition() — initial partitioning
-    // -----------------------------------------------------------------------
+    // Initial partition_cells (PartKway) and particle migration.
     template <class AoSoAType>
     void
     partition( const TreeBuilder<MemorySpace, ExecutionSpace>& tree_builder,
                AoSoAType& particles, int num_local_particles_before );
 
-    // -----------------------------------------------------------------------
-    // redistribute() — lightweight per-timestep migration
-    // -----------------------------------------------------------------------
+    // Migration under the current ownership, without re-partitioning.
     template <class AoSoAType>
     RedistributeResult
     redistribute( const TreeBuilder<MemorySpace, ExecutionSpace>& tree_builder,
                   AoSoAType& particles, int num_local_particles_before );
 
-    // -----------------------------------------------------------------------
-    // repartition() — full re-partitioning after tree topology change
-    // -----------------------------------------------------------------------
+    // Adaptive re-partition from the current owners, then migration.
     template <class AoSoAType>
     void
     repartition( const TreeBuilder<MemorySpace, ExecutionSpace>& tree_builder,
                  AoSoAType& particles, int num_local_particles_before );
 
-    // -----------------------------------------------------------------------
-    // refresh_ownership_for_current_tree()
-    //
-    // Re-populate _cell_owner_map against tree_builder.cells() WITHOUT
-    // re-partitioning and WITHOUT migrating particles. Every non-shared cell
-    // present in the cached assignment of the most recent partition_cells()
-    // call keeps its partitioned owner. A leaf absent from it goes to the
-    // rank holding the most local particles in that leaf (one Allgather of
-    // per-leaf counts), and an absent internal cell to the vote rule. This
-    // keeps cell_owner_map consistent with the final cells passed to
-    // comm_plan.build, fixing the phantom-send M2M plan that arises when the
-    // post-migration build produces a different tree than the pre-partition
-    // build.
-    // -----------------------------------------------------------------------
+    // Collective. Re-derive ownership for tree_builder.cells() without
+    // re-partitioning or migrating, so cell_owner_map matches the cells
+    // passed to comm_plan.build even when the post-migration build differs
+    // from the partitioned tree. Cells in the cached partition_cells()
+    // assignment keep their owner; a new leaf goes to the rank holding most
+    // of its particles (lowest rank on ties, one Allgather); a new internal
+    // cell takes the vote rule.
     template <class AoSoAType>
     void refresh_ownership_for_current_tree(
         const TreeBuilder<MemorySpace, ExecutionSpace>& tree_builder,
         AoSoAType& particles );
 
-    // -----------------------------------------------------------------------
-    // sort_particles_by_leaf()
-    //
-    // Sorts the AoSoA so that particles in the same leaf cell are contiguous.
-    // Builds _leaf_particle_offsets and _particle_leaf_cell_idx.
-    //
-    // Preconditions:
-    //   - partition() or repartition() has been called.
-    //   - builder.build() or builder.rebin() has been called on the current
-    //     particles (so particle_keys reflect the current AoSoA order).
-    //     Throws std::logic_error if particle_keys() and the AoSoA differ in
-    //     size.
-    //
-    // Postconditions:
-    //   - The AoSoA has been permuted. Particles are grouped by leaf cell.
-    //   - _leaf_particle_offsets is populated.
-    //   - _particle_leaf_cell_idx is populated.
-    //   - builder.particle_keys() is permuted in place to match the new AoSoA
-    //     order (tree topology is unchanged across the sort, so re-running a
-    //     full builder.build() just to refresh key order is unnecessary).
-    // -----------------------------------------------------------------------
+    // Groups the AoSoA by leaf and fills leaf_particle_offsets() and
+    // particle_leaf_cell_idx(); permutes builder.particle_keys() to match.
+    // Requires partition() or repartition(), then build() or rebin() on the
+    // current particles; throws std::logic_error if particle_keys() and the
+    // AoSoA differ in size.
     template <class AoSoAType>
     void sort_particles_by_leaf(
         TreeBuilder<MemorySpace, ExecutionSpace>& tree_builder,
         AoSoAType& particles );
 };
-
-// ============================================================================
-// Implementation
-// ============================================================================
 
 namespace impl
 {
@@ -457,8 +343,7 @@ TreePartitioner<MemorySpace, ExecutionSpace>::partition_cells(
         // Bands: the non-shared depths replication_depth+1 .. deepest, split into
         // min(3, count) contiguous groups of near-equal depth count. A band with
         // fewer than 4 cells per rank is dropped: ParMETIS cannot balance it, and
-        // trying costs every other constraint, the particle one included
-        // (fix-hang-rebalance-progress-log.md, H2 partitioner arm).
+        // trying costs every other constraint, the particle one included.
         _bands.clear();
         {
             const int n_depths = std::max( 0, deepest - _replication_depth );
@@ -550,9 +435,8 @@ TreePartitioner<MemorySpace, ExecutionSpace>::partition_cells(
         // traffic), and same-depth face/edge/corner neighbours (near-field and
         // M2L proximity). A parent-child edge weighs 27 and a neighbour edge 1, so
         // one parent-child edge outweighs all 26 neighbours of a cell; with unit
-        // weights ParMETIS cuts more parent-child pairs than the vote rule
-        // (fix-hang-rebalance-progress-log.md, H2 partitioner arm). Symmetric by
-        // construction.
+        // weights ParMETIS cuts more parent-child pairs than the vote rule.
+        // Symmetric by construction.
         constexpr idx_t parent_child_weight = 27;
         const idx_t g_lo = vtxdist[_rank];
         n_local = vtxdist[_rank + 1] - g_lo;
@@ -754,16 +638,6 @@ TreePartitioner<MemorySpace, ExecutionSpace>::partition_cells(
         int no_leaf = 0;
         for ( int r = 0; r < _comm_size; ++r )
             no_leaf += ( leaves_per_rank[r] == 0 );
-        { // H2 SCRATCH: granularity lower bound and greedy (LPT) bound
-            std::vector<double> lw; double tot = 0; // H2 SCRATCH
-            for ( int m = 0; m < n; ++m ) if ( cells[vtx[m]].is_leaf ) { lw.push_back( cells[vtx[m]].global_count ); tot += lw.back(); } // H2 SCRATCH
-            std::sort( lw.rbegin(), lw.rend() ); // H2 SCRATCH
-            std::vector<double> bins( _comm_size, 0.0 ); // H2 SCRATCH
-            for ( double w : lw ) *std::min_element( bins.begin(), bins.end() ) += w; // H2 SCRATCH
-            std::fprintf( stderr, "[H2SCR] np=%d nleaves=%zu lb=%.4f lpt=%.4f\n", _comm_size, lw.size(), // H2 SCRATCH
-                std::max( 1.0, lw.empty() ? 0.0 : lw[0] * _comm_size / tot ), // H2 SCRATCH
-                *std::max_element( bins.begin(), bins.end() ) * _comm_size / tot ); // H2 SCRATCH
-        } // H2 SCRATCH
         std::fprintf(
             stderr,
             "[Canopy diag] partition method=%s np=%d nverts=%d B=%d bands=%s "
@@ -882,53 +756,24 @@ int TreePartitioner<MemorySpace, ExecutionSpace>::migrate_particles(
     const TreeBuilder<MemorySpace, ExecutionSpace>& tree_builder,
     AoSoAType& particles, int num_local_particles_before )
 {
-    // ----------------------------------------------------------------------
-    // Coalesced, registration-bounded particle migration.
-    //
-    // Replaces the former Cabana::Distributor / Cabana::migrate path, whose
-    // send/recv staging buffers lived inside Cabana and handed O(peers)
-    // distinct device pointers to GPU-aware MPI per migrate — exhausting the
-    // CXI NIC registration cache (GTL dreg_evict NO_SPACE) during a many-way
-    // Rebalance at scale.
-    //
-    // Instead we pack outgoing AoSoA tuples into per-peer subviews of ONE
-    // persistent registered send region and post one MPI_Isend per peer; the
-    // matching MPI_Irecv land in ONE persistent registered recv region. Peak
-    // concurrent registrations are therefore O(1) per direction regardless of
-    // peer count or rollup state — the same structure coalesced_view_exchange
-    // and the P2P ghost gather already use.
-    //
-    // The MPI element type is one whole tuple (MPI_Type_contiguous over
-    // sizeof(tuple_type) bytes) and the message count is the tuple count, so a
-    // single peer's payload can exceed 2 GiB without overflowing MPI's signed
-    // int count — this sidesteps the upstream 32-bit Distributor byte-count
-    // overflow and removes the "Patched Cabana required" constraint here.
-    //
-    // Migrate semantics preserved: destinations come from host particle_keys
-    // looked up in _cell_owner_map (kept on this rank for OWNER_SHARED or
-    // unresolved keys); the AoSoA is resized to (kept + received); num_sent is
-    // the count of particles destined for a different rank. The within-AoSoA
-    // order after migration is unspecified — every caller in Canopy_Solver.hpp
-    // immediately rebuilds keys and re-sorts by leaf, so no order is required
-    // downstream.
-    // ----------------------------------------------------------------------
+    // Outgoing tuples are packed into per-peer slices of one persistent
+    // registered send region, one MPI_Isend per peer, and received into one
+    // registered recv region: O(1) NIC registrations per direction, where
+    // per-peer buffers exhaust the CXI registration cache at scale.
     using tuple_type = typename AoSoAType::tuple_type;
     using umtuple_view = Kokkos::View<tuple_type*, memory_space,
                                       Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
 
-    // Copy particle keys to host to compute each particle's destination rank.
     auto particle_keys = tree_builder.particle_keys();
     auto h_keys = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
                                                        particle_keys );
 
-    // dest[i] = owning rank of particle i (== _rank means keep local).
     std::vector<int> dest( num_local_particles_before, _rank );
     std::vector<int> send_counts( _comm_size, 0 );
     int num_sent = 0;
     for ( int i = 0; i < num_local_particles_before; i++ )
     {
         auto it = _cell_owner_map.find( h_keys( i ) );
-        // OWNER_SHARED (-1) or unresolved key -> keep on current rank.
         if ( it != _cell_owner_map.end() && it->second >= 0 )
         {
             const int owner = it->second;
@@ -941,8 +786,6 @@ int TreePartitioner<MemorySpace, ExecutionSpace>::migrate_particles(
         }
     }
 
-    // Discover incoming counts: every rank learns how many tuples each source
-    // will send it. One Alltoall of comm_size ints — bounded and collective.
     std::vector<int> recv_counts( _comm_size, 0 );
     MPI_Alltoall( send_counts.data(), 1, MPI_INT, recv_counts.data(), 1,
                   MPI_INT, _comm );
@@ -969,16 +812,13 @@ int TreePartitioner<MemorySpace, ExecutionSpace>::migrate_particles(
         }
     }
 
-    // Fast path: this rank neither sends nor receives. Everything stays in
-    // place in its current order; no rebuild needed.
     if ( total_send == 0 && total_recv == 0 )
     {
         _num_local_after = num_local_particles_before;
         return num_sent;
     }
 
-    // ---- Build the packed send-index list (host), grouped by peer in the
-    // same ascending-rank order used for the pool offsets. ----
+    // Send indices grouped by peer, in the pool-offset order.
     _migrate_send_idx_pool.reserve( total_send );
     auto send_idx = _migrate_send_idx_pool.subview( 0, total_send );
     if ( total_send > 0 )
@@ -996,8 +836,7 @@ int TreePartitioner<MemorySpace, ExecutionSpace>::migrate_particles(
         Kokkos::deep_copy( send_idx, h_send_idx );
     }
 
-    // ---- Size the registered tuple regions up front so every subview handed
-    // out below has a stable base address. ----
+    // Reserve up front so every pointer below stays valid.
     _migrate_send_pool.reserve( total_send * sizeof( tuple_type ) );
     _migrate_recv_pool.reserve( total_recv * sizeof( tuple_type ) );
     umtuple_view send_buf(
@@ -1007,7 +846,6 @@ int TreePartitioner<MemorySpace, ExecutionSpace>::migrate_particles(
         reinterpret_cast<tuple_type*>( _migrate_recv_pool.data() ),
         total_recv );
 
-    // ---- Pack outgoing tuples on device into the one send region. ----
     if ( total_send > 0 )
     {
         auto src = particles;
@@ -1023,8 +861,8 @@ int TreePartitioner<MemorySpace, ExecutionSpace>::migrate_particles(
         Kokkos::fence();
     }
 
-    // ---- Exchange. One MPI element = one whole tuple; count = tuple count,
-    // so a >2 GiB per-peer payload never overflows the signed int count. ----
+    // One MPI element is one tuple, so a >2 GiB per-peer payload does not
+    // overflow the int count.
     MPI_Datatype tuple_dtype;
     MPI_Type_contiguous( static_cast<int>( sizeof( tuple_type ) ), MPI_BYTE,
                          &tuple_dtype );
@@ -1056,7 +894,6 @@ int TreePartitioner<MemorySpace, ExecutionSpace>::migrate_particles(
                      MPI_STATUSES_IGNORE );
     MPI_Type_free( &tuple_dtype );
 
-    // ---- Rebuild the AoSoA as (kept particles) ++ (received particles). ----
     int num_kept = 0;
     for ( int i = 0; i < num_local_particles_before; i++ )
         if ( dest[i] == _rank )
@@ -1139,8 +976,7 @@ RedistributeResult TreePartitioner<MemorySpace, ExecutionSpace>::redistribute(
 
     result.num_local_after = _num_local_after;
 
-    // particles_received = new count - (old count - sent)
-    // i.e., the particles we have now minus the ones we kept
+    // Received = now held - kept.
     result.particles_received =
         _num_local_after - ( num_before - result.particles_sent );
 
@@ -1164,18 +1000,6 @@ void TreePartitioner<MemorySpace, ExecutionSpace>::repartition(
     migrate_particles( tree_builder, particles, num_local_particles_before );
 }
 
-// --------------------------------------------------------------------------
-// refresh_ownership_for_current_tree
-//
-// Re-populate _cell_owner_map against the current tree using the cached
-// cell assignment from the most recent partition_cells() call. Particles
-// are NOT migrated; ParMETIS is NOT re-run.
-//
-// For cells present in the cached assignment: reuse the cached owner.
-// For leaves NOT in it (e.g., a coarsened tree where a former-internal cell
-// is now a leaf): vote based on local particle counts via a single Allgather
-// of per-leaf vote vectors. Internal cells NOT in it take the vote rule.
-// --------------------------------------------------------------------------
 template <class MemorySpace, class ExecutionSpace>
 template <class AoSoAType>
 void TreePartitioner<MemorySpace, ExecutionSpace>::
@@ -1186,7 +1010,6 @@ void TreePartitioner<MemorySpace, ExecutionSpace>::
     const auto& cells = tree_builder.cells();
     (void)particles; // current implementation only needs particle_keys
 
-    // Collect leaves that need a new owner (not in cache).
     std::vector<MortonKey> new_leaf_keys;
     std::unordered_map<MortonKey, int> new_leaf_idx;
     for ( const auto& c : cells )
@@ -1200,14 +1023,10 @@ void TreePartitioner<MemorySpace, ExecutionSpace>::
     }
     const int n_new = static_cast<int>( new_leaf_keys.size() );
 
-    // Start from the cache and add entries for new leaves. Owner of a new
-    // leaf = rank with the most local particles in that leaf, broken by
-    // lowest rank on ties.
     std::unordered_map<MortonKey, int> owners = _cached_cell_owners;
 
     if ( n_new > 0 )
     {
-        // Tally local particles per new leaf.
         auto particle_keys = tree_builder.particle_keys();
         auto h_keys = Kokkos::create_mirror_view_and_copy(
             Kokkos::HostSpace(), particle_keys );
@@ -1221,8 +1040,7 @@ void TreePartitioner<MemorySpace, ExecutionSpace>::
                 local_counts[it->second]++;
         }
 
-        // Allgather every rank's per-leaf counts so each rank can pick
-        // the same owner deterministically.
+        // Every rank sees all counts, so all pick the same owner.
         std::vector<long long> all_counts(
             static_cast<size_t>( n_new ) * _comm_size, 0 );
         MPI_Allgather( local_counts.data(), n_new, MPI_LONG_LONG,
@@ -1245,7 +1063,6 @@ void TreePartitioner<MemorySpace, ExecutionSpace>::
             owners[new_leaf_keys[i]] = best_rank;
         }
 
-        // Update the cache so subsequent refreshes are cheap.
         for ( int i = 0; i < n_new; i++ )
             _cached_cell_owners[new_leaf_keys[i]] = owners[new_leaf_keys[i]];
     }
@@ -1256,7 +1073,7 @@ void TreePartitioner<MemorySpace, ExecutionSpace>::
     if ( _rank == 0 && Profiling::reporting_enabled() )
     {
         // Non-shared cells of the current tree that are absent from the
-        // partitioned assignment and so fell back to a vote (R9).
+        // partitioned assignment and so fell back to a vote.
         int non_shared = 0;
         int fallback = n_new;
         for ( const auto& c : cells )
@@ -1278,17 +1095,6 @@ void TreePartitioner<MemorySpace, ExecutionSpace>::
 #endif
 }
 
-// --------------------------------------------------------------------------
-// sort_particles_by_leaf
-//
-// Approach:
-//   1. On host, read tree_builder.particle_keys() and map each particle's
-//      key to a cell index.
-//   2. Build the sort permutation that groups particles by cell index.
-//   3. Apply the permutation to the AoSoA via Cabana::permute (which uses
-//      an Cabana::Distributor pattern but locally).
-//   4. Build leaf_particle_offsets as a prefix sum of per-cell counts.
-// --------------------------------------------------------------------------
 template <class MemorySpace, class ExecutionSpace>
 template <class AoSoAType>
 void TreePartitioner<MemorySpace, ExecutionSpace>::sort_particles_by_leaf(
@@ -1299,22 +1105,14 @@ void TreePartitioner<MemorySpace, ExecutionSpace>::sort_particles_by_leaf(
     const int num_cells = static_cast<int>( cells.size() );
     const int N = static_cast<int>( particles.size() );
 
-    // Device counting sort, avoiding Cabana::sortByKey/binByKey (both route
-    // through Kokkos::BinSort, whose 1e8-wide atomic bin-count scatter faults
-    // on the MI300A unified-memory path at 4e8 particles — see MI300A
-    // investigation bug 4). Uses bounded Kokkos::atomic_add into num_cells-wide
-    // counters (same pattern as LaplaceKernel M2M/L2L), NOT BinSort's pattern.
-    //
-    // Steps (all parallel):
-    //   1. Sorted (key,cell_idx) lookup, built on host and copied to device
-    //      only when the cell keys changed since the last build. Binary search
-    //      per particle → cell_of_d.
-    //   2. Atomic per-cell count → cell_counts_d; exclusive scan → offsets_d.
-    //   3. Atomic scatter into perm using offsets_d + per-cell running counter.
-    //   4. Fill _particle_leaf_cell_idx on device from offsets_d.
-    // Within-cell order in perm is unspecified (atomic_fetch_add ordering);
-    // downstream consumers (P2P leaf iteration, P2M sums) only need the
-    // [offsets(c), offsets(c+1)) grouping, not a specific within-cell order.
+    // Device counting sort over num_cells counters. Not Cabana::sortByKey or
+    // binByKey: their Kokkos::BinSort scatter faults on MI300A unified memory
+    // at 4e8 particles.
+    //   1. Binary search of a sorted (key, cell index) table, rebuilt on host
+    //      only when the cell keys change -> cell_of_d.
+    //   2. Atomic per-cell count; exclusive scan -> offsets_d.
+    //   3. Atomic scatter into perm from offsets_d + a per-cell counter.
+    // Within-cell order is unspecified; consumers need only the grouping.
 
     bool keys_changed =
         _sorted_cell_keys_source.size() != static_cast<size_t>( num_cells );
@@ -1445,7 +1243,7 @@ void TreePartitioner<MemorySpace, ExecutionSpace>::sort_particles_by_leaf(
             } );
     }
 
-    // Manual device gather: scratch(i) = particles[perm(i)], then copy back.
+    // scratch(i) = particles[perm(i)], then copy back.
     {
         Kokkos::View<typename AoSoAType::tuple_type*, memory_space> scratch(
             Kokkos::view_alloc( Kokkos::WithoutInitializing, "sort_scratch" ),
@@ -1468,16 +1266,12 @@ void TreePartitioner<MemorySpace, ExecutionSpace>::sort_particles_by_leaf(
         Kokkos::fence();
     }
 
-    // Keep builder.particle_keys() in sync with the new AoSoA order. The
-    // tree topology did not change across the sort, so a full builder.build()
-    // would re-derive the same keys in this new order at a much higher cost.
+    // The topology is unchanged, so permuting the keys matches a rebuild.
     tree_builder.apply_particle_permutation( perm );
 
-    // _leaf_particle_offsets was already built on device as offsets_d.
     _leaf_particle_offsets = offsets_d;
 
-    // Fill _particle_leaf_cell_idx on device: thread c writes the constant c
-    // into slots [offsets(c), offsets(c+1)).
+    // Thread c writes c into [offsets(c), offsets(c+1)).
     _particle_leaf_cell_idx = Kokkos::View<int*, memory_space>(
         Kokkos::view_alloc( Kokkos::WithoutInitializing,
                             "particle_leaf_cell_idx" ),

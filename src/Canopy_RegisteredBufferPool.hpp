@@ -21,29 +21,16 @@ namespace Canopy
 namespace detail
 {
 
-// ============================================================================
-// RegisteredBufferPool
-//
 // A persistent, grow-only device buffer reused across solve() calls for the
-// send/recv staging of GPU-aware MPI exchanges.
+// send/recv staging of GPU-aware MPI exchanges (coalesced_view_exchange,
+// gather_ghost_particles).
 //
-// Why this exists: the M2L/L2L (coalesced_view_exchange) and P2P
-// (gather_ghost_particles) exchanges used to allocate a brand-new device
-// Kokkos::View for every peer on every call and hand its .data() pointer to
-// MPI_Isend/MPI_Irecv. On Slingshot/CXI with GPU-aware Cray-MPICH, each fresh
-// device allocation triggers a fresh NIC memory registration. During a fully
-// rolled-up FMM step the M2L list grows and the partitioner rebalances nearly
-// every step, so the registration cache churns/accumulates until the NIC runs
-// out of registration resources and aborts with `cxil_map: write error` ->
-// `MPIDI_OFI_send_normal: Invalid argument`.
-//
-// A pool keeps ONE allocation with a stable base address that only grows (1.5x
-// headroom, never shrinks). All peers for a given direction are packed into
-// non-overlapping [offset, offset+n) sub-ranges of that single region, so the
-// CXI registration cache sees one region registered once and reused, instead
-// of a fresh registration per peer per step. The registration footprint
-// becomes bounded (it stabilizes after the buffer reaches its working-set
-// size) rather than growing with step count.
+// On Slingshot/CXI with GPU-aware Cray-MPICH, each fresh device allocation
+// passed to MPI triggers a fresh NIC memory registration; per-peer, per-step
+// allocations exhaust registration resources and abort with
+// `cxil_map: write error`. The pool keeps one allocation with a stable base
+// address and packs all peers into non-overlapping [offset, offset+n)
+// sub-ranges, so the registration footprint stays bounded.
 //
 // Usage:
 //   pool.reserve( total_elems );                 // once, before any subview()
@@ -53,7 +40,6 @@ namespace detail
 // Caller contract: reserve() the full total for the call BEFORE taking any
 // subview(), so the base address is stable for the lifetime of every subview
 // handed out that call. Distinct peers must use non-overlapping ranges.
-// ============================================================================
 template <class T, class MemorySpace>
 class RegisteredBufferPool
 {
@@ -64,9 +50,7 @@ class RegisteredBufferPool
         Kokkos::View<T*, memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
 
     // Ensure capacity for at least n elements of T. Grow-only with 1.5x
-    // headroom; never shrinks. A grow reallocates (and re-registers) once,
-    // but capacity converges to the working-set size so grows are log-many
-    // over a run, not per-step.
+    // headroom, so grows (each a reallocation) are log-many over a run.
     void reserve( std::size_t n )
     {
         if ( n > _capacity )

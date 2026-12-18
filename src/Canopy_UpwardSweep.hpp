@@ -34,27 +34,10 @@
 namespace Canopy
 {
 
-// ============================================================================
-// UpwardSweep
-//
-// Performs the FMM upward sweep: P2M at leaves followed by M2M from
-// leaves up to the root. Uses the communication plans from
-// CommunicationPlan to exchange multipole coefficients between ranks
-// at layer boundaries where parent and child have different owners.
-//
-// Supports multi-component solves (NComps > 1) for Biot-Savart and
-// similar kernels that need several simultaneous Laplace solves.
-//
-// Parallelism: Kokkos hierarchical (TeamPolicy).
-//   - Leagues iterate over cells at the current layer owned/shared by
-//     this rank.
-//   - Within each team, threads cooperate over (n, m) output coefficients.
-//   - P2M parallelizes over particles.
-//
-// Template Parameters:
-//   MemorySpace, ExecutionSpace   - Kokkos spaces
-//   KernelType   - e.g. LaplaceKernel<double, 10, 1>
-// ============================================================================
+// FMM upward sweep: P2M at leaves, then M2M up to the root, exchanging
+// multipoles per CommunicationPlan where parent and child have different
+// owners. P2M runs over particles; M2M runs one team per parent cell this
+// rank owns or shares.
 
 template <class MemorySpace, class ExecutionSpace, class KernelType>
 class UpwardSweep
@@ -65,10 +48,8 @@ class UpwardSweep
 
     using scalar_type = typename KernelType::scalar_type;
 
-    // The basis's coefficient contract. This sweep stores and exchanges
-    // coefficients without knowing anything about them beyond these three:
-    // coeff_type is the storage element, and MPI is handed
-    // scalars_per_coeff component_scalar_type per coefficient.
+    // The basis's coefficient contract: coeff_type is the storage element, and
+    // MPI is handed scalars_per_coeff component_scalar_type per coefficient.
     using coeff_type = typename KernelType::coeff_type;
     using component_scalar_type = typename KernelType::component_scalar_type;
     static constexpr int scalars_per_coeff = KernelType::scalars_per_coeff;
@@ -80,10 +61,7 @@ class UpwardSweep
                    "the shared-cell Allreduce would transfer the wrong byte "
                    "count" );
 
-    // coalesced_view_exchange is handed a View and never a basis, so it
-    // recovers the same two facts from detail::coeff_traits. This is the one
-    // place a basis and that function meet, so it is where the two sources
-    // are checked against each other.
+    // coalesced_view_exchange gets these from detail::coeff_traits instead.
     static_assert(
         std::is_same<
             typename detail::coeff_traits<coeff_type>::component_scalar_type,
@@ -98,16 +76,13 @@ class UpwardSweep
     static constexpr int coeffs_per_cell = KernelType::num_coeffs_per_cell;
     static constexpr int NComps = KernelType::num_components;
 
-    // Coefficient storage: (cell_idx, coeff_idx, comp_idx).
-    // LayoutRight so within-cell coefficient traversals are contiguous —
-    // matches what M2L_fused needs for coalesced reads/writes.
+    // (cell_idx, coeff_idx, comp_idx). LayoutRight so within-cell
+    // coefficient traversals are contiguous, as M2L_fused needs.
     using coeff_view_type =
         Kokkos::View<coeff_type***, Kokkos::LayoutRight, memory_space>;
 
-    // The basis's auxiliary tables — precomputed, order-dependent data the
-    // basis's own operators need. Opaque here: this sweep builds one in
-    // setup(), hands it to m2m_translate and lends it to DownwardSweep, and
-    // never looks inside. May be an empty struct.
+    // The basis's precomputed operator tables; opaque here. Built in setup(),
+    // passed to m2m_translate and lent to DownwardSweep. May be empty.
     using aux_tables_type =
         typename KernelType::template aux_tables_type<memory_space>;
 
@@ -125,9 +100,6 @@ class UpwardSweep
 
     using particle_cell_idx_view_type = Kokkos::View<int*, memory_space>;
 
-    // -----------------------------------------------------------------------
-    // Constructor
-    // -----------------------------------------------------------------------
     UpwardSweep( MPI_Comm comm )
         : _comm( comm )
     {
@@ -135,30 +107,21 @@ class UpwardSweep
         MPI_Comm_size( _comm, &_nprocs );
     }
 
-    // -----------------------------------------------------------------------
-    // setup()
-    //
     // Allocate coefficient storage and build device-side cell metadata.
     // Call after the tree is built/partitioned and before execute().
-    // -----------------------------------------------------------------------
     void setup( const std::vector<CellInfo>& cells,
                 const std::unordered_map<MortonKey, int>& owner_map,
                 const Kokkos::View<MortonKey*, memory_space>& particle_keys,
                 int num_local_particles );
 
-    // -----------------------------------------------------------------------
-    // refresh_particles()
-    //
     // Replace the particle-cell index after the particles moved on a cell
     // list, ownership and communication plan unchanged since the last
     // setup(). Borrows `particle_leaf_cell_idx`: entry p is the index into
     // that setup's `cells` of particle p's leaf, in the AoSoA's current
-    // order. Every entry must name a leaf; unlike setup(), this path never
-    // stores -1.
+    // order. Every entry must name a leaf (no -1, unlike setup()).
     //
     // Throws std::invalid_argument if the view's extent is not
     // `num_local_particles`, std::logic_error if setup() never ran.
-    // -----------------------------------------------------------------------
     void refresh_particles(
         const Kokkos::View<int*, memory_space>& particle_leaf_cell_idx,
         int num_local_particles )
@@ -177,54 +140,35 @@ class UpwardSweep
         _num_local_particles = num_local_particles;
     }
 
-    // -----------------------------------------------------------------------
-    // execute()
-    //
-    // Parameters:
-    //   particle_charges - Kokkos::View<Scalar*[NComps]> charges per
-    //                      particle per component. If NComps==1 use
-    //                      a 2D view with trailing extent 1.
-    //   particle_positions - Cabana slice
-    //   comm_plan        - precomputed communication plan
-    // -----------------------------------------------------------------------
+    // particle_charges: (particle, component) view, trailing extent NComps
+    // (1 for a single component). particle_positions: Cabana slice.
     template <class ChargeView, class PositionType>
     void
     execute( const ChargeView& particle_charges,
              const PositionType& particle_positions,
              const CommunicationPlan<MemorySpace, ExecutionSpace>& comm_plan );
 
-    // Access the computed multipole coefficients after execute()
     const coeff_view_type& multipoles() const { return _multipoles; }
 
-    // Look up the cell index for a given Morton key (host-side)
+    // Host-side; -1 if the key is not in the tree.
     int cell_index( MortonKey key ) const
     {
         auto it = _key_to_cell_idx.find( key );
         return ( it != _key_to_cell_idx.end() ) ? it->second : -1;
     }
 
-    // -----------------------------------------------------------------------
-    // set_m2l_kernel_params()
-    //
     // The kernel's physical parameters, handed to the basis when setup()
-    // builds its auxiliary tables. softening is a LENGTH epsilon and the
-    // kernel's b is epsilon^2; see Canopy_FarFieldContract.hpp for the whole
-    // units statement.
+    // builds its aux tables. softening is a length epsilon and the kernel's b
+    // is epsilon^2; see Canopy_FarFieldContract.hpp for units.
     //
-    // CALL BEFORE setup(). The tables are built there and nowhere else, so a
-    // value set afterwards reaches nothing until the next setup(). There is
-    // no dirty flag on this class to make that automatic.
+    // Call before setup(): a value set afterwards takes effect only at the
+    // next setup().
     //
-    // THIS SWEEP AND DownwardSweep MUST BE GIVEN THE SAME PARAMETERS. The
-    // device aux tables are built here and borrowed by DownwardSweep::setup;
-    // the downward sweep builds its own HostSpace aux for the operator table.
-    // For a basis whose tables depend on the kernel, setting one sweep and not
-    // the other would put two different tables into one solve. Solver sets
-    // both, at the two sites where the softening is decided.
+    // DownwardSweep must be given the same parameters: it borrows these
+    // device aux tables and builds its own HostSpace aux for the operator
+    // table, so a mismatch puts two different tables into one solve.
     //
-    // Defaulted, so a test that drives the sweeps directly and never sees an
-    // FmmConfig runs at an unsoftened zero and is unaffected.
-    // -----------------------------------------------------------------------
+    // Defaults to an unsoftened kernel.
     void set_m2l_kernel_params( const M2LKernelParams& params )
     {
         _m2l_kernel_params = params;
@@ -235,34 +179,27 @@ class UpwardSweep
         return _m2l_kernel_params;
     }
 
-    // Access the basis's auxiliary tables (shared with DownwardSweep).
-    // Empty before setup().
+    // Empty before setup(). The accessors below are shared with DownwardSweep.
     const aux_tables_type& aux() const { return _aux; }
 
-    // Access device cell info (shared with DownwardSweep)
     const cell_view_type& device_cells() const { return _device_cells; }
 
     using children_view_type =
         Kokkos::View<int* [8], Kokkos::LayoutRight, memory_space>;
 
-    // Per-cell child index table (shared with DownwardSweep). Row i lists the
-    // device-cell indices of cell i's children, padded with -1.
+    // Row i lists the device-cell indices of cell i's children, padded with -1.
     const children_view_type& cell_children() const { return _d_cell_children; }
 
-    // Access host-side key lookup (shared with DownwardSweep)
     const std::unordered_map<MortonKey, int>& key_to_cell_idx() const
     {
         return _key_to_cell_idx;
     }
 
-    // Access the device-side particle-to-cell-index map
-    // (shared with DownwardSweep for L2P)
     const particle_cell_idx_view_type& particle_cell_idx() const
     {
         return _particle_cell_idx;
     }
 
-    // Max tree depth
     int max_depth() const { return _max_depth; }
 
   private:
@@ -275,8 +212,6 @@ class UpwardSweep
     cell_view_type _device_cells;
     std::unordered_map<MortonKey, int> _key_to_cell_idx;
 
-    // Persistent staging buffers for the M2M multipole exchange, reused
-    // every solve so the CXI NIC registration cache stays bounded.
     mutable detail::CoalescedExchangeBuffers<coeff_type, memory_space>
         _m2m_exch_bufs;
 
@@ -292,10 +227,6 @@ class UpwardSweep
     int _num_local_particles;
     int _max_depth;
 
-    // The kernel's physical parameters, handed to build_aux_tables in
-    // setup(). Set through set_m2l_kernel_params(); the default is an
-    // unsoftened kernel, which is what a sweep driven directly by a test
-    // runs at.
     M2LKernelParams _m2l_kernel_params;
 
   public:
@@ -314,10 +245,6 @@ class UpwardSweep
         const CommunicationPlan<MemorySpace, ExecutionSpace>& comm_plan );
 };
 
-// ============================================================================
-// Implementation
-// ============================================================================
-
 template <class MemorySpace, class ExecutionSpace, class KernelType>
 void UpwardSweep<MemorySpace, ExecutionSpace, KernelType>::setup(
     const std::vector<CellInfo>& cells,
@@ -328,13 +255,9 @@ void UpwardSweep<MemorySpace, ExecutionSpace, KernelType>::setup(
     const int num_cells = static_cast<int>( cells.size() );
     _num_local_particles = num_local_particles;
 
-    // (cells, coeffs, components)
     _multipoles =
         coeff_view_type( "multipoles", num_cells, coeffs_per_cell, NComps );
 
-    // Whether any table is needed, and how far it must extend, is the
-    // basis's business — the solid-harmonic basis builds A_{n,m} to 2*P
-    // here because M2L reaches degree n+j.
     _aux = KernelType::template build_aux_tables<memory_space>(
         P, _m2l_kernel_params );
 
@@ -501,13 +424,11 @@ void UpwardSweep<MemorySpace, ExecutionSpace, KernelType>::run_p2m_at_depth(
             const scalar_type dy = py - dci.center[1];
             const scalar_type dz = pz - dci.center[2];
 
-            // Load this particle's per-component charges
             scalar_type charges[NComps];
             for ( int c = 0; c < NComps; c++ )
                 charges[c] =
                     static_cast<scalar_type>( particle_charges( p, c ) );
 
-            // Slice M_out(coeff_idx, comp_idx) for this cell
             auto M_out =
                 Kokkos::subview( multipoles, cidx, Kokkos::ALL, Kokkos::ALL );
             KernelType::p2m_contribution( charges, dx, dy, dz,
@@ -555,10 +476,9 @@ void UpwardSweep<MemorySpace, ExecutionSpace, KernelType>::run_m2m_at_depth(
                     break;
                 const auto& ccell = device_cells( ci );
 
-                // When both parent and child are shared (replicated), every
-                // rank holds the same post-Allreduce child multipole. Only
-                // rank 0 accumulates the contribution so the subsequent
-                // Allreduce on the parent doesn't count it N times.
+                // Shared parent and child: every rank holds the same
+                // post-Allreduce child, so only rank 0 contributes or the
+                // parent's Allreduce would count it nprocs times.
                 if ( parent_ci.owner_rank == OWNER_SHARED &&
                      ccell.owner_rank == OWNER_SHARED && this_rank != 0 )
                     continue;
@@ -584,7 +504,6 @@ void UpwardSweep<MemorySpace, ExecutionSpace, KernelType>::
 {
     const auto& m2m = comm_plan.m2m_plan();
 
-    // Filter shared cells to current depth
     std::vector<int> shared_cell_indices;
     auto h_dc_all = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{},
                                                          _device_cells );
@@ -597,12 +516,11 @@ void UpwardSweep<MemorySpace, ExecutionSpace, KernelType>::
             shared_cell_indices.push_back( it->second );
     }
 
-    // Bytes per cell for all components
     const int per_cell_complex = coeffs_per_cell * NComps;
     MPI_Datatype mpi_scalar =
         ( sizeof( component_scalar_type ) == 8 ) ? MPI_DOUBLE : MPI_FLOAT;
 
-    // Allreduce shared cells — single device-side buffer, GPU-direct.
+    // Allreduce shared cells through one device-side buffer (GPU-aware MPI).
     if ( !shared_cell_indices.empty() )
     {
         const int nshared = static_cast<int>( shared_cell_indices.size() );
@@ -666,8 +584,8 @@ void UpwardSweep<MemorySpace, ExecutionSpace, KernelType>::
         Kokkos::fence();
     }
 
-    // Point-to-point sends/receives for this depth — coalesced per peer
-    // rank to keep MPI request counts at O(#peers) rather than O(#cells).
+    // Point-to-point exchange for this depth, coalesced per peer; each
+    // peer's list is sorted by MortonKey as coalesced_view_exchange requires.
     std::map<int, std::vector<std::pair<MortonKey, int>>> send_by_peer_kv;
     for ( const auto& ct : m2m.sends )
     {
@@ -730,7 +648,7 @@ void UpwardSweep<MemorySpace, ExecutionSpace, KernelType>::execute(
     CANOPY_RESET_TIMERS();
     {
         CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_UPWARD_TOTAL );
-        // coeff_type() is the basis's coefficient identity element.
+        // coeff_type() is the basis's additive identity.
         Kokkos::deep_copy( _multipoles, coeff_type() );
 
         for ( int d = 0; d <= _max_depth; d++ )
