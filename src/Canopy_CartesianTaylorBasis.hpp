@@ -30,52 +30,36 @@ namespace CartesianTaylor
 //
 //     phi(r) = ( |r|^2 + b )^{-1/2},     w = |r|^2 + b,     b > 0.
 //
-// Provenance: canopy-questions.md, the reference author's statement of the
-// recurrences the reference treecode implements -- §1 for the radial ladder,
-// §2 for the closed-form tensors through |k| = 3, §3 for the arbitrary-order
-// multi-index recurrence. Each routine below names the section it transcribes.
+// Recurrences from canopy-questions.md: §1 radial ladder, §2 closed-form
+// tensors through |k| = 3, §3 arbitrary-order multi-index recurrence.
 //
-// UNITS AND CONVENTIONS, for everything in this file:
+// Conventions for this file:
 //
-//   r     The offset at which the derivatives are taken, in the same length
-//         units as the tree. For the M2L this is R = c_A - c_B, TARGET center
-//         minus SOURCE center (canopy-questions.md §4).
-//   b     SOFTENING SQUARED -- the quantity added to r^2 -- units length^2.
-//         It is NOT the softening length eps, and it is NOT eps itself; the
-//         reference's `blob` is this quantity. b > 0 is a PRECONDITION: at
-//         r = 0, b = 0 divides by zero. Passing b <= 0 aborts.
+//   r     The offset at which the derivatives are taken, length units. For
+//         the M2L this is R = c_target - c_source (canopy-questions.md §4).
+//   b     SOFTENING SQUARED (the quantity added to r^2), length^2; not eps.
+//         b > 0 is a precondition; b <= 0 aborts.
 //   b_k   RAW derivatives d^k phi, with NO 1/k! factor, units
 //         length^{-1-|k|}. The factorials live in the moment (1/q!) and in
-//         the L2P evaluation (1/p!) and never here.
+//         the L2P evaluation (1/p!).
 //
-// Nothing in the Canopy::CartesianTaylor namespace below is a FarField
-// contract member: it is the slot map and the b_k evaluator, and it is usable
-// on its own (T1 of tasks/cartesian-taylor-basis.md). The contract surface --
-// the traits, the typedefs, the static_asserts and the operators -- lives on
-// Canopy::CartesianTaylorBasis at the bottom of this file (T2), which is built
-// ON TOP of these free functions and adds nothing to them.
+// The FarField contract surface is Canopy::CartesianTaylorBasis below, built
+// on these free functions.
 // ============================================================================
 
 //---------------------------------------------------------------------------//
-// THE TOTAL ORDER ON MULTI-INDICES -- a design decision, stated here because
-// it is not recoverable from the arithmetic below.
-//
-//   DEGREE-GRADED, then ASCENDING LEXICOGRAPHIC IN (kx, ky):
+// Multi-index total order: DEGREE-GRADED, then ASCENDING LEXICOGRAPHIC IN
+// (kx, ky):
 //
 //     k < k'   iff   |k| < |k'|,
 //              or    |k| == |k'| and (kx, ky) < (kx', ky') lexicographically
 //                    ( kz = |k| - kx - ky is then determined ).
 //
-// Degree-graded is the load-bearing half of the choice and downstream code
-// depends on it: the M2L needs b_{p+q} out to |p+q| = 2p while the moments
-// only run to |q| <= p, so under a graded order the order-p slot table is a
+// Degree-graded is load-bearing: the M2L needs b_{p+q} out to |p+q| = 2p
+// while the moments only run to |q| <= p, so the order-p slot table is a
 // PREFIX of the order-2p slot table and one flat index is valid in both.
-// A non-graded order would need two maps and a translation between them.
-// It is also why slot() takes no order argument: the degree is read off the
-// multi-index itself, and the answer does not move when p changes.
-//
-// The within-degree half is arbitrary; it is pinned here only so that it is
-// written down somewhere. Ascending in kx, then ascending in ky.
+// It is also why slot() takes no order argument. The within-degree order is
+// arbitrary.
 //
 // Degrees 0 through 2 come out as
 //
@@ -114,15 +98,8 @@ constexpr int slot( int kx, int ky, int kz )
 }
 
 //---------------------------------------------------------------------------//
-// inverse_slot: flat index -> multi-index. The exact inverse of slot(): for
-// every k, inverse_slot( slot(k) ) == k, and for every s >= 0,
-// slot( inverse_slot(s) ) == s.
-//
-// In:  s     flat index, s >= 0
-// Out: k[3]  the multi-index (kx, ky, kz)
-//
-// Both walks are over the degree and the kx-block and run in O(|k|) steps;
-// |k| <= 2p is small, so no table is built.
+// inverse_slot: flat index s >= 0 -> multi-index k = (kx, ky, kz), the exact
+// inverse of slot(). O(|k|) walks; |k| <= 2p is small, so no table is built.
 //---------------------------------------------------------------------------//
 KOKKOS_INLINE_FUNCTION
 void inverse_slot( int s, int k[3] )
@@ -147,49 +124,36 @@ void inverse_slot( int s, int k[3] )
 //---------------------------------------------------------------------------//
 // derivative_ladder: fill b_k(r; b) = d^k phi for every |k| <= max_order.
 //
-// Transcribed from canopy-questions.md §3, the multi-index recurrence obtained
-// by solving w d_i phi = -r_i phi order by order:
+// canopy-questions.md §3, obtained by solving w d_i phi = -r_i phi order by
+// order:
 //
 //   w * b_{k+e_i} = - r_i b_k
 //                   - k_i b_{k-e_i}
 //                   - 2 sum_j k_j r_j     b_{k+e_i-e_j}
 //                   -   sum_j k_j (k_j-1) b_{k+e_i-2e_j}
 //
-// with e_i the unit multi-index in direction i, and any b carrying a negative
-// component identically zero (here: skipped, since its coefficient k_j or
-// k_j(k_j-1) vanishes exactly on the same condition). Every term on the right
-// sits at degree |k| or |k|-1, so a single forward sweep in ascending degree
-// fills the table in place with no scratch. b enters only through the leading
-// w -- canopy-questions.md §1: b is inert under the ladder, which is the whole
-// reason this basis is blob-aware.
+// with e_i the unit multi-index in direction i. Terms with a negative
+// component are skipped (their coefficient k_j or k_j(k_j-1) vanishes).
+// Every term on the right sits at degree |k| or |k|-1, so one forward sweep
+// in ascending degree fills the table in place. b enters only through w.
+// Base case (§1): b_0 = w^{-1/2} = phi.
 //
-// The base case is canopy-questions.md §1: b_empty = P_0 = w^{-1/2} = phi.
+// In:  r[3]       offset, length units
+//      b          softening SQUARED, length^2, b > 0 required
+//      max_order  fill every |k| <= max_order; 2p for an M2L at order p
+// Out: out[ 0 .. num_slots(max_order)-1 ], indexed by slot(), holding the
+//      RAW derivative d^k phi.
 //
-// In:  r[3]       offset, length units; see the conventions block above
-//      b          softening SQUARED (the quantity added to r^2), length^2,
-//                 b > 0 required
-//      max_order  fill every |k| <= max_order. For an M2L at expansion order
-//                 p this is 2p, because b_{p+q} runs to |p+q| = 2p.
-// Out: out[ 0 .. num_slots(max_order)-1 ], indexed by slot() above, holding
-//      the RAW derivative d^k phi -- no 1/k!.
+// Host- and device-callable; allocates nothing.
 //
-// Host- and device-callable. Allocates nothing; `out` is caller-provided and
-// must be at least num_slots(max_order) long.
-//
-// Conditioning (risk R8 of tasks/cartesian-taylor-basis.md): every step
-// divides by w and accumulates terms weighted by k_j(k_j-1), so error can grow
-// with |k|. b > 0 bounds w >= b away from zero, so this is a conditioning
-// question and never a division by zero. At p = 2 the ladder runs four steps
-// and this is not a concern; tests/tstCartesianTaylor.hpp's finite-difference
-// check at |k| = 2p is the instrument, and it must be re-measured, never
-// assumed, if p is ever raised.
+// Conditioning: each step divides by w >= b and accumulates terms weighted
+// by k_j(k_j-1), so error can grow with |k|. Re-run the finite-difference
+// check at |k| = 2p in tests/tstCartesianTaylor.hpp if p is raised.
 //---------------------------------------------------------------------------//
 KOKKOS_INLINE_FUNCTION
 void derivative_ladder( const double r[3], double b, int max_order,
                         double* out )
 {
-    // b > 0 is a precondition, not a defaultable argument: b = 0 at r = 0
-    // divides by zero, and a defaulted return would hide it downstream.
     if ( !( b > 0.0 ) )
         Kokkos::abort( "Canopy::CartesianTaylor::derivative_ladder: b "
                        "(softening SQUARED, the quantity added to r^2) must "
@@ -198,7 +162,6 @@ void derivative_ladder( const double r[3], double b, int max_order,
     const double w = r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + b;
     const double inv_w = 1.0 / w;
 
-    // canopy-questions.md §1: P_0 = w^{-1/2} = phi.
     out[0] = 1.0 / Kokkos::sqrt( w );
 
     for ( int n = 0; n < max_order; ++n )
@@ -261,43 +224,26 @@ void derivative_ladder( const double r[3], double b, int max_order,
 } // namespace CartesianTaylor
 
 // ============================================================================
-// CartesianTaylorBasis -- the FarField contract surface (T2 and T3 of
-// tasks/cartesian-taylor-basis.md), built on the namespace above.
+// CartesianTaylorBasis -- the FarField contract surface.
 //
 // A real-coefficient Cartesian Taylor expansion of the SOFTENED (Plummer)
 // kernel
 //
 //     phi(r) = ( |r|^2 + b )^{-1/2},      b = eps^2,
 //
-// carrying PHYSICAL, un-normalized coefficients. It exists because the
-// solid-harmonic basis expands 1/|r|, which is harmonic, and the softened
-// kernel is not: no solid-harmonic expansion of it converges. The softening
-// enters this basis in exactly one place -- b rides inside w = |R|^2 + b in
-// the M2L's derivative ladder -- which is why M2L is the only kernel-touching
-// operator here.
+// carrying PHYSICAL, un-normalized coefficients. The solid-harmonic basis
+// expands the harmonic 1/|r|; the softened kernel is not harmonic, so it
+// needs this basis. b enters only through w = |R|^2 + b in the M2L's
+// derivative ladder, so M2L is the only kernel-dependent operator.
 //
-// ---------------------------------------------------------------------------
-// UNITS AND CONVENTIONS for this class. None of it is recoverable from the
-// code, and the Conventions table of tasks/cartesian-taylor-basis.md requires
-// it on the declarations; it is collected here and repeated on each operator.
+// Conventions:
 //
-//   * WIDTHS. Every width parameter this basis is handed (w_self, w_child,
-//     w_parent, w_source, w_target) is a HALF-WIDTH -- half the side length of
-//     the cell's cube, matching Canopy::CellInfo::half_width.
+//   * WIDTHS. Every width parameter (w_self, w_child, w_parent, w_source,
+//     w_target) is a HALF-WIDTH and is IGNORED. A softened kernel has no
+//     scale invariance (b does not rescale with the cell), so there is no
+//     width normalization to divide out.
 //
-//     EVERY ONE OF THEM IS IGNORED, and that is a positive statement about
-//     this basis rather than an omission. The solid-harmonic basis divides its
-//     multipole by w_self^{n+1} because a scale-invariant kernel makes the
-//     normalized operator depend on the offset alone. A softened kernel has NO
-//     scale invariance -- b is a fixed length^2 and does not rescale with the
-//     cell -- so there is no normalization to divide out and the coefficients
-//     carried here are physical. Each operator restates this on its own
-//     declaration.
-//
-//   * OFFSETS. dx, dy, dz is always (other center - own center), but "other"
-//     differs per call site and the sense is what a sign error here would
-//     silently flip. Read from the sweeps (the table in the contract section
-//     of tasks/cartesian-taylor-basis.md):
+//   * OFFSETS. dx, dy, dz per call site:
 //
 //       p2m_contribution   particle position - cell center      ( d )
 //       m2m_translate      child center      - parent center    ( s )
@@ -305,52 +251,31 @@ void derivative_ladder( const double r[3], double b, int max_order,
 //       l2l_translate      child center      - parent center    ( s )
 //       l2p_evaluate       particle position - cell center      ( a )
 //
-//     R = c_target - c_source is the offset the derivative ladder wants
-//     (canopy-questions.md §4), so the M2L NEGATES what it is handed. That is
-//     T3's business; it is stated here because the two senses differing by a
-//     sign is the single most likely place to lose a session.
+//     The ladder wants R = c_target - c_source (canopy-questions.md §4), so
+//     the M2L NEGATES what it is handed.
 //
 //   * MULTIPOLE. M(cell, slot(q), c) is the physical Taylor moment
 //
 //         M_q = sum_{j in cell} ( y_j - c_cell )^q / q! * s_{j,c}
 //
 //     with s_{j,c} particle j's component-c charge. Units
-//     charge * length^{|q|}. THE 1/q! IS IN THE MOMENT -- it is not in the
-//     b_k, which are raw derivatives (see the namespace header above), and it
-//     is not applied again anywhere else.
+//     charge * length^{|q|}. The 1/q! is in the moment and nowhere else.
 //
 //   * LOCAL. L(cell, slot(p), comp_set_slot(c, 0)) is the physical Taylor
 //     coefficient l_p of the potential about the cell center, so that
 //
 //         u(x) = sum_p ( x - c_cell )^p / p! * l_p .
 //
-//     Units charge * length^{-1-|p|}. The 1/p! is in the EVALUATION (l2p),
-//     not in l_p. This IS a physical potential, unlike the conformance
-//     fixture's dimensionless local, and is directly comparable to a direct
-//     sum over the softened kernel.
+//     Units charge * length^{-1-|p|}. The 1/p! is in the evaluation (l2p).
+//     This is a physical potential, comparable to a direct softened sum.
 //
-//   * SETS. sets_per_component = 1 -- a Taylor local is one set of
-//     C(p+3,3) coefficients per component. See that declaration.
-//
-//   * SCALAR. double only, by static_assert. A softened kernel has no scale
-//     invariance, so the FP32 conditioning argument that the solid-harmonic
-//     width normalizations exist for does not transfer.
-// ---------------------------------------------------------------------------
-//
-// STATUS: complete. Every operator below is implemented, the three M2L
-// members included -- they aborted through T2 and were filled in T3, which is
-// also where the sign of R and the placement of the (-1)^{|q|} and the 1/q!
-// were pinned against canopy-questions.md §2 by
-// tests/tstCartesianTaylor.hpp. m2l_post_cell is REAL and not a stub: it is
-// the only stage that writes the locals view, and a no-op there compiles
-// cleanly while leaving every local coefficient zero.
+//   * SCALAR. double only. The FP32 conditioning argument behind the
+//     solid-harmonic width normalizations does not apply here.
 // ============================================================================
 
 template <class Scalar, int P_ORDER, int NComps = 1>
 struct CartesianTaylorBasis
 {
-    // The Conventions row on Scalar: this basis is double only. Spelled
-    // exactly as CanopyTest::MonopoleBasis does.
     static_assert( std::is_same<Scalar, double>::value,
                    "CartesianTaylorBasis: Scalar must be double" );
 
@@ -361,14 +286,10 @@ struct CartesianTaylorBasis
     using scalar_type = Scalar;
 
     // -----------------------------------------------------------------------
-    // The coefficient contract. ONE REAL coefficient per slot: a Cartesian
-    // Taylor coefficient of a real potential is real, unlike the solid
-    // harmonics' Kokkos::complex. So scalars_per_coeff is 1 and coeff_type IS
-    // the component scalar -- the case Canopy::detail::coeff_traits' PRIMARY
-    // template covers, which is what makes coalesced_view_exchange and both
-    // shared-cell Allreduces work here with no specialization.
-    //
-    // The identity element is value-initialization, coeff_type() == +0.0.
+    // ONE REAL coefficient per slot, so coeff_type is the component scalar and
+    // Canopy::detail::coeff_traits' primary template covers it (no
+    // specialization for coalesced_view_exchange or the shared-cell
+    // Allreduces). The identity is coeff_type() == +0.0.
     // -----------------------------------------------------------------------
     using coeff_type = Scalar;
     using component_scalar_type = Scalar;
@@ -388,47 +309,22 @@ struct CartesianTaylorBasis
 
     static constexpr int num_components = NComps;
 
-    // =======================================================================
-    // num_coeffs_per_cell -- C(p+3,3), the number of multi-indices with
-    // |q| <= p, spelled THROUGH Canopy::CartesianTaylor::num_slots and never
-    // as a second binomial helper.
-    //
-    // That is not a style preference. num_slots is the same function the slot
-    // map is built from, so a flat index produced by slot() is in range by
-    // construction rather than by a coincidence between two spellings of one
-    // count. m2l_num_src_coeffs below is the same call for the same reason:
-    // the M2L contracts a source multipole against a target local over ONE
-    // flat index, and two spellings of that count is exactly how the shared
-    // index stops being shared.
-    //
-    // CONSTEXPR, and it must stay so: it drives the M2L's unrolling and the
-    // scratch size (risk R3 of tasks/cartesian-taylor-basis.md, which has
-    // already fired once at roughly +18%). num_slots is already constexpr.
-    // =======================================================================
+    // C(p+3,3), the number of multi-indices with |q| <= p. Spelled through
+    // num_slots, the function the slot map is built from, so a flat index from
+    // slot() is in range by construction. Must stay constexpr: it drives the
+    // M2L's unrolling and the scratch size.
     static constexpr int num_coeffs_per_cell =
         Canopy::CartesianTaylor::num_slots( P_ORDER );
 
-    // Flat source-coefficient count for the precomputed-operator path. The
-    // M2L operator is (num_coeffs_per_cell x m2l_num_src_coeffs) -- target
-    // local slots by source moment slots -- and both axes run over the SAME
-    // multi-index set at order p, so this is num_coeffs_per_cell again by
-    // construction and not by agreement.
+    // The M2L operator is (num_coeffs_per_cell x m2l_num_src_coeffs); both axes
+    // run over the same order-p multi-index set, so this equals
+    // num_coeffs_per_cell by construction.
     static constexpr int m2l_num_src_coeffs =
         Canopy::CartesianTaylor::num_slots( P_ORDER );
 
-    // =======================================================================
-    // sets_per_component -- ONE.
-    //
-    // A Taylor local is one set of C(p+3,3) coefficients per component:
-    // l_p^{(c)} for every |p| <= P_ORDER. There is no second quantity that
-    // accumulates over the same interaction list, so there is nothing for a
-    // second set to hold. At 1 the (component, set) flattening collapses to
-    // c exactly and the locals view's third extent is NComps, as it was
-    // before the trait existed.
-    //
-    // CONSTEXPR, per R3 -- it multiplies into m2l_scratch_bytes and into the
+    // One set: a Taylor local is one set of C(p+3,3) coefficients per
+    // component. constexpr: it multiplies into m2l_scratch_bytes and into the
     // sweep's TeamVectorRange zero-fill bound.
-    // =======================================================================
     static constexpr int sets_per_component = 1;
 
     // Slots one cell's coefficient occupies in the locals view and in the M2L
@@ -436,11 +332,9 @@ struct CartesianTaylorBasis
     static constexpr int num_comp_slots = NComps * sets_per_component;
 
     // (component, set) -> the locals view's third index. Component-major,
-    // set-minor -- identical to DownwardSweep::shared_slot's factor, which is
-    // what makes the shared-cell round trip put a coefficient back in its own
-    // slot. At sets_per_component = 1 this is the identity on c; it is spelled
-    // out anyway so that every slot expression in this file goes through ONE
-    // function and a later set count cannot be added in half the places.
+    // set-minor -- identical to DownwardSweep::shared_slot's factor, so the
+    // shared-cell round trip puts a coefficient back in its own slot. Every
+    // slot expression in this file goes through this function.
     KOKKOS_INLINE_FUNCTION
     static constexpr int comp_set_slot( int c, int s )
     {
@@ -452,48 +346,25 @@ struct CartesianTaylorBasis
     // of what the five key integers are.
     // -----------------------------------------------------------------------
 
-    // The |dd| range guard. 6, but NOT for LaplaceKernel's reason: there, 6 is
-    // a precision bound on a scale-normalized operator carrying a residual
-    // 2^{j|dd|} factor, and a basis carrying PHYSICAL operators inherits
-    // neither that factor nor that bound. dd is not in this basis's key
-    // (key_needs_dd is false), so the bound does not size the key space
-    // either. Its only job is to keep the set of pairs routed to the fallback
-    // path the same one every other basis in this repository sees -- which
-    // keeps total_fallback_pair_count() comparable across bases. It is not a
-    // precision claim about this basis.
+    // The |dd| range guard. Not a precision bound here: the operators are
+    // physical and dd is not in the key. 6 matches the other bases, so the set
+    // of pairs routed to the fallback path, and total_fallback_pair_count(),
+    // stay comparable across bases.
     static constexpr int m2l_key_dd_max = 6;
 
-    // TRUE, and necessarily so. This basis's operator is PHYSICAL: it is
-    // b_k(R) evaluated at the real translation vector R, whose length is the
-    // integer offset times the half-width at the deeper of the two depths. Two
-    // pairs with the same integer offset at different levels have different R
-    // and therefore different operators, so a level-blind key would alias
-    // them. The solid-harmonic basis can zero max_d precisely because its
-    // operator is scale-normalized; this one cannot.
-    //
-    // Consequence, recorded rather than worked around: set_root_half_width
-    // clears the ENTIRE operator cache when the root half-width changes, and
-    // only for a key_needs_level basis (src/Canopy_DownwardSweep.hpp:406-416).
-    // On a drifting bounding box the cache therefore empties on every rebuild
-    // (risk R6). That is a cost, not a defect -- it is also what keeps a
-    // level-dependent operator from being served stale (risk R5).
+    // TRUE: the operator is b_k(R) at the physical R, whose length is the
+    // integer offset times the half-width at the deeper depth, so a level-blind
+    // key would alias different operators. Consequence: set_root_half_width
+    // clears the entire operator cache when the root half-width changes.
     static constexpr bool key_needs_level = true;
 
-    // FALSE. The operator is a function of R alone (m2l_operator_block), and
-    // R is fixed by (max_d, ii, jj, kk); dd is not an input. So
-    // canonicalize_key zeroes dd, and keys differing only in it share one
-    // column instead of each building an identical one.
+    // FALSE: the operator depends on R, fixed by (max_d, ii, jj, kk), and not
+    // on dd, so canonicalize_key zeroes dd and such keys share one column.
     static constexpr bool key_needs_dd = false;
 
-    // Zeroes dd and keeps max_d: key_needs_level is true and the level is
-    // part of what distinguishes one operator from another here, while dd is
-    // not (key_needs_dd is false). The canonical key is (max_d, 0, ii, jj, kk).
-    //
-    // A function template on the key type, deliberately: M2LKey is a nested
-    // type of DownwardSweep<..., KernelType>, so a basis cannot name it
-    // without a circular dependency. The sweep passes its own M2LKey and Key
-    // is deduced. KOKKOS_INLINE_FUNCTION: the dense classify calls it on the
-    // device.
+    // Canonical key (max_d, 0, ii, jj, kk). A template on the key type because
+    // M2LKey is nested in DownwardSweep and cannot be named here. Device-
+    // callable: the dense classify calls it on the device.
     template <class Key>
     KOKKOS_INLINE_FUNCTION static Key canonicalize_key( Key k )
     {
@@ -501,117 +372,51 @@ struct CartesianTaylorBasis
         return k;
     }
 
-    // Bytes one operator column costs: the full (Nt x Ns) dense block. DERIVED
-    // from sizeof(coeff_type) and the two counts above, never a literal, so it
-    // tracks a change to either. At p = 2 this is 10 * 10 * 8 = 800 bytes per
-    // key.
+    // Bytes per operator column, the full (Nt x Ns) dense block; 800 at p = 2.
     static constexpr std::size_t bytes_per_key =
         static_cast<std::size_t>( num_coeffs_per_cell ) *
         static_cast<std::size_t>( m2l_num_src_coeffs ) * sizeof( coeff_type );
 
-    // A pair refused an operator column takes the basis's own per-pair
-    // operator at the physical geometry. This basis can evaluate one -- the
-    // derivative ladder is device-callable and allocates nothing -- so
-    // PerPairTranslate is available, and it is the enumerator that REQUIRES
-    // m2l_translate to be a real implementation. The other enumerator,
-    // EscalateToP2P, fails a class-scope static_assert in DownwardSweep.
+    // A pair refused an operator column takes m2l_translate at its physical
+    // geometry, which this basis implements.
     static constexpr Canopy::M2LOverflow m2l_overflow_policy =
         Canopy::M2LOverflow::PerPairTranslate;
 
     // -----------------------------------------------------------------------
     // The M2L operator set: (num_coeffs_per_cell, m2l_num_src_coeffs,
-    // n_unique_ops), LayoutLeft, element type coeff_type. The sweep addresses
-    // it only by the integer op_idx its CSR carries and never indexes inside.
-    //
-    // An ALIAS TEMPLATE on the memory space, not a typedef: DownwardSweep
-    // instantiates it at TWO spaces at once -- memory_space for the device
-    // table and Kokkos::HostSpace for the persistent operator cache
-    // (src/Canopy_DownwardSweep.hpp:621 and :630) -- and spells it
-    //     typename KernelType::template m2l_operators_type<memory_space>.
-    // A plain typedef does not compile.
+    // n_unique_ops), LayoutLeft. An alias template because DownwardSweep
+    // instantiates it at both its memory space and Kokkos::HostSpace.
     // -----------------------------------------------------------------------
     template <class MemorySpace>
     using m2l_operators_type =
         Kokkos::View<coeff_type***, Kokkos::LayoutLeft, MemorySpace>;
 
     // -----------------------------------------------------------------------
-    // Auxiliary tables: NO TABLE, but ONE SCALAR -- the kernel's b.
+    // Auxiliary tables: no table, one scalar -- the kernel's b (softening
+    // SQUARED, length^2).
     //
-    // WHY b LIVES HERE, which is not obvious and is not optional. m2l_translate
-    // is a DEVICE operator and its signature carries no M2LKernelParams
-    // (src/Canopy_DownwardSweep.hpp:2338-2347 is the whole of what the fallback
-    // path hands a basis: the team, the multipoles, the source cell, the
-    // physical offset, the two half-widths, THIS struct, and the target slice).
-    // So for a basis whose operator depends on a kernel parameter, aux is the
-    // ONLY channel from build_aux_tables' M2LKernelParams to a device operator.
-    // LaplaceKernel's own declaration says that is what the argument is for
-    // (src/Canopy_LaplaceKernel.hpp:307-313) -- its own table happens not to
-    // need it. This one does.
+    // m2l_translate is a device operator whose signature carries no
+    // M2LKernelParams, so aux is the only channel from build_aux_tables to it.
+    // A sweep never handed an M2LKernelParams has softening = 0, hence b = 0,
+    // which is why m2l_translate checks b > 0.
     //
-    // b IS SOFTENING SQUARED, the quantity added to r^2, units length^2 -- not
-    // the length eps that M2LKernelParams carries. The squaring happens in
-    // build_aux_tables below and nowhere else on this path.
+    // Tabulating the slot arithmetic here is an unmeasured optimization,
+    // tracked in README.md's "Future Optimizations".
     //
-    // FRESHNESS. Solver::_push_kernel_params (src/Canopy_Solver.hpp:729-738)
-    // runs before every _upward.setup(), which is where build_aux_tables is
-    // called (src/Canopy_UpwardSweep.hpp:305), so a solve never runs an M2L
-    // against a b from a previous configuration. A sweep driven directly by a
-    // test and never handed a configuration gets the M2LKernelParams default,
-    // softening = 0, hence b = 0 -- which is why m2l_translate GUARDS b > 0
-    // rather than trusting it.
-    //
-    // STILL NO TABLE, deliberately. The multi-index arithmetic this basis runs
-    // -- inverse_slot once and slot up to seven times per ladder slot -- is
-    // recomputed on every call and COULD be tabulated here. As of T3 the call
-    // site that would pay for it exists (m2l_operator_block, once per key in
-    // build_m2l_operators and once per pair in m2l_translate), so the
-    // opportunity is now live rather than hypothetical. It is still not taken,
-    // because risk R3 of tasks/cartesian-taylor-basis.md records a MEASURED
-    // +18% M2L regression from a comparable indirection -- with two candidate
-    // micro-causes tested and excluded -- so a table here must be MEASURED
-    // against the recompute it replaces and not assumed to be faster. Tracked
-    // in README.md's "Future Optimizations".
-    //
-    // A struct TEMPLATE on the memory space, not a plain struct, because that
-    // is how both sweeps spell it:
-    //     typename KernelType::template aux_tables_type<memory_space>
-    // (src/Canopy_UpwardSweep.hpp:109, src/Canopy_DownwardSweep.hpp:184).
-    // Neither sweep names a member, so what is inside is this file's business;
-    // MemorySpace is unused here because a scalar needs no allocation, and the
-    // struct stays trivially copyable so the sweeps' by-value capture works.
+    // MemorySpace is unused; the struct stays trivially copyable for the
+    // sweeps' by-value capture.
     // -----------------------------------------------------------------------
     template <class MemorySpace>
     struct aux_tables_type
     {
-        // Softening SQUARED -- the quantity added to r^2 -- units length^2.
-        // NOT the length eps. Zero means "never set", which m2l_translate
-        // rejects rather than expanding an unsoftened kernel it cannot
-        // expand.
+        // Softening SQUARED, length^2. Zero means "never set".
         double b = 0.0;
     };
 
-    // TWO arguments, matching the real call sites at
-    // src/Canopy_UpwardSweep.hpp:305 and src/Canopy_DownwardSweep.hpp:1789.
-    //
-    // `order` is the Taylor order p; a basis needing a table sized by it would
-    // read it here rather than from its own template arguments. This basis
-    // sizes nothing by it -- its one ladder is 2*P_ORDER and comes off its own
-    // template argument -- so it is ignored.
-    // `kernel_params` carries the softening as a LENGTH eps; THE KERNEL'S b IS
-    // eps^2 (src/Canopy_FarFieldContract.hpp:115-121), and this is the one
-    // place on the device path where that square is taken.
-    //
-    // IT DOES NOT REJECT eps <= 0, and that is deliberate. UpwardSweep::setup
-    // calls this unconditionally, including for a sweep a test drives directly
-    // and never runs an M2L on, where the M2LKernelParams default of 0.0 is
-    // correct and harmless. The rejection belongs at the point of USE --
-    // build_m2l_operators and m2l_translate both abort on a non-positive b --
-    // so a configuration that cannot work fails where it is actually about to
-    // produce a wrong operator.
-    //
-    // A plain static host function, not KOKKOS_INLINE_FUNCTION, per the
-    // Conventions row on host-side construction -- even though this one
-    // allocates nothing.
+    // `order` is unused: the ladder order comes from P_ORDER. Squares the
+    // softening LENGTH eps into b. Does not reject eps <= 0, because setup
+    // calls this for sweeps that never run an M2L; build_m2l_operators and
+    // m2l_translate check b at the point of use.
     template <class MemorySpace>
     static aux_tables_type<MemorySpace>
     build_aux_tables( int order, const Canopy::M2LKernelParams& kernel_params )
@@ -622,46 +427,25 @@ struct CartesianTaylorBasis
         return aux;
     }
 
-    // -----------------------------------------------------------------------
-    // The M2L team scratch, viewed as a scalar array.
-    //
-    // BASIS-INTERNAL. No sweep names this type: the sweep hands the stages raw
-    // char bytes sized by m2l_scratch_bytes, and this alias is only how THIS
-    // basis's own stages reinterpret them. Its shape is entirely this file's
-    // business, and the accumulator layout below is the whole of the contract
-    // between m2l_core (T3) and m2l_post_cell (T2).
-    // -----------------------------------------------------------------------
+    // The M2L team scratch viewed as a scalar array. Basis-internal: the sweep
+    // hands the stages raw bytes sized by m2l_scratch_bytes.
     template <class ScratchSpace>
     using m2l_accumulator_type =
         Kokkos::View<scalar_type*, ScratchSpace,
                      Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
 
     // =======================================================================
-    // THE M2L ACCUMULATOR LAYOUT -- settled here, in T2, even though m2l_core
-    // fills it only in T3.
-    //
-    // It has to be settled here because m2l_post_cell READS it, and
-    // m2l_post_cell is written in this task. A layout deferred to T3 would
-    // leave the flush indexing something whose shape nobody had decided.
+    // M2L accumulator layout, shared by m2l_core and m2l_post_cell:
     //
     //   n_acc = num_coeffs_per_cell * NComps * sets_per_component
-    //           contiguous scalar_type, holding the target cell's local
-    //           accumulator,
+    //           contiguous scalar_type,
     //
     //   acc_slot(out_idx, c, s) = out_idx * num_comp_slots
     //                             + comp_set_slot(c, s)
     //
-    // COEFFICIENT-MAJOR, then component, then set -- the SAME nesting as the
-    // locals view (cell, coeff, comp_set_slot), which is what makes
-    // m2l_post_cell a slot-for-slot walk of one cell's slice rather than a
-    // transpose. It is also the nesting T3's contraction wants: the M2L reads
-    // M_full(source_cell, q_slot, c), whose component axis is likewise
-    // innermost, so the component loop is stride-1 on both sides of the
-    // multiply-accumulate.
-    //
-    // At sets_per_component = 1 this collapses to
-    // acc_slot(out_idx, c, 0) = out_idx * NComps + c; the set factor is
-    // carried anyway so that a later set count changes one expression.
+    // Coefficient-major, the same nesting as the locals view, so the flush is
+    // a slot-for-slot walk and the component loop is stride-1 against
+    // M_full(source_cell, q_slot, c).
     // =======================================================================
     KOKKOS_INLINE_FUNCTION
     static constexpr int acc_slot( int out_idx, int c, int s )
@@ -670,26 +454,14 @@ struct CartesianTaylorBasis
     }
 
     // =======================================================================
-    // m2l_scratch_bytes -- the per-team M2L scratch this basis needs, in
-    // bytes: one contiguous scalar_type array of n_acc entries in the layout
-    // above. The real/imag split the solid-harmonic basis needs has no
-    // analogue here; the coefficient is real.
+    // m2l_scratch_bytes -- per-team M2L scratch: n_acc scalar_type.
     //
-    // CONSTEXPR, and it must stay so. The sweep assigns it to a
-    // `constexpr size_t` (src/Canopy_DownwardSweep.hpp:2209) and derives the
-    // TeamVectorRange zero-fill bound from it, which is what keeps every
-    // extent inside the M2L stages a compile-time constant. A runtime value
-    // here deoptimizes the fused kernel WITH NO CORRECTNESS SIGNAL AT ALL
-    // (risk R3). num_coeffs_per_cell and sets_per_component are both
-    // static constexpr on this class, so the product is a constant
-    // expression. n_comps is a parameter only so the sweep can size scratch
-    // without reaching into this basis's template arguments; it is only ever
-    // passed num_components.
+    // Must stay constexpr: the sweep assigns it to a constexpr size_t and
+    // derives its zero-fill bound from it; a runtime value silently
+    // deoptimizes the fused kernel. n_comps is always num_components.
     //
-    // The sweep hands the stages RAW, ZERO-FILLED bytes and relies on all-zero
-    // bytes being this basis's accumulator identity. That holds: the
-    // accumulator is IEEE-754 binary64, whose all-zero-bytes representation is
-    // +0.0, and +0.0 is the additive identity.
+    // The sweep zero-fills the bytes; all-zero binary64 is +0.0, the
+    // accumulator identity.
     // =======================================================================
     KOKKOS_INLINE_FUNCTION
     static constexpr std::size_t m2l_scratch_bytes( int n_comps )
@@ -701,18 +473,11 @@ struct CartesianTaylorBasis
     }
 
     // =======================================================================
-    // taylor_accumulate -- the single multiply-accumulate step of every
-    // kernel-blind operator below, factored out so that no two of them, and no
-    // host reference in tests/tstCartesianTaylor.hpp, can drift apart.
+    // taylor_accumulate -- the multiply-accumulate of every operator here.
     //
-    // TWO STATEMENTS ON PURPOSE. `acc += a * b` as one statement is
-    // contractible to an FMA under the default -ffp-contract=on, and nothing
-    // guarantees that a device compilation and a plain host loop make the same
-    // contraction decision. Splitting the product into a named local puts a
-    // statement boundary between the multiply and the add, which
-    // -ffp-contract=on may not cross. Per the Conventions row on guarding
-    // against -ffp-contract; CanopyTest::MonopoleBasis::m2l_accumulate is the
-    // same device.
+    // Two statements on purpose: `acc += a * b` may be contracted to an FMA
+    // under -ffp-contract=on, and host and device compilers may decide
+    // differently. The statement boundary forbids contraction.
     // =======================================================================
     KOKKOS_INLINE_FUNCTION
     static void taylor_accumulate( Scalar& acc, Scalar a, Scalar b )
@@ -722,33 +487,19 @@ struct CartesianTaylorBasis
     }
 
     // =======================================================================
-    // taylor_monomials -- THE Taylor shift table, and the single source of
-    // truth for it. Fills
+    // taylor_monomials -- the Taylor shift table:
     //
     //     t[ slot(k) ] = dx^kx dy^ky dz^kz / ( kx! ky! kz! )     for |k| <= p
     //
-    // i.e. d^k / k! over the same slot map every coefficient array in this
-    // file uses.
-    //
-    // ALL FOUR kernel-blind operators are this table contracted against a
-    // coefficient array, which is why it has one home:
+    // The four kernel-blind operators contract it against a coefficient array:
     //
     //   P2M   M_q       += t[q] * charge                 ( d = y - c_cell )
     //   M2M   M^par_q   += sum_{q' <= q}  t[q-q'] M^ch_q'   ( s = c_ch - c_par )
     //   L2L   l^ch_p    += sum_{p' >= p}  t[p'-p] l^par_p'  ( s = c_ch - c_par )
     //   L2P   u          = sum_p          t[p]    l_p      ( a = x - c_cell )
     //
-    // The 1/k! is HERE and nowhere else on these paths -- not in the b_k,
-    // which are raw derivatives, and not applied a second time by any caller.
-    //
-    // In:  dx, dy, dz  the offset, sense per the call-site table in this
-    //                  class's header comment. Length units.
-    // Out: t[ 0 .. num_coeffs_per_cell )   caller-provided, no allocation.
-    //
-    // Built as an outer product of three per-axis tables pf_i[j] = d_i^j / j!
-    // so each entry costs two multiplies; the per-axis tables are built by one
-    // running product each, so no pow() and no factorial division appears in
-    // an inner loop.
+    // Built as an outer product of per-axis tables pf_a[j] = d_a^j / j!, each
+    // a running product.
     // =======================================================================
     KOKKOS_INLINE_FUNCTION
     static void taylor_monomials( Scalar dx, Scalar dy, Scalar dz,
@@ -773,25 +524,11 @@ struct CartesianTaylorBasis
     }
 
     // =======================================================================
-    // P2M: accumulate a particle's contribution to its leaf's Taylor moments.
+    // P2M:  M(slot(q), c) += d^q / q! * charge_c ,  d = particle - cell center
     //
-    //   M(slot(q), c) += d^q / q! * charge_c ,     d = particle - cell center
-    //
-    // canopy-questions.md §4, the P2M row. Kernel-blind: the softening does
-    // not appear, because a moment is a property of the source distribution
-    // and not of the kernel.
-    //
-    //   charges     Scalar[NComps], this particle's per-component charges
-    //   dx, dy, dz  PARTICLE POSITION MINUS CELL CENTER (d), length units
-    //               (src/Canopy_UpwardSweep.hpp:465-485)
-    //   w_self      this leaf's HALF-WIDTH. IGNORED -- this basis's moments
-    //               are physical and carry no width normalization; see the
-    //               class header.
-    //   M_out       2D slice M_out(coeff_slot, comp_idx) for this leaf
-    //
-    // ATOMIC. The sweep runs one thread per particle over a RangePolicy and
-    // many particles share a leaf, so two threads can accumulate into one
-    // moment slot concurrently.
+    // canopy-questions.md §4. Kernel-blind; w_self is ignored. M_out is this
+    // leaf's slice M_out(coeff_slot, comp_idx). ATOMIC: one thread per
+    // particle, and many particles share a leaf.
     // =======================================================================
     template <class MSliceType>
     KOKKOS_INLINE_FUNCTION static void
@@ -812,26 +549,14 @@ struct CartesianTaylorBasis
     }
 
     // =======================================================================
-    // M2M: shift a child's moments to the parent center and accumulate.
-    //
-    //   M^par_q += sum_{q' <= q} s^{q-q'} / (q-q')! * M^ch_q' ,
+    // M2M:  M^par_q += sum_{q' <= q} s^{q-q'} / (q-q')! * M^ch_q' ,
     //                                            s = c_child - c_parent
     //
-    // canopy-questions.md §4, the M2M row. This is the plain binomial Taylor
-    // shift and is identical to any Cartesian FMM: it follows from
-    // (y - c_par)^q / q! = sum_{q' <= q} (y - c_ch)^q' / q' * s^{q-q'}/(q-q')!
-    // summed over the child's particles, so it is EXACT rather than truncated
-    // for every q the parent carries.
-    //
-    //   dx, dy, dz          CHILD CENTER MINUS PARENT CENTER (s), length units
-    //                       (src/Canopy_UpwardSweep.hpp:528-542)
-    //   w_child, w_parent   both HALF-WIDTHS. BOTH IGNORED -- physical,
-    //                       un-normalized moments; see the class header.
-    //   aux                 empty; this basis has no tables. IGNORED.
-    //   M_parent_out        2D slice M_parent_out(coeff_slot, comp_idx)
-    //
-    // NON-ATOMIC. The sweep runs one team per parent and that team walks its
-    // own children sequentially, so no two writers touch one parent.
+    // canopy-questions.md §4. Follows from
+    // (y - c_par)^q / q! = sum_{q' <= q} (y - c_ch)^q' / q'! * s^{q-q'}/(q-q')!
+    // summed over the child's particles, so it is exact for every q the parent
+    // carries. Widths and aux are ignored. NON-ATOMIC: one team per parent
+    // walks its children sequentially.
     // =======================================================================
     template <class TeamMember, class MView, class AuxType, class MParentType>
     KOKKOS_INLINE_FUNCTION static void
@@ -858,9 +583,7 @@ struct CartesianTaylorBasis
                 {
                     Scalar acc = static_cast<Scalar>( 0 );
 
-                    // q' <= q componentwise; the shift multi-index is q - q',
-                    // whose degree is automatically <= |q| <= P_ORDER, so no
-                    // term of this sum falls outside the table.
+                    // q' <= q componentwise, so |q - q'| <= P_ORDER.
                     for ( int ax = 0; ax <= q[0]; ax++ )
                         for ( int ay = 0; ay <= q[1]; ay++ )
                             for ( int az = 0; az <= q[2]; az++ )
@@ -882,14 +605,9 @@ struct CartesianTaylorBasis
     }
 
     // =======================================================================
-    // THE M2L OPERATOR -- sizes, flat index, and the one function that
-    // produces a value. Everything from here to m2l_operator_block is the
-    // single source of truth the Conventions table of
-    // tasks/cartesian-taylor-basis.md requires; build_m2l_operators,
-    // m2l_translate and every host reference in tests/tstCartesianTaylor.hpp
-    // reach an operator value THROUGH m2l_operator_block and nowhere else.
-    // That is what makes the fused-versus-fallback comparison EXACT rather
-    // than merely close.
+    // THE M2L OPERATOR. build_m2l_operators, m2l_translate and the host
+    // references in tests/tstCartesianTaylor.hpp all obtain operator values
+    // from m2l_operator_block, so fused and fallback paths agree exactly.
     // =======================================================================
 
     // The ladder order the M2L needs: the operator reads b_{p+q} and both
@@ -898,24 +616,16 @@ struct CartesianTaylorBasis
     // some other multi-index -- it silently produces a wrong operator.
     static constexpr int m2l_ladder_order = 2 * P_ORDER;
 
-    // Length of that ladder, C(2p+3,3). SPELLED THROUGH num_slots, like
-    // num_coeffs_per_cell, so the flat index this table is walked with is the
-    // same one slot() produces. T1's order is DEGREE-GRADED, which is what
-    // makes the order-p slot table a PREFIX of this one: a q_slot valid in
-    // the multipole is the same integer here, and no second map and no
-    // translation between maps exists anywhere in this basis.
+    // C(2p+3,3). Under the degree-graded order the order-p slot table is a
+    // prefix of this one, so a q_slot is the same integer in both.
     static constexpr int m2l_ladder_slots =
         Canopy::CartesianTaylor::num_slots( m2l_ladder_order );
 
-    // Entries in one dense operator block, (Nt x Ns). CONSTEXPR, per R3: it
-    // is the extent of a local array in two operators.
+    // Entries in one dense (Nt x Ns) operator block.
     static constexpr int m2l_op_entries =
         num_coeffs_per_cell * m2l_num_src_coeffs;
 
-    // Flat index into one operator block. TARGET-SLOT-MAJOR, matching the
-    // (target_slot, source_slot) axis order of m2l_operators_type, so
-    // build_m2l_operators copies op[m2l_op_index(p,q)] to ops(p,q,j) with no
-    // transpose.
+    // Target-slot-major, matching m2l_operators_type's (target, source) axes.
     KOKKOS_INLINE_FUNCTION
     static constexpr int m2l_op_index( int p_slot, int q_slot )
     {
@@ -923,61 +633,28 @@ struct CartesianTaylorBasis
     }
 
     // =======================================================================
-    // m2l_operator_block -- THE M2L operator, and the single source of truth
-    // for it.
+    // m2l_operator_block -- the M2L operator:
     //
     //   op[ m2l_op_index( slot(p), slot(q) ) ] = (-1)^{|q|} b_{p+q}(R)
     //
-    // so that l_p^A = sum_q op(p,q) M_q^B. Provenance:
-    // tasks/canopy-questions.md §4, the M2L line
+    // so that l_p^A = sum_q op(p,q) M_q^B (canopy-questions.md §4).
     //
-    //     l_p^A = sum_q [ (-1)^{|q|} b_{p+q}(R) ] M_q^B ,
+    //   * The (-1)^{|q|} is here: phi(R - d) = sum_q (-d)^q/q! d^q phi(R), and
+    //     M_q carries d^q/q! with a PLUS sign. Dropping it leaves an expansion
+    //     that still converges, to the wrong field.
+    //   * The 1/q! is NOT here: b_k are raw derivatives and the factorial is in
+    //     the moment.
     //
-    // with b_n(R) = d^n phi(R) the §2/§3 tensors. The two conventions that
-    // decide whether this is the right field rather than a plausible one, and
-    // where each lives:
+    // In:  R[3]  R = c_target - c_source, length units. Both callers receive
+    //            source minus target and NEGATE it before calling. phi is
+    //            even, so b_k(-R) = (-1)^{|k|} b_k(R): a missing negation
+    //            gives a wrong field that still looks plausible.
+    //      b     softening SQUARED, length^2, b > 0 (both callers check it).
+    // Out: op    every one of the m2l_op_entries written.
     //
-    //   * THE (-1)^{|q|} IS HERE. It comes from the source-side Taylor
-    //     expansion: phi(R - d) = sum_q (-d)^q/q! d^q phi(R), and the moment
-    //     M_q carries d^q/q! with a PLUS sign, so the alternation belongs to
-    //     the operator. Dropping it leaves an expansion that still converges,
-    //     to the wrong thing (risk R1). tests/tstCartesianTaylor.hpp's
-    //     m2l_ell0_closed_forms is the check that sees it, at |q| = 1.
-    //
-    //   * THE 1/q! IS NOT HERE. b_k are RAW derivatives (see the
-    //     Canopy::CartesianTaylor header) and the factorial lives in the
-    //     moment and in the L2P evaluation. Applying it a second time here is
-    //     the other route to the same wrong field.
-    //
-    // IN:
-    //   R[3]  the TRANSLATION VECTOR, R = c_target - c_source, length units.
-    //         NOTE THE SENSE. The sweep's M2L key and the fallback path's
-    //         offset are both SOURCE MINUS TARGET
-    //         (src/Canopy_DownwardSweep.hpp:1464-1481 and :2338-2340), so
-    //         both callers NEGATE before calling this. The negation is not
-    //         optional and is not absorbed anywhere else; phi is even, so a
-    //         missing one flips the sign of every odd-|p| coefficient and
-    //         leaves the even ones right, which is exactly the failure the
-    //         parity check in tests/tstCartesianTaylor.hpp is sourced to
-    //         catch.
-    //   b     SOFTENING SQUARED, the quantity added to r^2, length^2. NOT the
-    //         length eps. b > 0 is a precondition -- derivative_ladder aborts
-    //         otherwise -- and both callers guard it before arriving here.
-    //
-    // OUT:
-    //   op    caller-provided, every one of the m2l_op_entries written.
-    //
-    // It evaluates the ladder ONCE per call, which is once per key in
-    // build_m2l_operators and once per pair in m2l_translate. Host- and
-    // device-callable; allocates nothing.
-    //
-    // NO dd DEPENDENCE, and hence no key dependence -- the operator is a
-    // function of the physical (R, b) alone. That is why this takes R and not
-    // a key: m2l_translate is handed two cell centers and cannot reconstruct
-    // max_d from two half-widths, so a key-parameterized operator would be
-    // unreachable from the fallback path. This is why the basis declares
-    // key_needs_dd = false and canonicalize_key zeroes dd: two keys differing
-    // only in dd would build identical columns, so they are one key.
+    // One ladder per call. Takes R rather than a key because m2l_translate
+    // cannot reconstruct max_d from two half-widths; the operator depends on
+    // (R, b) alone, hence key_needs_dd = false.
     // =======================================================================
     KOKKOS_INLINE_FUNCTION
     static void m2l_operator_block( const Scalar R[3], Scalar b,
@@ -1002,8 +679,7 @@ struct CartesianTaylorBasis
                 int p[3];
                 Canopy::CartesianTaylor::inverse_slot( p_slot, p );
 
-                // |p + q| <= 2*P_ORDER by construction, so this slot is
-                // inside the ladder. Same flat index, no map translation.
+                // |p + q| <= 2*P_ORDER, so pq is inside the ladder.
                 const int pq = Canopy::CartesianTaylor::slot(
                     p[0] + q[0], p[1] + q[1], p[2] + q[2] );
 
@@ -1013,46 +689,25 @@ struct CartesianTaylorBasis
     }
 
     // =======================================================================
-    // M2L, per-pair fallback path.
-    //
-    // The sweep routes a pair here when its key trips a range guard or the
-    // operator-table count cap, in which case no operator column exists for
-    // it. m2l_overflow_policy selects PerPairTranslate, which is the
-    // enumerator that REQUIRES this to be a real implementation.
+    // M2L, per-pair fallback path, for a pair with no operator column (a range
+    // guard or the table cap tripped):
     //
     //   L^target(p, comp_set_slot(c, s))
     //       += sum_q op(p, q) * M^source(q, c)
     //
-    // IT RECONSTRUCTS NO KEY AND NEEDS NONE. The operator is a function of the
-    // physical (R, b) alone (see m2l_operator_block), so there is nothing a
-    // key would supply that the offset does not.
-    // CanopyTest::MonopoleBasis::m2l_translate does reconstruct one and is not
-    // the model to copy here: its local is dimensionless and normalized, so it
-    // needs F(dd) to convert between "separation in deeper-cell half-widths"
-    // and the source's own scale. A physical operator has no normalization to
-    // undo -- and this function could not recover max_d from two half-widths
-    // in any case.
+    // Needs no key: the operator depends on (R, b) alone.
     //
-    // THE SAME ARITHMETIC AS m2l_core, TERM FOR TERM, and that is load-bearing
-    // rather than incidental: both walk q in ascending slot order into a named
-    // local through taylor_accumulate, so for one pair the two paths produce
-    // BIT-IDENTICAL coefficients. If they did not, which pairs overflow would
-    // decide the answer (risk R4). tests/tstCartesianTaylor.hpp's
-    // m2l_fused_vs_fallback asserts exact equality, which is what makes a
-    // non-zero total_fallback_pair_count() harmless.
+    // Same arithmetic as m2l_core, term for term (q in ascending slot order
+    // into a named local through taylor_accumulate), so the two paths give
+    // BIT-IDENTICAL coefficients and which pairs overflow does not change the
+    // answer. tests/tstCartesianTaylor.hpp's m2l_fused_vs_fallback asserts it.
     //
-    //   dx, dy, dz  SOURCE CENTER MINUS TARGET CENTER
-    //               (src/Canopy_DownwardSweep.hpp:2338-2345), which is -R;
-    //               this NEGATES to get the R the ladder wants.
-    //   w_source, w_target  both HALF-WIDTHS. BOTH IGNORED -- physical,
-    //               un-normalized operators; see the class header.
-    //   aux         carries b, softening SQUARED. It is the ONLY channel from
-    //               the kernel parameters to this function: the fallback call
-    //               site passes no M2LKernelParams. See aux_tables_type.
+    //   dx, dy, dz    SOURCE CENTER MINUS TARGET CENTER (-R); negated here.
+    //   w_source, w_target  ignored.
+    //   aux           carries b; the only kernel-parameter channel here.
     //   L_target_out  2D slice L_target_out(coeff_slot, comp_set_slot)
     //
-    // ATOMIC. The sweep runs one team per PAIR, so two pairs sharing a target
-    // write concurrently.
+    // ATOMIC: one team per pair, so pairs sharing a target write concurrently.
     // =======================================================================
     template <class TeamMember, class MView, class AuxType, class LTargetType>
     KOKKOS_INLINE_FUNCTION static void
@@ -1064,12 +719,8 @@ struct CartesianTaylorBasis
         (void)w_source;
         (void)w_target;
 
-        // b reaches a device operator only through aux, and its default is
-        // zero -- a sweep nobody handed an M2LKernelParams to runs at
-        // softening = 0, the unsoftened kernel, which this basis cannot
-        // expand and which divides by zero at R = 0. Fail here rather than
-        // deeper, where the message would name the ladder and not the
-        // configuration.
+        // aux.b is zero when the sweep was never handed an M2LKernelParams. Fail
+        // here so the message names the configuration rather than the ladder.
         if ( !( aux.b > 0.0 ) )
             Kokkos::abort(
                 "CartesianTaylorBasis::m2l_translate: aux.b (softening "
@@ -1079,8 +730,7 @@ struct CartesianTaylorBasis
                 "has no expansion of. Set a positive softening on the sweep "
                 "or the Solver before running an M2L." );
 
-        // R = c_target - c_source = -(source - target). The negation is the
-        // whole of the sign convention; see m2l_operator_block.
+        // R = c_target - c_source = -(source - target).
         const Scalar R[3] = { -dx, -dy, -dz };
 
         Scalar op[m2l_op_entries];
@@ -1099,10 +749,7 @@ struct CartesianTaylorBasis
                             acc, op[m2l_op_index( out_idx, q_slot )],
                             M_full( source_cell, q_slot, c ) );
 
-                    // Every (component, set) slot takes the same operator --
-                    // there is one set here -- so this is the flat slot walk
-                    // m2l_core's is, and the two stay parallel if a later set
-                    // count differs.
+                    // One operator for every set, as in m2l_core.
                     for ( int st = 0; st < sets_per_component; st++ )
                         Kokkos::atomic_add(
                             &L_target_out( out_idx, comp_set_slot( c, st ) ),
@@ -1112,69 +759,27 @@ struct CartesianTaylorBasis
     }
 
     // =======================================================================
-    // build_m2l_operators -- fill the dense (num_coeffs_per_cell x
-    // m2l_num_src_coeffs) operator of every canonical key the sweep's
-    // persistent cache is missing.
+    // build_m2l_operators -- fill the dense operator of every canonical key the
+    // sweep's persistent cache is missing. Host-only.
     //
-    // Parameters mirror Canopy::LaplaceKernel::build_m2l_operators
-    // positionally:
-    //
-    //   keys[0..n_keys)   canonical keys; column j of `ops` is keys[j].
-    //                     Already through canonicalize_key, which for THIS
-    //                     basis keeps max_d -- key_needs_level is true -- so
-    //                     it is a real tree level here, and zeroes dd.
+    //   keys[0..n_keys)   canonical keys (max_d kept, dd zeroed); column j of
+    //                     `ops` is keys[j].
     //   unit_w[0..n_levels)
-    //                     the HALF-WIDTH at each depth, w_root / 2^d, indexed
-    //                     by the key's max_d.
-    //   kernel_params     softening as a LENGTH eps; the kernel's b is eps^2.
+    //                     the HALF-WIDTH at each depth, indexed by max_d.
+    //   kernel_params     softening as a LENGTH eps; b = eps^2.
+    //   aux               unused: b comes from kernel_params here.
     //
-    // THE KEY-TO-R PATH, which is the production spelling of the sign
-    // convention and the one the parity check in
-    // tests/tstCartesianTaylor.hpp sources its first argument from. The
-    // sweep's key carries
+    // The key's offset is SOURCE MINUS TARGET,
     //
-    //     (ii, jj, kk) * unit_w[max_d] = c_source - c_target
+    //     (ii, jj, kk) * unit_w[max_d] = c_source - c_target,
     //
-    // -- SOURCE MINUS TARGET, built at src/Canopy_DownwardSweep.hpp:1464-1481
-    // -- while canopy-questions.md §4 wants R = c_target - c_source. So
+    // so R = -(ii, jj, kk) * unit_w[max_d]. dd is not read.
     //
-    //     R = -(ii, jj, kk) * unit_w[max_d].
+    // Aborts on softening <= 0 (the M2LKernelParams default), max_d outside
+    // [0, n_levels), or unit_w[max_d] <= 0 (unit_w is zero until
+    // set_root_half_width, and R = 0 gives a finite, wrong operator).
     //
-    // dd IS NOT READ. This operator has no dd dependence, and canonicalize_key
-    // has already zeroed it (key_needs_dd = false), so every key here has
-    // dd == 0 and no two columns differ only in dd.
-    //
-    // THREE GUARDS, each naming its convention, because each of these values
-    // has a reachable DEFAULT that would make the operator silently wrong
-    // rather than noisy:
-    //
-    //   * softening <= 0. M2LKernelParams::softening defaults to 0.0,
-    //     documented as the unsoftened kernel a sweep driven directly by a
-    //     test runs at (src/Canopy_FarFieldContract.hpp:115-121), and the
-    //     derivative ladder requires b > 0 because b = 0 at r = 0 divides by
-    //     zero.
-    //   * max_d outside [0, n_levels). Abort rather than index past the end
-    //     of unit_w.
-    //   * unit_w[max_d] <= 0. unit_w is all zeros until something calls
-    //     set_root_half_width (src/Canopy_DownwardSweep.hpp:402-404), and a
-    //     zero entry yields R = 0 and a finite, WRONG, physical operator.
-    //
-    // None of the three is reachable from the tasks in
-    // tasks/cartesian-taylor-basis.md -- T4 sets an explicit positive
-    // softening and Solver::_push_root_half_width runs before every
-    // _downward.setup() -- so they guard a later caller rather than a failure
-    // to expect.
-    //
-    // A PLAIN STATIC MEMBER, not KOKKOS_INLINE_FUNCTION, per the Conventions
-    // row on host-side operator construction: it runs once on host and a basis
-    // needing LAPACK here must be allowed to call it.
-    //
-    // `ops` is allocated WithoutInitializing, so EVERY entry of every column
-    // is written -- the loop below is unconditional and has no continue.
-    //
-    // `aux` is unused: the operator needs b, and on THIS path b comes from
-    // kernel_params directly. aux carries it only for m2l_translate, whose
-    // signature has no kernel_params at all. See aux_tables_type.
+    // `ops` is allocated WithoutInitializing; every entry is written.
     // =======================================================================
     template <class KeyType, class AuxType, class OpsView>
     static void build_m2l_operators( const KeyType* keys, int n_keys,
@@ -1195,7 +800,6 @@ struct CartesianTaylorBasis
                 "default is 0.0 -- the unsoftened kernel -- which this basis "
                 "has no expansion of." );
 
-        // b is the softening SQUARED. The square is taken here, once.
         const double b = kernel_params.softening * kernel_params.softening;
 
         for ( int j = 0; j < n_keys; j++ )
@@ -1222,8 +826,7 @@ struct CartesianTaylorBasis
                     "R = 0 and a finite, wrong, physical operator rather "
                     "than a failure." );
 
-            // R = c_target - c_source = -(ii, jj, kk) * unit_w[max_d]. The
-            // key's offset is SOURCE MINUS TARGET; see the block above.
+            // The key's offset is source minus target; R is its negation.
             const double R[3] = {
                 -static_cast<double>( keys[j].ii ) * w_unit,
                 -static_cast<double>( keys[j].jj ) * w_unit,
@@ -1240,15 +843,9 @@ struct CartesianTaylorBasis
     }
 
     // =======================================================================
-    // m2l_pre_cell -- NO-OP, and it must stay one.
-    //
-    // This basis contracts the source moments directly against the operator
-    // column and has no per-source-cell work to hoist.
-    //
-    // It MUST NOT WRITE TO SCRATCH: the accumulator living there is zeroed
-    // once per team, before the team's first pair, and carried across every
-    // pair of that team (src/Canopy_DownwardSweep.hpp:2226-2247). A pre_cell
-    // that cleared it would discard every pair but the last.
+    // m2l_pre_cell -- no-op: there is no per-source-cell work to hoist. It must
+    // not write scratch: the accumulator there is zeroed once per team and
+    // carried across all of that team's pairs.
     // =======================================================================
     template <class TeamMember, class MView, class OpsType, class ScratchView>
     KOKKOS_INLINE_FUNCTION static void
@@ -1264,32 +861,16 @@ struct CartesianTaylorBasis
     }
 
     // =======================================================================
-    // m2l_core -- the per-pair apply.
+    // m2l_core -- the per-pair apply:
     //
     //   acc( acc_slot(p, c, s) )
     //       += sum_q ops(p, q, op_idx) * M(source_cell, q, c)
     //
-    // with the operator column already carrying the (-1)^{|q|} b_{p+q}(R) of
-    // canopy-questions.md §4 -- it was written by m2l_operator_block, and
-    // nothing about the sign or the factorials is re-applied here.
-    //
-    // THE ACCUMULATOR LAYOUT IS NOT THIS FUNCTION'S TO CHOOSE. It is fixed at
-    // acc_slot above because m2l_post_cell already reads it; acc_slot is the
-    // whole of the contract between the two stages.
-    //
-    // The operator set is reached only through op_idx, so the sweep never
-    // indexes it.
-    //
-    // ONE NAMED LOCAL PER (p, c), accumulated over q and added into the
-    // accumulator once. Two reasons, and neither is style. First, the
-    // accumulator lives in team scratch and the local keeps the inner loop in
-    // a register. Second, m2l_translate has the IDENTICAL shape -- same q
-    // order, same taylor_accumulate, same single write -- which is what makes
-    // the two paths bit-identical for one pair (risk R4). The final `+=` into
-    // a scratch slot that pair-one finds at +0.0 adds nothing and rounds
-    // nothing, so the equality holds exactly and not merely closely.
-    //
-    // Parameters mirror Canopy::LaplaceKernel::m2l_core.
+    // The column already carries the sign (m2l_operator_block). One named local
+    // per (p, c), summed over q and added to scratch once: it keeps the inner
+    // loop in a register and matches m2l_translate's shape, so the two paths
+    // are bit-identical (the first `+=` onto +0.0 is exact).
+    // =======================================================================
     // =======================================================================
     template <class TeamMember, class MView, class OpsType, class ScratchView>
     KOKKOS_INLINE_FUNCTION static void
@@ -1323,24 +904,14 @@ struct CartesianTaylorBasis
     }
 
     // =======================================================================
-    // m2l_post_cell -- flush the team's accumulator into the locals view.
-    //
-    // REAL, NOT A STUB, and written in T2 rather than deferred with the three
-    // stages above. This is the ONLY stage that writes the locals view: a
-    // no-op here compiles cleanly and leaves every local coefficient zero,
-    // which is precisely the failure the "Deliberate deviations" section of
-    // tasks/cartesian-taylor-basis.md records. It is also why the accumulator
-    // layout had to be settled in T2 -- this function indexes it.
+    // m2l_post_cell -- flush the team's accumulator into the locals view:
     //
     //   L_out(target_cell, p, comp_set_slot(c, s))
     //       += acc( acc_slot(p, c, s) )
     //
-    // += RATHER THAN = : on a shared target, L2L from a shallower depth has
-    // already written there before the per-depth M2L runs. Each target cell is
-    // owned by exactly one team, so no atomics are needed.
-    //
-    // `ops` is in the signature because the sweep passes it to every stage;
-    // this basis needs nothing from it here.
+    // The only stage that writes the locals view. += because on a shared
+    // target L2L from a shallower depth has already written there. One team
+    // owns each target cell, so no atomics. `ops` is unused.
     // =======================================================================
     template <class TeamMember, class ScratchView, class LView, class OpsType>
     KOKKOS_INLINE_FUNCTION static void
@@ -1369,27 +940,13 @@ struct CartesianTaylorBasis
     }
 
     // =======================================================================
-    // L2L: shift the parent's local expansion to each child center.
-    //
-    //   l^ch_p += sum_{p' >= p} s^{p'-p} / (p'-p)! * l^par_p' ,
+    // L2L:  l^ch_p += sum_{p' >= p} s^{p'-p} / (p'-p)! * l^par_p' ,
     //                                            s = c_child - c_parent
     //
-    // canopy-questions.md §4, the L2L row. The plain binomial Taylor shift
-    // again, read the other way: substituting (x - c_par) = (x - c_ch) + s
-    // into u(x) = sum_p' (x-c_par)^p'/p'! l^par_p' and collecting powers of
-    // (x - c_ch) gives exactly this. Unlike M2M it IS truncated -- the sum
-    // only runs over the p' the parent carries -- which is the usual Taylor
-    // L2L and not a defect of this basis.
-    //
-    //   dx, dy, dz          CHILD CENTER MINUS PARENT CENTER (s), length units
-    //                       (src/Canopy_DownwardSweep.hpp:2389-2397)
-    //   w_child, w_parent   both HALF-WIDTHS. BOTH IGNORED -- physical,
-    //                       un-normalized coefficients; see the class header.
-    //   aux                 empty; this basis has no tables. IGNORED.
-    //   L_child_out         2D slice L_child_out(coeff_slot, comp_set_slot)
-    //
-    // NON-ATOMIC. The sweep runs one team per parent and each child has
-    // exactly one parent.
+    // canopy-questions.md §4: substitute (x - c_par) = (x - c_ch) + s into u(x)
+    // and collect powers of (x - c_ch). Truncated to the p' the parent carries.
+    // Widths and aux are ignored. NON-ATOMIC: one team per parent, and each
+    // child has exactly one parent.
     // =======================================================================
     template <class TeamMember, class LView, class AuxType, class LChildType>
     KOKKOS_INLINE_FUNCTION static void
@@ -1415,10 +972,7 @@ struct CartesianTaylorBasis
                 // p' = p + a with |p'| <= P_ORDER, so |a| <= P_ORDER - |p|.
                 const int rem = P_ORDER - ( pp[0] + pp[1] + pp[2] );
 
-                // Every (component, set) slot shifts the same way -- L2L acts
-                // on each independently -- so this walks the flat slot range
-                // rather than the (component, set) pair. At
-                // sets_per_component = 1 the range IS the component range.
+                // L2L acts on each (component, set) slot independently.
                 for ( int cs = 0; cs < num_comp_slots; cs++ )
                 {
                     Scalar acc = static_cast<Scalar>( 0 );
@@ -1444,40 +998,21 @@ struct CartesianTaylorBasis
     }
 
     // =======================================================================
-    // L2P: evaluate the local expansion, and its gradient, at a particle.
+    // L2P: evaluate the local expansion, and its gradient, at a particle:
     //
     //   u(x)         = sum_p a^p / p! * l_p ,      a = particle - cell center
     //   d_i u(x)     = sum_{p : p_i >= 1} a^{p-e_i} / (p-e_i)! * l_p
     //
-    // canopy-questions.md §4, the L2P row, and the shifted-multi-index
-    // gradient of the design document.
+    // The gradient is the exact derivative of the polynomial (the shift table
+    // read at slot(p - e_i), |p - e_i| <= P_ORDER - 1) and returns +grad(phi),
+    // the same sign as LaplaceKernel::l2p_evaluate.
     //
-    // THE GRADIENT IS ANALYTIC. It is the exact derivative of the polynomial
-    // being evaluated -- the same shift table read at slot(p - e_i) -- so it
-    // costs one extra table lookup per term and carries no step size, no
-    // cancellation and no truncation of its own. The solid-harmonic basis
-    // is analytic too, by the solid-harmonic ladder relations
-    // (LaplaceKernel::l2p_evaluate); both return +grad(phi), the same sign.
-    // Note |p - e_i| <= P_ORDER - 1, so the same order-P_ORDER shift table
-    // serves both.
+    //   w_self      ignored.
+    //   phi_out     WRITTEN WITH =, not +=; the sweep accumulates it.
+    //   grad_out    grad_out(c, dim) returns a writable Scalar&; written only
+    //               when compute_gradient.
     //
-    //   dx, dy, dz  PARTICLE POSITION MINUS CELL CENTER (a), length units
-    //               (src/Canopy_DownwardSweep.hpp:2650-2672)
-    //   w_self      this leaf's HALF-WIDTH. IGNORED -- physical,
-    //               un-normalized coefficients; see the class header.
-    //   phi_out     Scalar[NComps], WRITTEN WITH = , not += : the sweep
-    //               accumulates it into its own output view afterwards
-    //               (src/Canopy_DownwardSweep.hpp:2672-2674), exactly as it
-    //               does for the solid-harmonic basis.
-    //   grad_out    a GradWriter-shaped accessor: grad_out(c, dim) returns a
-    //               writable Scalar& (src/Canopy_DownwardSweep.hpp:190-198).
-    //               Written only when compute_gradient.
-    //
-    // SET 0 ONLY, which at sets_per_component = 1 is every set there is.
-    //
-    // Not a team operator: the sweep runs one thread per particle over a
-    // RangePolicy, and each particle writes only its own phi and gradient, so
-    // there is no atomic and no team range here.
+    // Reads set 0, the only set. One thread per particle; no atomics.
     // =======================================================================
     template <class LView, class GradAccess>
     KOKKOS_INLINE_FUNCTION static void
@@ -1513,9 +1048,7 @@ struct CartesianTaylorBasis
 
             for ( int i = 0; i < 3; i++ )
             {
-                // p - e_i carries a negative component exactly when p_i == 0,
-                // and those terms are the constants of the polynomial in x_i
-                // and differentiate to zero.
+                // p - e_i has a negative component: a constant in x_i, derivative zero.
                 if ( p[i] == 0 )
                     continue;
 

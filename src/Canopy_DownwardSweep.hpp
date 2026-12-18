@@ -46,9 +46,6 @@ namespace Canopy
 // per-axis integer cell coordinates at that depth, in [0, 2^depth). The key
 // layout is leading-1 sentinel at bit 3*depth, followed by `depth` 3-bit
 // octant groups (bit 0 = x, bit 1 = y, bit 2 = z). See Canopy_TreeBuilder.hpp.
-//
-// Used on the device by S3 classify to compute (dd, ii, jj, kk) directly
-// from MortonKeys.
 KOKKOS_INLINE_FUNCTION void
 decode_morton( MortonKey k, int& d, int& ix, int& iy, int& iz )
 {
@@ -56,9 +53,8 @@ decode_morton( MortonKey k, int& d, int& ix, int& iy, int& iz )
     ix = 0;
     iy = 0;
     iz = 0;
-    // Octant for level l (root is l=0; the chosen octant at level l lives in
-    // bits [3*(d-l), 3*(d-l)+2] of k). Iterate from the deepest level (l=d,
-    // bit positions 0..2) upward, accumulating axis bits as the integer index.
+    // The octant chosen at level l (root l=0) lives in bits
+    // [3*(d-l), 3*(d-l)+2] of k.
     for ( int l = 1; l <= d; ++l )
     {
         const int shift = 3 * ( d - l );
@@ -87,8 +83,7 @@ decode_morton( MortonKey k, int& d, int& ix, int& iy, int& iz )
 // Storage is (num_cells, coeffs_per_cell, NComps * sets_per_component).
 // The first two extents match UpwardSweep; the third does not, because a
 // set is a downward-pass quantity and the multipole view has no set axis.
-// At sets_per_component == 1 — every basis in src/ — the third extent is
-// NComps and the two views have the same shape, as they always did.
+// At sets_per_component == 1 the two views have the same shape.
 //
 // Output:
 //   potential(particle_idx, comp_idx)
@@ -175,11 +170,9 @@ class DownwardSweep
     using coeff_view_type =
         Kokkos::View<coeff_type***, Kokkos::LayoutRight, memory_space>;
 
-    // Potential output: (num_particles, NComps)
     using potential_view_type =
         Kokkos::View<scalar_type* [NComps], memory_space>;
 
-    // Gradient output: (num_particles, NComps, 3)
     using gradient_view_type =
         Kokkos::View<scalar_type* [NComps][3], memory_space>;
 
@@ -210,9 +203,6 @@ class DownwardSweep
         typename UpwardSweep<MemorySpace, ExecutionSpace,
                              KernelType>::particle_cell_idx_view_type;
 
-    // -----------------------------------------------------------------------
-    // Constructor
-    // -----------------------------------------------------------------------
     DownwardSweep( MPI_Comm comm )
         : _comm( comm )
     {
@@ -223,13 +213,9 @@ class DownwardSweep
     // -----------------------------------------------------------------------
     // setup()
     //
-    // Allocates local-coefficient storage and references shared cell
-    // metadata from the UpwardSweep. Call after UpwardSweep::setup()
-    // and before execute().
-    //
-    // We take the UpwardSweep by reference so we can reuse its cell
-    // view, key lookup, particle-cell index, and A-table. This avoids
-    // duplicating host metadata.
+    // Allocates local-coefficient storage and borrows the UpwardSweep's cell
+    // view, key lookup, particle-cell index and aux tables. Call after
+    // UpwardSweep::setup() and before execute().
     //
     // topology: Changed drops the device interaction list and marks it
     // dirty, so the next execute() rebuilds it. None keeps the list and its
@@ -313,14 +299,10 @@ class DownwardSweep
     // -----------------------------------------------------------------------
     // invalidate_interaction_list()
     //
-    // Marks the cached M2L interaction list (all per-tree / per-comm-plan
-    // device structures populated by build_interaction_list_device) as
-    // stale, so the next execute() rebuilds it. Must be called whenever
-    // the tree topology or communication plan changes — e.g. after
-    // TreeBuilder::build() that adds/removes cells, after
-    // TreePartitioner::repartition(), or after CommunicationPlan::build().
-    // setup( ..., TopologyChange::Changed ) does this too;
-    // setup( ..., TopologyChange::None ) leaves the flag as it is.
+    // Marks the cached M2L interaction list (everything
+    // build_interaction_list_device populates) stale, so the next execute()
+    // rebuilds it. Must be called whenever the tree topology or communication
+    // plan changes. setup( ..., TopologyChange::Changed ) does this too.
     // -----------------------------------------------------------------------
     void invalidate_interaction_list() { _interaction_list_dirty = true; }
 
@@ -335,14 +317,9 @@ class DownwardSweep
     // M2LOverflow::PerPairTranslate, the per-pair m2l_translate fallback,
     // counted by total_fallback_pair_count()).
     //
-    // Solver calls this from its constructor with
-    // FmmConfig::m2l_op_table_byte_budget. It has a default here so a test
-    // that drives the sweeps directly is unaffected. Changing the budget
-    // invalidates the interaction list, since the table it sizes is built
-    // there; in the Solver path that is redundant with setup().
-    //
-    // A budget smaller than one column is legal and means what it says: no
-    // operator column is built at all and every pair takes the overflow path.
+    // Solver sets this from FmmConfig::m2l_op_table_byte_budget. Changing the
+    // budget invalidates the interaction list, which builds the table. A
+    // budget smaller than one column builds no column; every pair overflows.
     // -----------------------------------------------------------------------
     void set_m2l_op_table_byte_budget( std::size_t bytes )
     {
@@ -358,29 +335,16 @@ class DownwardSweep
     // -----------------------------------------------------------------------
     // set_m2l_op_count_cap()
     //
-    // Cap the hashed M2L operator table at `cap` COLUMNS per rank. The
-    // companion of the byte budget above and the other half of
-    // m2l_effective_op_cap(), which takes the smaller of the two; pairs
-    // beyond it are refused a column and take the basis's overflow path
-    // exactly as a byte-budget overflow does.
+    // Cap the hashed M2L operator table at `cap` columns per rank; the other
+    // half of m2l_effective_op_cap(). Pairs beyond it take the basis's
+    // overflow path. This is the cap a level-keyed basis on a deep tree hits:
+    // its keys carry the absolute level, so every occupied depth multiplies
+    // the key count at unchanged per-key byte cost.
     //
-    // This is the constraint a level-keyed basis on a deep tree actually runs
-    // out of: its keys carry the absolute level, so every occupied depth
-    // multiplies the key count while the per-key BYTE cost is unchanged.
-    //
-    // Solver calls this from its constructor with FmmConfig::m2l_op_count_cap,
-    // whose default is M2L_OP_COUNT_CAP — the cap this sweep has always
-    // had — so a configuration that sets nothing keeps today's overflow set.
-    // Changing the cap invalidates the interaction list, since the table it
-    // sizes is built there; in the Solver path that is redundant with
-    // setup().
-    //
-    // 0 is legal and means what it says: no operator column is built at all
-    // and every pair takes the overflow path, matching the byte budget's
-    // "smaller than one column" behaviour. A NEGATIVE cap is rejected rather
-    // than clamped — it is not a smaller cap, it is a caller mistake, and
-    // silently reading it as 0 would turn a typo into a full-fallback run
-    // that merely looks slow.
+    // Solver sets this from FmmConfig::m2l_op_count_cap (default
+    // M2L_OP_COUNT_CAP). Changing the cap invalidates the interaction list.
+    // 0 builds no column; every pair overflows. Throws std::runtime_error on
+    // a negative cap.
     // -----------------------------------------------------------------------
     void set_m2l_op_count_cap( int cap )
     {
@@ -397,9 +361,7 @@ class DownwardSweep
 
     // The operator-column cap actually in force: the byte budget's worth of
     // columns, floored by the configured count cap (M2L_OP_COUNT_CAP unless
-    // set_m2l_op_count_cap() moved it). bytes_per_key is the basis's and is
-    // derived from its coeff_type, so a basis running in single precision
-    // gets twice as many columns out of the same budget, as it should.
+    // set_m2l_op_count_cap() moved it). bytes_per_key is the basis's.
     int m2l_effective_op_cap() const
     {
         const std::size_t from_bytes =
@@ -412,24 +374,15 @@ class DownwardSweep
     // set_m2l_kernel_params()
     //
     // The kernel's physical parameters, handed to the basis's
-    // build_m2l_operators and build_aux_tables. softening is a LENGTH
-    // epsilon and the kernel's b is epsilon^2; the whole units statement is
-    // on M2LKernelParams in Canopy_FarFieldContract.hpp.
+    // build_m2l_operators and build_aux_tables. Units are documented on
+    // M2LKernelParams in Canopy_FarFieldContract.hpp.
     //
-    // CHANGING THIS EMPTIES THE OPERATOR CACHE, and that is the point. The
-    // cache below persists across topology changes on the premise that a
-    // canonicalized key PLUS these parameters determines the operator (risk
-    // R5 in tasks/abstract-solver-backend.md). Keep the cache across a
-    // parameter change and a solve whose softening was re-derived would reuse
-    // operators built for the old b — correct on the first solve and wrong
-    // after, which no single-solve gate would catch.
-    //
-    // A no-op when the value is unchanged, so a caller that sets it on every
-    // setup() neither dirties the list nor throws the cache away. That is
-    // what makes it safe for Solver to call unconditionally.
+    // A change empties the operator cache, which is valid only because a
+    // canonical key plus these parameters determines the operator. A no-op
+    // when the value is unchanged, so it is safe to call on every setup().
     //
     // UpwardSweep has the same setter and must be given the same value: it
-    // builds the device aux tables this sweep then borrows. Solver sets both.
+    // builds the device aux tables this sweep borrows.
     // -----------------------------------------------------------------------
     void set_m2l_kernel_params( const M2LKernelParams& params )
     {
@@ -448,40 +401,20 @@ class DownwardSweep
     // -----------------------------------------------------------------------
     // set_root_half_width()
     //
-    // The HALF-WIDTH (not the full width) of the root cell, in the same units
-    // as the particle coordinates. From it the sweep derives the unit length
-    // at every level, unit_w[d] = w_root / 2^d, and hands that array to
-    // build_m2l_operators; a key's max_d indexes it.
+    // The half-width (not the full width) of the root cell, in particle
+    // coordinate units. The sweep derives unit_w[d] = w_root / 2^d and hands
+    // it to build_m2l_operators; a key's max_d indexes it. One scalar
+    // suffices because every cell is a cube (TreeBuilder::root_half_width()).
     //
-    // It is a single scalar because every cell is a cube: TreeBuilder takes
-    // the LARGEST of the three half extents of the root bounding box as the
-    // root half-width, optionally rounded up to a power of two
-    // (Canopy_TreeBuilder.hpp, root_half_width()), so there is one length per
-    // level rather than three.
+    // A setter because setup() has no builder to ask, and the classify pass
+    // is pure-integer so its keys are bit-identical; only the operator
+    // builder sees lengths.
     //
-    // WHY A SETTER RATHER THAN A setup() ARGUMENT: setup() is handed the
-    // upward sweep and a particle count and has no builder to ask. The
-    // alternative — recovering a physical width inside the interaction-list
-    // build — is deliberately unavailable: the classify pass is a pure-integer
-    // pipeline precisely so its M2LKey output is bit-identical by
-    // construction, with no per-source center gather and no FP rounding, and
-    // half_width_at_depth exists there only under CANOPY_ENABLE_DEBUG.
-    // Integer keys stay integer; only the operator builder sees lengths.
-    //
-    // THE CACHE IS EMPTIED ONLY WHEN THE BASIS CAN SEE THE CHANGE. A basis
-    // with key_needs_level = false has had max_d canonicalized away and its
-    // operators are scale-normalized, so by contract no operator it builds
-    // depends on any entry of unit_w; throwing its cache away because the
-    // bounding box drifted would empty the cache on every rebuild of a
-    // moving particle distribution and leave the cache doing nothing. A basis
-    // with key_needs_level = true does index unit_w, so for it a changed width
-    // invalidates every cached operator.
-    //
-    // A no-op when the value is unchanged.
-    //
-    // Left at zero when nobody calls this — a sweep driven directly by a test
-    // — which is harmless for a key_needs_level = false basis and is stated
-    // on build_m2l_operators.
+    // Empties the cache only for a key_needs_level basis: a scale-normalized
+    // basis never reads unit_w, and clearing on every bounding-box drift
+    // would defeat its cache. A no-op when the value is unchanged. Left at
+    // zero if never called, which is harmless for a key_needs_level = false
+    // basis.
     // -----------------------------------------------------------------------
     void set_root_half_width( double w_root )
     {
@@ -498,27 +431,19 @@ class DownwardSweep
     double root_half_width() const { return _root_half_width; }
 
     // -----------------------------------------------------------------------
-    // The persistent operator cache: its size, how many operators have ever
-    // been built into it, and how to empty it.
+    // The persistent operator cache: its size, its miss counter, and how to
+    // empty it.
     //
-    // m2l_op_keys_built_count() is the cache's miss counter — the cumulative
-    // number of keys handed to KernelType::build_m2l_operators over the life
-    // of this sweep. It is the measurement that separates a cache from a
-    // rebuild: after a topology change that realizes no new key,
-    // interaction_list_build_count() increments and this one does not.
-    // A cache that silently rebuilt everything would be invisible in every
-    // other number this class exposes, including a bit-for-bit comparison of
-    // the operator table.
+    // m2l_op_keys_built_count() is the cumulative number of keys handed to
+    // KernelType::build_m2l_operators. After a topology change that realizes
+    // no new key, interaction_list_build_count() increments and this does not.
     // -----------------------------------------------------------------------
     int m2l_op_cache_size() const { return _m2l_op_cache_size; }
 
     long long m2l_op_keys_built_count() const { return _m2l_op_keys_built; }
 
-    // Drop every cached operator. The next interaction-list build rebuilds
-    // the keys it needs. Public because a caller that changes something the
-    // sweep cannot see — a basis with a mutable parameter outside
-    // M2LKernelParams — has no other way to say so, and because the two
-    // setters above call it.
+    // Drop every cached operator. Public so a caller can report a change the
+    // sweep cannot see, e.g. a basis parameter outside M2LKernelParams.
     void clear_m2l_op_cache()
     {
         _m2l_op_cache_index.clear();
@@ -531,9 +456,7 @@ class DownwardSweep
         _m2l_op_cache_device_size = 0;
     }
 
-    // Number of times build_interaction_list_device has actually performed
-    // a rebuild (i.e. did not early-return because dirty was false). Used
-    // by tests to verify caching.
+    // Number of times build_interaction_list_device actually rebuilt.
     int interaction_list_build_count() const
     {
         return _interaction_list_build_count;
@@ -548,9 +471,8 @@ class DownwardSweep
 
     // Persistent staging buffers for the M2L (multipole) and L2L (locals)
     // exchanges. Reused every solve so the CXI NIC registration cache stays
-    // bounded. Shared between the two calls — they run sequentially within a
-    // solve (each coalesced_view_exchange completes its MPI_Waitall + fence
-    // before returning), so reusing one region is safe.
+    // bounded. Sharing is safe because each coalesced_view_exchange completes
+    // its MPI_Waitall + fence before returning.
     mutable detail::CoalescedExchangeBuffers<coeff_type, memory_space>
         _exch_bufs;
 
@@ -564,8 +486,8 @@ class DownwardSweep
     particle_cell_idx_view_type _particle_cell_idx;
     aux_tables_type _aux;
 
-    // Per-depth cell-index lists (this rank processes these cells).
-    // Reconstructed during setup().
+    // Per-depth cell-index lists of the cells this rank processes. Built by
+    // setup().
     std::vector<std::vector<int>> _leaves_at_depth_local;
     std::vector<std::vector<int>>
         _internals_at_depth_local; // non-leaf cells this rank processes
@@ -578,7 +500,7 @@ class DownwardSweep
     int _num_local_particles;
     int _max_depth;
 
-    // Stage 3: hashed cross-depth M2L operator table.
+    // Hashed cross-depth M2L operator table.
     //
     // The M2L operator T is a function of the physical translation vector
     // only. Two pairs sharing a vector share the operator regardless of
@@ -590,95 +512,48 @@ class DownwardSweep
     //   (ii,jj,kk) = round((c_s - c_t) / unit_w)
     // and reuse one T(Nt, Ns) per unique key.
     //
-    // The key is built in full — max_d is always emitted, with no branch —
-    // and then reduced by KernelType::canonicalize_key before it is hashed.
-    // That call is what decides whether the level survives into the key: a
-    // basis whose operators are scale-normalized (the solid-harmonic one)
-    // zeroes max_d there and collapses every depth onto one column, while a
-    // basis carrying physical operators returns the key unchanged and gets
-    // one column per (level, offset). The sweep does not know or care which;
-    // it canonicalizes once, at construction, and everything downstream —
-    // the dense key table, the realized key list
-    // and the operator table's column order — sees only canonical keys.
+    // The full key is reduced by KernelType::canonicalize_key before it is
+    // hashed: a scale-normalized basis zeroes max_d and collapses every depth
+    // onto one column; a physical basis keeps one column per (level, offset).
+    // Everything downstream sees only canonical keys.
     //
-    // Range guards (|dd| <= KernelType::m2l_key_dd_max, |offset| <= 32) catch
-    // pathological pairs and route them to the per-pair m2l_translate
-    // fallback. Healthy MAC traversals never trip these. The |dd| bound is
-    // the basis's, not the sweep's: what makes a large depth difference
-    // unsafe is the basis's own width normalization, so the rationale and the
-    // FP32 valve live on KernelType::m2l_key_dd_max.
+    // Range guards (|dd| <= KernelType::m2l_key_dd_max, |offset| <= 32) route
+    // pathological pairs to the per-pair m2l_translate fallback. The |dd|
+    // bound is the basis's; its rationale lives on KernelType::m2l_key_dd_max.
     static constexpr int M2L_KEY_DD_MAX = KernelType::m2l_key_dd_max;
     static constexpr int M2L_KEY_OFFSET_MAX = 32;
 
     // -----------------------------------------------------------------------
-    // How many operator columns this sweep will build, and what happens to the
-    // pairs it refuses.
+    // Default operator-column count cap; the effective cap is the smaller of
+    // this count and the byte budget's worth of columns (see
+    // m2l_effective_op_cap()). FmmConfig::m2l_op_count_cap has the same
+    // default.
     //
-    // TWO CAPS, AND THE SMALLER BINDS. _m2l_op_count_cap is a bound on the
-    // column COUNT; _m2l_op_table_byte_budget is a bound on the table's SIZE,
-    // converted to a count by dividing by the basis's bytes_per_key. The
-    // effective cap is the minimum of the two — see m2l_effective_op_cap().
+    // The cap matters for results, not only memory: overflowing pairs take
+    // the per-pair fallback, which is the same math reassociated. With the
+    // 2 GB default budget and 58320 B per key at P = 8, the count cap binds
+    // first (32768 columns is 1.9 GB).
     //
-    // THE COUNT CAP IS CONFIGURABLE, AND M2L_OP_COUNT_CAP IS ITS DEFAULT.
-    // Both _m2l_op_count_cap and FmmConfig::m2l_op_count_cap initialize to
-    // this constant, so a configuration that sets nothing gets the cap this
-    // sweep has always had. Set it through set_m2l_op_count_cap(), which
-    // Solver routes FmmConfig::m2l_op_count_cap to.
-    //
-    // The count cap stays a COUNT, and is still a floor under the byte
-    // budget rather than a replacement for it, deliberately; removing it is
-    // not a simplification. Which pairs overflow decides which pairs take the
-    // per-pair fallback path, and that path is DIFFERENT ARITHMETIC from the
-    // table path (the same mathematics, reassociated). A pure byte budget
-    // would move that boundary for every existing configuration and change
-    // answers that have nothing to do with memory. The default preserves that
-    // property exactly: with the 2 GB default budget and 58 KB per key at
-    // P = 8 the count cap binds first, so today's overflow set is provably
-    // unchanged (32768 * 58320 B is 1.9 GB, under the budget), and it moves
-    // only for a configuration that explicitly asks for a different cap.
-    //
-    // Both caps are a defense against a pathological tree, not a tuning knob
-    // for a healthy one. A healthy MAC traversal at theta = 0.5 realizes
-    // hundreds of keys per rank, not tens of thousands — but a level-keyed
-    // basis on a deep tree realizes strictly more keys on the same tree (the
-    // key carries the absolute level), and the column COUNT, not the byte
-    // budget, is what it runs out of. That is the configuration the knob
-    // exists for.
+    // Both caps guard against pathological trees; a healthy MAC traversal at
+    // theta = 0.5 realizes hundreds of keys per rank.
     // -----------------------------------------------------------------------
     static constexpr int M2L_OP_COUNT_CAP = 32768;
 
-    // Bound on the DIAGNOSTIC demanded-key count, which exists only under
-    // CANOPY_ENABLE_PROFILING and feeds nothing in the solve; it is read off
-    // the classify's distinct-key list. The bound is
-    // chosen to exceed what the 2 GB
-    // default byte budget could ever buy: at the CartesianTaylor basis's
-    // 3200 B per key that budget is 671088 columns, so a demanded count that
-    // SATURATES this bound is already an answer — it says the tree wants more
-    // keys than any admissible table could hold, without needing the exact
-    // figure. Saturation is reported through _m2l_demand_saturated and is
-    // never folded into the count, which stays a lower bound in that case.
+    // Bound on the diagnostic demanded-key count (CANOPY_ENABLE_PROFILING
+    // only). It exceeds what the 2 GB default budget buys at 3200 B per key
+    // (671088 columns), so saturating it means no admissible table could hold
+    // the demand. Saturation is reported through _m2l_demand_saturated; the
+    // count is then a lower bound.
     static constexpr int M2L_DEMAND_COUNT_CAP = 1048576;
 
-    // Default per-rank byte budget for the operator table: 2 GB. Overridden
-    // through FmmConfig::m2l_op_table_byte_budget, which Solver routes to
-    // set_m2l_op_table_byte_budget().
+    // Default per-rank byte budget for the operator table: 2 GB.
     static constexpr std::size_t DEFAULT_M2L_OP_TABLE_BYTE_BUDGET =
         2ull * 1024ull * 1024ull * 1024ull;
 
-    // The basis's overflow policy. EscalateToP2P asks for a pair to be handed
-    // to the direct sum, and NO PATH EXISTS HERE TO DO THAT: P2P's pair set is
-    // fixed by the MAC in CommunicationPlan before the operator table is even
-    // sized, and nothing downstream of it can add a pair. Refusing at compile
-    // time is the whole point — a lenient fallback would drop the pair from
-    // both the far field and the near field and return a partial answer that
-    // no assertion in this repository would catch. See
-    // Canopy_FarFieldContract.hpp.
-    //
-    // CLASS-SCOPE static_assert, and the negative-compile block in
-    // tests/tstFarFieldContract.hpp carries its own basis for it: clang
-    // reports only the FIRST failing class-scope assert per instantiation, so
-    // a case folded into one of the existing inconsistent bases there would
-    // never be reached.
+    // EscalateToP2P is unsupported (the message says why). The
+    // negative-compile block in tests/tstFarFieldContract.hpp has its own
+    // basis for this assert because clang reports only the first failing
+    // class-scope assert per instantiation.
     static_assert(
         KernelType::m2l_overflow_policy == M2LOverflow::PerPairTranslate,
         "DownwardSweep: this basis selects M2LOverflow::EscalateToP2P, and "
@@ -723,18 +598,13 @@ class DownwardSweep
     };
 
     // The M2L operator set. Its type, shape and layout belong to the basis
-    // (see KernelType::m2l_operators_type, which documents the
-    // solid-harmonic one); the sweep stores it, hands it to the basis's
-    // three M2L stages and never indexes it. The only thing the sweep says
-    // about an operator is the integer op_idx its CSR carries.
+    // (see KernelType::m2l_operators_type); the sweep never indexes it beyond
+    // the integer op_idx its CSR carries.
     using m2l_operators_type =
         typename KernelType::template m2l_operators_type<memory_space>;
 
-    // The same operator set in Kokkos::HostSpace. The persistent cache below
-    // lives here rather than in memory_space: it is filled by
-    // KernelType::build_m2l_operators, which is a host function by contract
-    // (it may call LAPACK). The per-tree table is gathered from its copy in
-    // memory_space, or from the host cache itself on a host backend.
+    // The same operator set in Kokkos::HostSpace, where the persistent cache
+    // lives because KernelType::build_m2l_operators is a host function.
     using m2l_host_operators_type =
         typename KernelType::template m2l_operators_type<Kokkos::HostSpace>;
 
@@ -743,39 +613,23 @@ class DownwardSweep
     m2l_operators_type _m2l_op_table;
 
     // -----------------------------------------------------------------------
-    // THE PERSISTENT OPERATOR CACHE, and what separates it from the table
-    // above.
+    // The persistent operator cache.
     //
-    // _m2l_op_table is PER TREE: its column order is this build's op_idx
-    // order, it is sized to this build's realized key count, and it is thrown
-    // away and rebuilt whenever the interaction list is dirty. The cache is
-    // PER GEOMETRY: a canonical key that has ever been built keeps its
-    // operator across every topology change, and the per-tree table is
-    // assembled from it by copying columns. So a rebuild after a repartition
-    // re-derives the key->op_idx map and the CSRs, and builds only the
-    // operators for keys never seen before — which, on a tree that moved but
-    // did not change shape, is none.
+    // _m2l_op_table is per tree: op_idx column order, sized to this build's
+    // realized keys, rebuilt whenever the interaction list is dirty. The
+    // cache is per geometry: a canonical key keeps its operator across
+    // topology changes, and the per-tree table is assembled from it by
+    // copying columns, so a rebuild builds only never-seen keys.
     //
-    // WHAT MAKES THAT SOUND is the contract that a canonicalized key plus
-    // M2LKernelParams (plus, for a key_needs_level basis, unit_w) determines
-    // the operator. Both setters that can move any of those empty the cache.
-    // A basis whose operator depends on anything else — particle positions,
-    // say — must not use this class, and this is the assumption it would
-    // break (risk R5 in tasks/abstract-solver-backend.md).
+    // Sound only because a canonical key plus M2LKernelParams (plus unit_w
+    // for a key_needs_level basis) determines the operator; the setters that
+    // move those empty the cache. A basis whose operator depends on anything
+    // else must not use this class.
     //
-    // BOUNDED IN THE UNIT THE TABLE IS ALREADY ACCOUNTED IN. How many columns
-    // may exist at all is m2l_effective_op_cap() — the byte budget's worth of
-    // KernelType::bytes_per_key columns, floored by the count cap — and the
-    // cache is held to the same number rather than deriving a second one. It
-    // is grown geometrically to what is actually needed and never preallocated
-    // to the cap: at the default budget the cap is 32768 columns, which is
-    // 719 MB at P = 6 for a tree that realizes a few hundred keys.
-    //
-    // ON OVERFLOW THE CACHE IS EMPTIED AND REFILLED FROM THIS TREE'S KEYS.
-    // That always fits: stage 3 refuses a key beyond
-    // effective_op_cap, so a build's realized key count never exceeds the cap.
-    // The alternative — an eviction policy — would need a usage order the
-    // sweep does not have and would buy nothing at the sizes measured here.
+    // Held to m2l_effective_op_cap() columns and grown geometrically, never
+    // preallocated to the cap. On overflow it is emptied and refilled from
+    // this tree's keys, which always fits because stage 3 refuses keys beyond
+    // the cap.
     // -----------------------------------------------------------------------
     m2l_host_operators_type _m2l_op_cache;
 
@@ -788,29 +642,24 @@ class DownwardSweep
     // be larger (geometric growth) and is never smaller.
     int _m2l_op_cache_size = 0;
 
-    // The cache's copy in memory_space. Only the columns built since the
-    // last assembly are uploaded to it. Same extents as _m2l_op_cache once allocated; its first
-    // _m2l_op_cache_device_size columns equal the host cache's bit for bit.
-    // Cached columns never move or change while the cache lives, so keeping
-    // it current means uploading [_m2l_op_cache_device_size,
-    // _m2l_op_cache_size). Emptied by clear_m2l_op_cache() and grown by
-    // _grow_m2l_op_cache() with the host cache; never allocated on a backend
-    // whose execution space reads HostSpace.
+    // The cache's copy in memory_space, with _m2l_op_cache's extents once
+    // allocated; its first _m2l_op_cache_device_size columns equal the host
+    // cache's bit for bit, so keeping it current means uploading
+    // [_m2l_op_cache_device_size, _m2l_op_cache_size). Cleared and grown with
+    // the host cache; never allocated when the execution space reads
+    // HostSpace.
     m2l_operators_type _m2l_op_cache_device;
     int _m2l_op_cache_device_size = 0;
 
-    // Stage 3's dense key table, in memory_space. One slot per canonical key the range guards admit,
-    // indexed by (level, dd, ii, jj, kk) with the level and dd axes present
-    // only where the basis keeps them (key_needs_level, key_needs_dd): 3.0 M
-    // slots for CartesianTaylorBasis at max_depth 10, 3.6 M for
-    // LaplaceKernel. INT_MAX means empty. From the classify until the
-    // remap's "ilist_s3_reset_slots" kernel a claimed slot holds the smallest
-    // pair index that saw it, the key's first occurrence; the reset returns
-    // every claimed slot to INT_MAX. Allocated on the first dense
-    // build and kept, so a build touches only its own keys' slots.
-    // _s3_slot_table_dirty is true from before the classify until after the
-    // reset, so a build interrupted by an exception has its table refilled
-    // next time.
+    // Stage 3's dense key table, in memory_space. One slot per canonical key
+    // the range guards admit, indexed by (level, dd, ii, jj, kk) with the
+    // level and dd axes present only where the basis keeps them. INT_MAX
+    // means empty. Between the classify and the "ilist_s3_reset_slots" kernel
+    // a claimed slot holds the smallest pair index that saw it; the reset
+    // returns it to INT_MAX. Allocated once and kept, so a build touches only
+    // its own keys' slots. _s3_slot_table_dirty is true from before the
+    // classify until after the reset, so a build interrupted by an exception
+    // has its table refilled next time.
     Kokkos::View<int*, memory_space> _s3_slot_table;
     bool _s3_slot_table_dirty = false;
 
@@ -879,88 +728,49 @@ class DownwardSweep
     typename Kokkos::View<int*, memory_space>::host_mirror_type
         _s5_depth_hist_h;
 
-    // Cumulative count of keys handed to KernelType::build_m2l_operators over
-    // the life of this sweep, i.e. cache misses. Surfaced by
-    // m2l_op_keys_built_count(); never reset by clear_m2l_op_cache(), because
-    // it is a measurement of work done and not a measurement of cache state.
+    // Cumulative cache misses; never reset by clear_m2l_op_cache().
     long long _m2l_op_keys_built = 0;
 
-    // The half-width of the root cell, from set_root_half_width(). Zero means
-    // nobody supplied it; see that setter and build_m2l_operators.
     double _root_half_width = 0.0;
 
-    // The kernel's physical parameters, from set_m2l_kernel_params(). Handed
-    // to build_m2l_operators and to build_aux_tables. Default: unsoftened.
+    // Default: unsoftened.
     M2LKernelParams _m2l_kernel_params;
 
-    // The realized key set, in operator-table column order: entry i is the
-    // key of _m2l_op_table(:, :, i). Retained past the end of
-    // build_interaction_list_device purely as a read-only diagnostic
-    // surface (see m2l_realized_keys()); nothing in the solve reads it.
+    // The realized key set in operator-table column order: entry i is the key
+    // of _m2l_op_table(:, :, i). Diagnostic only; nothing in the solve reads it.
     std::vector<M2LKey> _m2l_realized_keys;
 
-    // The DEMANDED key count from the last build_interaction_list_device():
-    // the number of distinct canonical keys stage 3 SAW, independent
-    // of how many it ADMITTED. This is what the column cap would have to be
-    // to give every key its own operator; _m2l_realized_keys.size() is what
-    // the cap actually allowed, and the two differ by exactly the keys routed
-    // to the per-pair fallback.
-    //
-    // -1 MEANS "NOT COMPILED WITH PROFILING", never "no keys". Zero is a
-    // legal demand: a tree with no M2L pairs realizes and demands no keys, so
-    // a sentinel of 0 would read as a measurement. Counted only under
-    // CANOPY_ENABLE_PROFILING; outside it this member is never written and
-    // stays -1 for the life of the sweep.
+    // The demanded key count from the last build: distinct canonical keys
+    // stage 3 saw, admitted or not. It differs from _m2l_realized_keys.size()
+    // by the keys routed to the per-pair fallback. -1 means not compiled with
+    // CANOPY_ENABLE_PROFILING (0 is a legal count).
     int _m2l_demanded_op_count = -1;
 
-    // Whether the demanded-key set hit M2L_DEMAND_COUNT_CAP and stopped
-    // counting. When true, _m2l_demanded_op_count is a LOWER BOUND equal to
-    // that cap and not the peak. Kept separate from the count on purpose:
-    // conflating them would make a saturated measurement indistinguishable
-    // from a tree that happens to want exactly 2^20 keys.
+    // Whether the demanded-key count hit M2L_DEMAND_COUNT_CAP; the count is
+    // then a lower bound.
     bool _m2l_demand_saturated = false;
 
-    // THE PER-REASON FALLBACK PAIR BREAKDOWN from the last
-    // build_interaction_list_device(). Every pair that reaches the per-pair
-    // m2l_translate path does so for exactly one of two reasons, and the two
-    // are only distinguishable at the local->global remap, where a pair's
-    // local op index is still visible beside the global one it maps to:
+    // Per-reason fallback pair counts from the last build, per rank:
     //
-    //   RANGE GUARD   the classify pass never hashed a key for the pair at
-    //                 all, because max_d fell outside [0, _max_depth] or one
-    //                 of dd, ii, jj, kk exceeded its bound. A
-    //                 REPRESENTABILITY limit of the key encoding, not a
-    //                 budget: raising the count cap cannot move it.
+    //   range guard   no key was hashed: max_d outside [0, _max_depth] or one
+    //                 of dd, ii, jj, kk out of bound. Raising the cap cannot
+    //                 move it.
     //
-    //   COUNT CAP     the pair's key WAS hashed and the merge then refused it
-    //                 a column because ops.size() had reached
-    //                 m2l_effective_op_cap(). A budget, and the one the cap
-    //                 moves.
+    //   count cap     the key was hashed but refused a column at
+    //                 m2l_effective_op_cap().
     //
-    // The two together are exactly total_fallback_pair_count(), EXCEPT for
-    // pairs the fallback-table assembly drops: a refused pair whose
-    // target depth is outside [0, _max_depth] is placed in neither an
-    // operator column nor the fallback table, so it is invisible to that
-    // total. Those are counted separately and must be zero -- a non-zero
-    // reading there is a DROPPED pair, a wrong velocity rather than a slow
-    // one, and the sum identity above is what catches it.
+    // Their sum equals total_fallback_pair_count() except for depth_dropped:
+    // refused pairs whose target depth is outside [0, _max_depth], placed in
+    // neither the table nor the fallback. That count must be zero; nonzero
+    // means a dropped pair, i.e. a wrong answer.
     //
-    // -1 MEANS "NOT COMPILED WITH PROFILING", never "no such pairs". Zero is
-    // a legal count for all three, so a caller must test for -1 before
-    // reading any of them as a count. Counted only under
-    // CANOPY_ENABLE_PROFILING; outside it these members are never written.
-    //
-    // PER RANK AND UNREDUCED here, as every other figure on this sweep is.
-    // (Beatnik's adapter reduces them, because the identity it checks is
-    // against a globally reduced fallback total.)
+    // -1 means not compiled with CANOPY_ENABLE_PROFILING (0 is a legal count).
     long long _m2l_fallback_pairs_range_guard = -1;
     long long _m2l_fallback_pairs_count_cap = -1;
     long long _m2l_fallback_pairs_depth_dropped = -1;
 
-    // Tier 2 fused-kernel layout: target-major CSRs partitioned by target
-    // sharedness. One Kokkos team per target walks its source slice and
-    // accumulates T(:, :, op_idx) @ M(source) into a scratch local, then
-    // writes it into _locals(target, :, :) once. No per-target atomics.
+    // Fused-kernel layout: target-major CSRs partitioned by target
+    // sharedness (see run_m2l_fused).
     //
     //   nonshared: targets with owner_rank != OWNER_SHARED. Run once per
     //              solve in run_m2l_all() before the per-depth loop.
@@ -971,9 +781,8 @@ class DownwardSweep
     //              run_m2l_at_depth(d) runs on the contiguous depth-d slice,
     //              preserving snapshot/allreduce semantics.
     //
-    // Pairs with op_idx == -1 (range-guard violations) are kept in the CSR
-    // and skipped by the fused kernel; they are processed by the existing
-    // per-depth fallback path (_m2l_fallback_*) which has its own tables.
+    // Pairs with op_idx == -1 are kept in the CSR and skipped by the fused
+    // kernel; the per-depth fallback path (_m2l_fallback_*) handles them.
     Kokkos::View<int*, memory_space> _m2l_ns_csr_targets;
     Kokkos::View<int*, memory_space> _m2l_ns_csr_offsets; // size N_ns_t + 1
     Kokkos::View<int*, memory_space> _m2l_ns_csr_sources;
@@ -986,48 +795,28 @@ class DownwardSweep
     std::vector<int> _m2l_sh_csr_depth_offsets;           // size max_depth + 2
 
     // Fallback (per-pair m2l_translate) for pairs hitting the M2L_KEY_*
-    // guardrails or the M2L_OP_COUNT_CAP overflow valve. Sliced per depth
-    // so run_m2l_at_depth(d) handles the depth-d slice (snapshot/allreduce
-    // for shared targets at d works the same as the GEMM-path scatter).
+    // guards or the effective column cap. Sliced per depth so
+    // run_m2l_at_depth(d) handles the depth-d slice.
     Kokkos::View<int*, memory_space> _m2l_fallback_targets;
     Kokkos::View<int*, memory_space> _m2l_fallback_sources;
     std::vector<int> _m2l_fallback_offsets_host;  // length max_depth + 2
 
-    // Per-depth fallback pair counts (= consecutive differences of
-    // _m2l_fallback_offsets_host). Surfaced via total_fallback_pair_count()
-    // so the bin-edge regression test can assert the fallback path fires.
+    // Per-depth fallback pair counts, summed by total_fallback_pair_count().
     std::vector<long long> _m2l_fallback_count_per_active_depth;
 
-    // Scratch: reference to the multipoles view during execute().
-    // The M2L kernels capture this. Set at the start of execute()
-    // and used by run_m2l_at_depth().
+    // The multipoles view of the current execute(), captured by the M2L
+    // kernels.
     typename UpwardSweep<MemorySpace, ExecutionSpace,
                          KernelType>::coeff_view_type _m2l_multipoles_view;
 
-    // Caching: build_interaction_list_device early-returns when this is
-    // false. setup( ..., TopologyChange::Changed ),
-    // invalidate_interaction_list() and the setters of operator inputs set it
-    // to true; the
+    // build_interaction_list_device early-returns when this is false. The
     // builder clears it at the end of a successful rebuild.
     bool _interaction_list_dirty = true;
 
-    // Per-rank memory budget for the hashed M2L operator table, in bytes.
-    // Converted to a column count by m2l_effective_op_cap(). Set through
-    // set_m2l_op_table_byte_budget(); a sweep driven directly by a test and
-    // never handed a budget runs at the default.
     std::size_t _m2l_op_table_byte_budget = DEFAULT_M2L_OP_TABLE_BYTE_BUDGET;
 
-    // Per-rank cap on the NUMBER of operator columns, the companion of the
-    // budget above. Converted to the binding cap by m2l_effective_op_cap(),
-    // which takes the smaller of the two. Set through
-    // set_m2l_op_count_cap(); a sweep driven directly by a test and never
-    // handed a cap runs at M2L_OP_COUNT_CAP, which is also
-    // FmmConfig::m2l_op_count_cap's default, so nothing moves by omission.
     int _m2l_op_count_cap = M2L_OP_COUNT_CAP;
 
-    // Count of actual rebuilds done by build_interaction_list_device (does
-    // not increment on the early-return path). Surfaced by
-    // interaction_list_build_count() for the caching tests.
     int _interaction_list_build_count = 0;
 
     // Per-depth snapshot of shared-cell locals taken before M2L at that
@@ -1037,10 +826,7 @@ class DownwardSweep
         _shared_snapshot_indices; // shared cell indices at current depth
     std::vector<coeff_type> _shared_snapshot_buf;
 
-    // Shared-cell slot coverage, accumulated over the shared depths of one
-    // execute() and reset at its top. Surfaced by shared_slot_expected() and
-    // the five counters beside it; see the comment there for the property
-    // they state.
+    // Shared-cell slot coverage for one execute(); see shared_slot_expected().
     long long _shared_slot_expected = 0;
     long long _shared_snapshot_writes = 0;
     long long _shared_pack_writes = 0;
@@ -1049,16 +835,13 @@ class DownwardSweep
     long long _shared_slot_unwritten = 0;
 
     // One pass of the shared-cell nest marks its writes here, one byte per
-    // slot of the current depth's buffer; note_shared_slot() sets a byte and
-    // tally_shared_slots() reads the marks back. Kept as a member so the
-    // three loops of one depth do not each allocate.
+    // slot of the current depth's buffer. A member so the three loops of one
+    // depth do not each allocate.
     std::vector<unsigned char> _shared_slot_marks;
 
     // Record that a shared-cell loop wrote buffer slot `k`, and count the
     // two ways shared_slot can be wrong: out of range, and already written
     // by this same pass (aliasing). `writes` is the per-loop write counter.
-    // The bounds test also keeps the marking itself memory-safe when the
-    // slot expression is broken.
     void note_shared_slot( int k, long long& writes )
     {
         writes++;
@@ -1087,18 +870,9 @@ class DownwardSweep
 
     // -----------------------------------------------------------------------
     // _grow_m2l_op_cache(): make sure the operator cache can hold `needed`
-    // columns, preserving the ones it already holds.
-    //
-    // GEOMETRIC, so a distribution that keeps realizing a few new keys per
-    // rebuild does not copy the whole cache each time. Never preallocated to
-    // m2l_effective_op_cap(): that is 32768 columns at the default budget,
-    // 719 MB at P = 6, against the few hundred keys a healthy MAC traversal
-    // actually realizes. The caller has already established that `needed` is
-    // within the cap.
-    //
-    // The copy of the retained columns is a deep_copy of the basis's own
-    // element type into the same LayoutLeft shape, so a cached operator's
-    // bits survive a growth unchanged.
+    // columns, preserving the ones it holds bit for bit. Grows geometrically
+    // so a few new keys per rebuild do not copy the whole cache. The caller
+    // guarantees `needed` is within the cap.
     // -----------------------------------------------------------------------
     void _grow_m2l_op_cache( int Nt, int Ns, int needed )
     {
@@ -1126,8 +900,7 @@ class DownwardSweep
         }
         _m2l_op_cache = grown;
 
-        // The device copy, if there is one, grows with it so the two keep the
-        // same extents and its uploaded prefix survives.
+        // The device copy, if any, grows with it, keeping its uploaded prefix.
         if ( _m2l_op_cache_device.extent( 2 ) > 0 )
         {
             m2l_operators_type grown_d(
@@ -1149,10 +922,8 @@ class DownwardSweep
     }
 
     // Upload the host cache's columns that the device copy lacks, allocating
-    // the copy if there is none (first use, or after a clear). A copy whose
-    // extents or size disagree with the host cache missed a clear or a
-    // growth, and its columns are stale: refuse rather than re-upload, so a
-    // lifecycle slip fails loudly instead of being masked.
+    // the copy if there is none. Throws std::logic_error if the copy's extents
+    // or size disagree with the host cache (it missed a clear or a growth).
     void _sync_m2l_op_cache_device()
     {
         if ( _m2l_op_cache_device.extent( 2 ) == 0 )
@@ -1177,8 +948,7 @@ class DownwardSweep
                 "growth did not reach it)" );
         if ( _m2l_op_cache_device_size < _m2l_op_cache_size )
         {
-            // Contiguous column ranges of two LayoutLeft views of one shape,
-            // so this is a single host-to-device copy.
+            // Contiguous LayoutLeft column range: one host-to-device copy.
             const auto fresh = Kokkos::make_pair( _m2l_op_cache_device_size,
                                                   _m2l_op_cache_size );
             Kokkos::deep_copy(
@@ -1211,9 +981,8 @@ class DownwardSweep
 #endif
 
     // Stage 4b's gather: table(:, :, op_idx) = cache(:, :, src_col(op_idx)),
-    // one element per index with t fastest, matching LayoutLeft. A functor
-    // rather than a lambda so one definition serves the host cache and its
-    // device copy.
+    // t fastest to match LayoutLeft. A functor so one definition serves the
+    // host cache and its device copy.
     template <class CacheView>
     struct M2LOpTableGather
     {
@@ -1243,10 +1012,7 @@ class DownwardSweep
     void run_l2l_at_depth( int depth );
 
     // Total number of M2L pairs this rank carries through the per-pair
-    // m2l_translate fallback path (only pairs hitting the M2L_KEY_*
-    // guardrails or the M2L_OP_COUNT_CAP overflow valve). Used by the
-    // bin-edge regression test to assert that a configuration intended to
-    // exercise the fallback actually does.
+    // m2l_translate fallback (range guards or the effective column cap).
     long long total_fallback_pair_count() const
     {
         long long s = 0;
@@ -1255,14 +1021,9 @@ class DownwardSweep
         return s;
     }
 
-    // Total M2L pair count carried by this rank: GEMM path (nonshared +
-    // shared) plus fallback path. Used alongside total_fallback_pair_count()
-    // to compute the fraction of pairs missing the GEMM fast path.
-    // Total M2L pair count carried by this rank. Pairs with op_idx == -1
-    // appear in both the per-target CSR (skipped by the fused kernel) and
-    // the fallback table — they represent a single physical pair, so we
-    // count CSR sources only and do not add the fallback total again.
-    // Counts the built list, m2l_interaction_list().
+    // Total M2L pair count carried by this rank in the built list,
+    // m2l_interaction_list(). Fallback pairs also appear in the CSRs (with
+    // op_idx == -1), so only CSR sources are counted.
     long long total_m2l_pair_count() const
     {
         const auto built = m2l_interaction_list();
@@ -1282,19 +1043,15 @@ class DownwardSweep
     // -----------------------------------------------------------------------
     // Golden-harness diagnostic surface.
     //
-    // Read-only views of internal state, exposed so a bit-for-bit test can
-    // compare the artifacts of a solve across a refactor. Additive and
-    // side-effect free. Like Solver::downward(), this is a diagnostic
-    // surface and not part of the supported runtime API.
+    // Read-only views of internal state for bit-for-bit tests. Not part of
+    // the supported runtime API.
     // -----------------------------------------------------------------------
 
-    // Type of the hashed M2L operator table: whatever the basis says an
-    // M2L operator set is (see the _m2l_op_table declaration). For the
+    // Type of the hashed M2L operator table, as the basis defines it. For the
     // solid-harmonic basis, (Nt, Ns, n_unique_ops) and LayoutLeft.
     using m2l_op_table_view_type = m2l_operators_type;
 
-    // The canonicalized M2L key, {dd, ii, jj, kk} — a signed depth
-    // difference and an integer offset in units of the smaller cell width.
+    // The canonicalized M2L key, {max_d, dd, ii, jj, kk}; see M2LKey.
     using m2l_key_type = M2LKey;
 
     // The hashed M2L operator table built by the last
@@ -1314,8 +1071,7 @@ class DownwardSweep
     // build_interaction_list_device(), for a test that compares two builds
     // pair by pair. op_idx indexes m2l_realized_keys(); -1 is a fallback
     // pair. Views share the sweep's storage; empty before the first build.
-    // Once compact_m2l_lists() has run on this build, this is its copy of
-    // the built lists, not the compacted lists the kernels run.
+    // Always the built lists, never the compacted ones the kernels run.
     struct m2l_interaction_list_type
     {
         Kokkos::View<int*, memory_space> ns_targets;
@@ -1411,7 +1167,7 @@ class DownwardSweep
     // fallback pairs with an empty target, and entries with an empty source,
     // are removed, entry order within a row is kept, and the per-depth
     // offsets are recomputed. Recomputed only when the build count or the
-    // occupancy changed. execute() calls it after the build.
+    // occupancy changed.
     //
     // Throws std::logic_error if the occupancy is for another cell count
     // (setup() changed the cells and no set_cell_occupancy() followed), or
@@ -1429,63 +1185,36 @@ class DownwardSweep
         return static_cast<int>( _m2l_realized_keys.size() );
     }
 
-    // Number of distinct M2L operator keys the last
-    // build_interaction_list_device() DEMANDED — the count the column cap
-    // would have to be to admit every key, as opposed to
-    // m2l_n_unique_ops(), which is the count the cap actually admitted. The
-    // difference is the keys whose pairs went to the per-pair fallback.
-    //
-    // RANK-LOCAL AND UNREDUCED. The key set is per rank, so a figure without
-    // its rank count is unreadable, and a mean over ranks would hide the rank
-    // that overflows.
-    //
-    // COUNTED OVER CANONICAL KEYS, the same keys m2l_realized_keys() holds,
-    // so the two are directly comparable and demand >= realized always.
-    //
-    // RETURNS -1 WHEN UNAVAILABLE, i.e. when Canopy was built without
-    // CANOPY_ENABLE_PROFILING, and never 0 for that reason: zero demand is a
-    // legal measurement (a tree with no M2L pairs), so a caller must test for
-    // -1 before reading this as a count. Also -1 before the first build.
-    //
-    // A LOWER BOUND when m2l_demand_saturated() is true.
+    // Number of distinct canonical M2L keys the last build demanded, per
+    // rank and unreduced; always >= m2l_n_unique_ops(). Returns -1 without
+    // CANOPY_ENABLE_PROFILING or before the first build (0 is a legal
+    // count). A lower bound when m2l_demand_saturated() is true.
     int m2l_n_demanded_ops() const { return _m2l_demanded_op_count; }
 
-    // Whether the demanded-key count above stopped at M2L_DEMAND_COUNT_CAP.
-    // True means m2l_n_demanded_ops() is a lower bound equal to that cap and
-    // not the tree's actual demand. Always false in a build without
-    // CANOPY_ENABLE_PROFILING, where the count is -1 and means nothing.
+    // Whether m2l_n_demanded_ops() stopped at M2L_DEMAND_COUNT_CAP. Always
+    // false without CANOPY_ENABLE_PROFILING.
     bool m2l_demand_saturated() const { return _m2l_demand_saturated; }
 
-    // The per-reason breakdown of the pairs that took the per-pair
-    // m2l_translate fallback in the last build, in PAIRS and not in keys, so
-    // that the first two sum to total_fallback_pair_count() exactly. See the
-    // _m2l_fallback_pairs_* declarations for what each reason tests and why
-    // the two are only separable at the remap.
-    //
-    // ALL THREE RETURN -1 WHEN UNAVAILABLE (Canopy built without
-    // CANOPY_ENABLE_PROFILING), and never 0 for that reason: zero is a legal
-    // count for each of them. Also -1 before the first build.
+    // Per-reason breakdown, in pairs, of the last build's per-pair fallback;
+    // the first two sum to total_fallback_pair_count(). See the
+    // _m2l_fallback_pairs_* declarations. All three return -1 without
+    // CANOPY_ENABLE_PROFILING or before the first build.
 
-    // Pairs refused a key by the classify pass's RANGE GUARD -- a
-    // representability limit of the key encoding (KernelType::m2l_key_dd_max
-    // and M2L_KEY_OFFSET_MAX), which no cap can raise.
+    // Pairs refused a key by the classify pass's range guard
+    // (KernelType::m2l_key_dd_max and M2L_KEY_OFFSET_MAX).
     long long m2l_n_fallback_pairs_range_guard() const
     {
         return _m2l_fallback_pairs_range_guard;
     }
 
-    // Pairs whose key was hashed and then refused a column by the merge's
-    // COUNT CAP -- a budget, and the one m2l_op_count_cap() moves.
+    // Pairs whose key was hashed and then refused a column by the cap.
     long long m2l_n_fallback_pairs_count_cap() const
     {
         return _m2l_fallback_pairs_count_cap;
     }
 
-    // Refused pairs the fallback-table assembly DROPPED, because their target
-    // depth is outside [0, max_depth]. Placed in neither an operator column
-    // nor the fallback table, so invisible to total_fallback_pair_count().
-    // MUST BE ZERO: a non-zero reading is a pair whose contribution is never
-    // evaluated at all.
+    // Refused pairs dropped because their target depth is outside
+    // [0, max_depth]. Must be zero: such a pair is never evaluated.
     long long m2l_n_fallback_pairs_depth_dropped() const
     {
         return _m2l_fallback_pairs_depth_dropped;
@@ -1493,20 +1222,8 @@ class DownwardSweep
 
     // Occupied-cell counts per depth for the cells this rank processes:
     // entry d is the number of cells at depth d, one entry per depth from 0
-    // to max_depth. Empty before setup().
-    //
-    // Exposed because the OCCUPIED-DEPTH COUNT is what explains a
-    // level-keyed basis's key total: a basis whose canonicalize_key retains
-    // the absolute level (KernelType::key_needs_level) gives two pairs with
-    // the same integer offset at different levels different operators, so
-    // every occupied depth multiplies the realized key count. A demand
-    // figure read without this is a number with no mechanism behind it.
-    //
-    // UNGATED — it reads state the sweep maintains for the solve itself, so
-    // there is nothing to compile out. Returned BY VALUE:
-    // _all_at_depth_local holds per-depth cell-index LISTS, and the per-depth
-    // count vector exists nowhere as state, so there is nothing to hand back
-    // by const reference.
+    // to max_depth. Empty before setup(). For a key_needs_level basis every
+    // occupied depth multiplies the realized key count.
     std::vector<int> m2l_cells_at_depth() const
     {
         std::vector<int> counts( _all_at_depth_local.size() );
@@ -1516,15 +1233,14 @@ class DownwardSweep
     }
 
     // -----------------------------------------------------------------------
-    // shared_slot — THE slot map of the shared-cell exchange buffers.
+    // shared_slot — the slot map of the shared-cell exchange buffers.
     //
     //     shared_slot(i, ci, c, s)
     //         = i * shared_slots_per_cell
     //           + ci * NCompSlots
     //           + c * sets_per_component + s
     //
-    // FLATTENING ORDER, stated here because it is not recoverable from the
-    // call sites and because three loops have to agree on it:
+    // Flattening order, which all three shared-cell loops must agree on:
     //   i  - index into _shared_snapshot_indices, i.e. the i-th shared cell
     //        at the current depth, NOT a cell index. 0 <= i < nshared.
     //   ci - coefficient index within the cell. 0 <= ci < coeffs_per_cell.
@@ -1533,18 +1249,12 @@ class DownwardSweep
     //   c  - component. 0 <= c < NComps. Major over s.
     //   s  - set. 0 <= s < sets_per_component. Minor, so
     //        `c * sets_per_component + s` is exactly the locals view's third
-    //        index and the two agree by construction rather than by comment.
+    //        index.
     //
-    // The image is [0, nshared * shared_slots_per_cell), and the map is a
-    // bijection onto it. That is asserted at run time rather than argued:
-    // the three loops below mark what they write and the four counters under
-    // "Shared-cell slot coverage" report the result.
-    //
-    // ALL THREE shared-cell loops call this — the snapshot pack, the
-    // Allreduce pack and the Allreduce unpack. Each used to carry its own
-    // `idx++` running counter over the same nest, which is the R6 failure
-    // class "pack and unpack disagree"; one expression removes it by
-    // construction. Host-only: all three loops run on host.
+    // The map is a bijection onto [0, nshared * shared_slots_per_cell),
+    // checked at run time by the counters under "Shared-cell slot coverage".
+    // Called by the snapshot pack, the Allreduce pack and the Allreduce
+    // unpack, all on host.
     // -----------------------------------------------------------------------
     static int shared_slot( int i, int ci, int c, int s )
     {
@@ -1553,12 +1263,11 @@ class DownwardSweep
     }
 
     // -----------------------------------------------------------------------
-    // Shared-cell slot coverage (R6).
+    // Shared-cell slot coverage.
     //
-    // Reset at the top of every execute() and accumulated over that solve's
-    // shared depths. The property they state together is that shared_slot is
-    // a BIJECTION onto [0, nshared * shared_slots_per_cell) and that all
-    // three loops realize it over the full range:
+    // Reset at the top of every execute() and accumulated over its shared
+    // depths. Together they state that shared_slot is a bijection onto
+    // [0, nshared * shared_slots_per_cell) and every loop covers it:
     //
     //   shared_slot_expected()  > 0                       non-vacuous
     //   shared_snapshot_writes() == shared_slot_expected()
@@ -1567,11 +1276,7 @@ class DownwardSweep
     //   shared_slot_aliased()   == 0    no slot written twice by one loop
     //   shared_slot_unwritten() == 0    no slot left unwritten by a loop
     //
-    // Aliasing and truncation are the two R6 classes that corrupt an answer;
-    // these separate them from an inert relabeling, which nothing needs to
-    // catch. Asserted by tests/tstFarFieldContract.hpp at every rank count.
-    // Counting is host-side and O(slots) against an MPI_Allreduce and a
-    // whole-view device-to-host copy, so it is not a measurable cost.
+    // Asserted by tests/tstFarFieldContract.hpp.
     // -----------------------------------------------------------------------
     long long shared_slot_expected() const { return _shared_slot_expected; }
     long long shared_snapshot_writes() const
@@ -1588,17 +1293,13 @@ class DownwardSweep
     // this struct — a basis whose aux_tables_type is empty has none.
     const aux_tables_type& aux() const { return _aux; }
 
-    // Per-pair fallback for out-of-range pairs at depth `depth`.
+    // Per-pair fallback for the depth-`depth` slice of the fallback table.
     void run_m2l_fallback_at_depth( int depth );
 
-    // Tier 2 fused team-per-target M2L kernel. For each target in
-    // [target_index_lo, target_index_hi) of `csr_targets`, walks that
-    // target's source slice in csr_sources/csr_op_idx and drives the
-    // basis's three M2L stages over it, so that _locals(target, :, :)
-    // is written once. Each target is owned by exactly one team, so no
-    // atomics on _locals. Pairs with op_idx == -1 are skipped (handled
-    // by the fallback path). Public because CUDA forbids extended
-    // __host__ __device__ lambdas inside private member functions.
+    // Fused team-per-target M2L kernel over targets
+    // [target_index_lo, target_index_hi) of `csr_targets`; see the definition.
+    // Public because CUDA forbids extended lambdas in private member
+    // functions.
     void run_m2l_fused(
         const Kokkos::View<int*, memory_space>& csr_targets,
         const Kokkos::View<int*, memory_space>& csr_offsets,
@@ -1613,32 +1314,27 @@ class DownwardSweep
                   const gradient_view_type& gradient_out,
                   bool compute_gradient );
 
-    // Multipole exchange for M2L: receive source multipoles from
-    // remote ranks so we can run M2L locally.
+    // Receive the source multipoles M2L needs from remote ranks.
     void exchange_multipoles_for_m2l(
         const typename UpwardSweep<MemorySpace, ExecutionSpace,
                                    KernelType>::coeff_view_type& multipoles,
         const CommunicationPlan<MemorySpace, ExecutionSpace>& comm_plan );
 
     // Snapshot shared-cell locals at a given depth into _shared_snapshot_buf.
-    // Must be called immediately before run_m2l_at_depth(depth) so that
-    // allreduce_shared_locals_at_depth can compute the per-rank M2L *delta*
-    // (current - snapshot) instead of summing the cumulative locals — which
-    // would over-count the L2L contribution from prior depths by nprocs.
+    // Must be called immediately before run_m2l_at_depth(depth) so the
+    // allreduce sums only the M2L delta; summing cumulative locals would
+    // count the inherited L2L contribution nprocs times.
     void snapshot_shared_locals_at_depth(
         int depth,
         const CommunicationPlan<MemorySpace, ExecutionSpace>& comm_plan );
 
-    // Allreduce partial M2L contributions at shared cells at a given depth.
-    // Uses the snapshot from snapshot_shared_locals_at_depth(depth) to
-    // isolate the M2L delta before the MPI_Allreduce.
+    // Allreduce the M2L deltas at shared cells at a given depth.
     void allreduce_shared_locals_at_depth(
         int depth,
         const CommunicationPlan<MemorySpace, ExecutionSpace>& comm_plan );
 
     // Point-to-point exchange of local coefficients after L2L at a depth:
-    // children owners receive from parent owners. Direction is the
-    // reverse of M2M exchange.
+    // children owners receive from parent owners.
     void exchange_locals_after_l2l_at_depth(
         int depth,
         const CommunicationPlan<MemorySpace, ExecutionSpace>& comm_plan );
@@ -1773,7 +1469,6 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::setup(
 {
     _num_local_particles = num_local_particles;
 
-    // Borrow metadata from UpwardSweep
     _device_cells = upward_sweep.device_cells();
     _key_to_cell_idx = &upward_sweep.key_to_cell_idx();
     _d_cell_children = &upward_sweep.cell_children();
@@ -1787,24 +1482,7 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::setup(
     _locals =
         coeff_view_type( "locals", num_cells, coeffs_per_cell, NCompSlots );
 
-    // We need particle_cell_idx too. It's private in UpwardSweep, but
-    // we can rebuild it from the key-to-idx map and particle keys. A
-    // cleaner option is to expose an accessor in UpwardSweep; for now,
-    // require the caller to build it via our own helper.
-    // --> We add a public getter on UpwardSweep for _particle_cell_idx
-    //     if that's acceptable. See note in UpwardSweep.
-    // For now we rebuild via the same pattern. We need the particle
-    // key view to do that; we'll require the caller to pass it via
-    // a setter, or we defer the L2P particle-cell index build to
-    // execute() time.
-    //
-    // Decision: expect UpwardSweep's setup() and DownwardSweep's setup()
-    // to be called with the same particle keys. We rebuild locally.
-    // For now, placeholder empty; user must re-run setup after any
-    // particle redistribution.
-
-    // Build per-depth cell lists (same filter as UpwardSweep:
-    // cells we own OR share)
+    // Per-depth lists of cells this rank owns or shares, as in UpwardSweep.
     _leaves_at_depth_local.assign( _max_depth + 1, {} );
     _internals_at_depth_local.assign( _max_depth + 1, {} );
     _all_at_depth_local.assign( _max_depth + 1, {} );
@@ -1858,15 +1536,6 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::setup(
                      "all_at_depth" );
     }
 
-    // We still need particle_cell_idx for L2P. Borrow via a friend-like
-    // backdoor: re-derive from UpwardSweep. Since UpwardSweep exposes
-    // its key_to_cell_idx() and the caller must pass its particle_keys,
-    // we provide our own setup that accepts the same particle keys.
-    //
-    // Simpler approach: add an accessor on UpwardSweep to return its
-    // particle_cell_idx. Doing that now:
-    // (Caller sees: upward_sweep.particle_cell_idx() → we copy reference.)
-    // See UpwardSweep modification below.
     _particle_cell_idx = upward_sweep.particle_cell_idx();
 
     // TopologyChange::None keeps the device interaction list: it is built
@@ -1875,16 +1544,8 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::setup(
     if ( topology == TopologyChange::None )
         return;
 
-    // TopologyChange::Changed drops the device interaction list and marks it
-    // dirty, so the next execute() rebuilds it against the current tree.
-    //
-    // _m2l_op_cache IS DELIBERATELY NOT CLEARED HERE. Everything dropped
-    // below is indexed by cell index or by this tree's op_idx and is
-    // meaningless against a different tree; the operator cache is keyed by
-    // canonical geometry instead, so the tree changing is precisely the case
-    // it exists to survive. What does empty it is a change to the inputs an
-    // operator is a function of — see set_m2l_kernel_params and
-    // set_root_half_width.
+    // Drop everything indexed by cell or by this tree's op_idx. The operator
+    // cache is keyed by canonical geometry and deliberately survives.
     _m2l_op_table = m2l_operators_type();
     _m2l_ns_csr_targets = Kokkos::View<int*, memory_space>();
     _m2l_ns_csr_offsets = Kokkos::View<int*, memory_space>();
@@ -2127,27 +1788,12 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
     } // S1
 
     // -----------------------------------------------------------------------
-    // Stage 3: map every (target, source) pair to a unique M2L operator
-    // key (max_d, dd, ii, jj, kk), reduced by KernelType::canonicalize_key.
-    // Pairs sharing a canonical key share an operator T.
-    //
-    // Whether pairs at different depths can share one is the basis's call,
-    // not the sweep's: the key is built with max_d always present, and
-    // canonicalize_key either keeps it (physical operators — one column per
-    // level) or zeroes it (scale-normalized operators — every level collapsed
-    // onto one column, which is what the solid-harmonic basis does and what
-    // keeps its table at the realized-offset count).
+    // Stage 3: map every (target, source) pair to a canonical M2L operator
+    // key (max_d, dd, ii, jj, kk); pairs sharing a key share an operator.
     //
     // Unit grid: cell at depth d, index i has center (2i+1) * half_w_d, so
-    // the difference of any two centers (at any depths) is an integer
-    // multiple of half_w_max_d, where max_d = max(d_t, d_s). We use that as
-    // the unit length.
-    //
-    // Range guards: pairs with |dd| > M2L_KEY_DD_MAX (the basis's
-    // m2l_key_dd_max) or |offset| component > M2L_KEY_OFFSET_MAX route to
-    // per-pair m2l_translate fallback. These guards exist purely to defend
-    // against pathological tree state; a healthy MAC traversal does not
-    // produce out-of-range pairs.
+    // the difference of any two centers is an integer multiple of
+    // half_w_max_d, where max_d = max(d_t, d_s), which is the unit length.
     // -----------------------------------------------------------------------
     const int total_pairs = total_pairs_count;
     grow_view( _s3_pair_op_idx, static_cast<std::size_t>( total_pairs ),
@@ -2155,9 +1801,7 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
     std::vector<M2LKey> ops;
     bool overflow_warned = false;
 
-    // The column cap in force for this build: the byte budget's worth of
-    // columns, floored by the configured count cap. Read once here so every
-    // key in stage 3 is tested against the same number.
+    // Read once so every key in stage 3 is tested against the same cap.
     const int effective_op_cap = m2l_effective_op_cap();
 
     {
@@ -2169,15 +1813,13 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
         //   max_d = max(d_t, d_s)
         //   ii    = (2*ix_s+1 - 2^d_s) * 2^(max_d - d_s)
         //         - (2*ix_t+1 - 2^d_t) * 2^(max_d - d_t)   (jj, kk analogous)
-        // which is the center difference in units of half_w_max_d, exactly.
-        // The key is handed to KernelType::canonicalize_key once, before any
-        // lookup sees it.
+        // which is the center difference in units of half_w_max_d, exactly,
+        // then canonicalized.
         //
-        // Each in-range key has a slot in the dense table _s3_slot_table.
-        // Each pair lowers its key's slot to its own pair index with
-        // atomic_min, a scan compacts the slots in first-occurrence order, and
-        // the distinct keys are admitted in that order. The kernels capture
-        // local copies of the member Views and constants, never this.
+        // Each pair lowers its key's slot in _s3_slot_table to its own pair
+        // index with atomic_min, a scan compacts the slots in first-occurrence
+        // order, and the distinct keys are admitted in that order. The kernels
+        // capture local copies of the member Views and constants, never this.
         constexpr int n_off = 2 * M2L_KEY_OFFSET_MAX + 1;
         constexpr int key_offset_max = M2L_KEY_OFFSET_MAX;
         constexpr int key_dd_max = M2L_KEY_DD_MAX;
@@ -2242,17 +1884,13 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
             return k;
         };
 
-        // Marked dirty before the classify claims a slot; cleared after the
-        // reset, so a throw in between has the next build refill the table.
         _s3_slot_table_dirty = true;
 
         {
         CANOPY_SCOPED_TIMER_DETAILED(
             Canopy::Profiling::TIMER_ILIST_S3_CLASSIFY_SHARD );
-        // One team per target, its pairs over the team's threads. Each pair
-        // lowers its key's slot to its own index, so the slot ends holding
-        // the key's first occurrence. The plain load skips the atomic for a
-        // pair later than the slot's current holder.
+        // One team per target, its pairs over the team's threads. The plain
+        // load skips the atomic for a pair later than the slot's holder.
         Kokkos::parallel_for(
             "ilist_s3_classify_device",
             team_policy( n_entries, Kokkos::AUTO ),
@@ -2352,10 +1990,8 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
         {
         CANOPY_SCOPED_TIMER_DETAILED( Canopy::Profiling::TIMER_ILIST_S3_MERGE );
         // The pairs that hold their slot are the first occurrences; the scan
-        // writes their slots in increasing pair index, which is
-        // first-occurrence order, and gives each first occurrence its key's
-        // column (-1 past the cap). It writes only distinct and
-        // d_pair_op_idx, which it never reads.
+        // writes their slots in first-occurrence order and gives each its
+        // key's column (-1 past the cap).
         const int op_cap = effective_op_cap;
         Kokkos::parallel_scan(
             "ilist_s3_compact",
@@ -2382,9 +2018,8 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
 
 #ifdef CANOPY_ENABLE_PROFILING
         {
-        // The demanded-key count, read off the distinct list: every distinct
-        // key appears there once, before the op-count cap, so its length is
-        // the demanded count, capped at M2L_DEMAND_COUNT_CAP. Timed on its own, as profiling-only cost.
+        // The distinct list holds every key once, before the op-count cap,
+        // so its length is the demanded count.
         CANOPY_SCOPED_TIMER_DETAILED(
             Canopy::Profiling::TIMER_ILIST_S3_INSTRUMENTATION );
         const std::size_t demand_cap =
@@ -2440,11 +2075,10 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
             } );
 
 #ifdef CANOPY_ENABLE_PROFILING
-        // The per-reason fallback breakdown, in pairs: one reduction over targets of all three counts, each fallback pair
-        // under exactly one reason. The depth test comes first, with the
-        // bounds the fallback-table assembly uses; a pair's slot is -1
-        // exactly when the range guards refused it. A RangePolicy reduction
-        // of one struct, not a TeamPolicy one with combined reducers.
+        // The per-reason fallback breakdown, each fallback pair under exactly
+        // one reason. The depth test comes first, with the bounds the
+        // fallback-table assembly uses; a pair's slot is -1 exactly when the
+        // range guards refused it.
         FallbackBreakdown fb;
         Kokkos::parallel_reduce(
             "ilist_s3_remap_breakdown",
@@ -2485,32 +2119,11 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
     const int n_unique_ops = static_cast<int>( ops.size() );
 
 #ifdef CANOPY_ENABLE_PROFILING
-    // The realized key count, instrumented. Before this line the only figure
-    // on record was a tuning comment's "globally ~16 k under MAC=0.5" —
-    // a claim, never a measurement, and 50x the textbook 316-offset figure
-    // (risk R7 in tasks/abstract-solver-backend.md). The table's size follows
-    // from it and the basis's bytes_per_key, and it is the product that
-    // decides whether a compressed-operator basis is buildable at all, so
-    // both are printed. Per rank and unreduced: the key set is per rank, and
-    // a mean over ranks would hide the rank that actually runs out of memory.
-    //
-    // key_needs_level says whether this basis's keys carry the absolute level
-    // (canonicalize_key keeps max_d) or collapse every level onto one column
-    // (it zeroes max_d). A level-carrying basis realizes strictly more keys on
-    // the same tree — measured at 4628 against 2572, a factor of 1.8, on one
-    // 694-cell tree (T7) — so it is printed beside the count that it explains.
-    //
-    // n_demanded_ops is the count the merge SAW against the n_unique_ops it
-    // ADMITTED. They are equal exactly when nothing overflowed; when they
-    // differ, n_demanded_ops is the cap the tree actually wants and
-    // n_unique_ops is pinned at effective_cap by construction, which is why
-    // the realized figure alone cannot size the cap. demand_saturated=1 makes
-    // n_demanded_ops a lower bound of M2L_DEMAND_COUNT_CAP.
-    //
-    // fb_range_guard and fb_count_cap are the per-reason breakdown of the
-    // pairs that took the per-pair fallback, in PAIRS; they sum to
-    // total_fallback_pair_count() exactly, and fb_dropped (which must be 0)
-    // is the refused pairs that reached neither table.
+    // Per-rank operator-table diagnostics, unreduced so the rank that runs
+    // out of memory stays visible. n_demanded_ops equals n_unique_ops exactly
+    // when nothing overflowed; otherwise n_unique_ops is pinned at
+    // effective_cap. key_needs_level is printed because a level-carrying
+    // basis realizes more keys on the same tree.
     if ( Profiling::reporting_enabled() )
     {
         std::printf( "[Canopy Diagnostics] M2L operator table: rank %d "
@@ -2534,45 +2147,24 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
     }
 #endif
 
-    // Retain the realized key list past the end of this function as a
-    // read-only diagnostic surface (see m2l_realized_keys()). Copy rather
-    // than move: `ops` is still consumed by the stage-4 table build below.
+    // Copy, not move: stage 4 still reads `ops`.
     _m2l_realized_keys = ops;
 
     // -----------------------------------------------------------------------
     // Stage 4: fill the persistent operator cache with the canonical keys it
     // lacks, then assemble this tree's (Nt, Ns, n_unique_ops) table out of it
-    // in memory_space by column index.
+    // in memory_space by column index (see the _m2l_op_cache comment).
     //
-    // TWO STRUCTURES, TWO LIFETIMES, and keeping them apart is the whole of
-    // this stage. The cache (_m2l_op_cache, keyed by canonical M2LKey) is
-    // geometry-keyed and persists: a key built once is never built again. The
-    // table is per tree — its columns are this build's op_idx order, which is
-    // the order the CSRs below index — and is rebuilt on the dirty flag
-    // exactly as before. A repartition that moves particles without realizing
-    // a new key therefore re-derives the map and copies columns, and calls
-    // KernelType::build_m2l_operators zero times. m2l_op_keys_built_count()
-    // is what says so; interaction_list_build_count() cannot, since it
-    // increments either way.
-    //
-    // THE BUILDER GETS LENGTHS, THE KEYS STAY INTEGER. unit_w[d] is the
-    // half-width at depth d, w_root / 2^d, exact in binary floating point
-    // because the divisor is a power of two. A basis reads it at the key's
-    // max_d. The solid-harmonic basis has had max_d canonicalized to 0 and
-    // must not read it at all — see build_m2l_operators on LaplaceKernel —
-    // so for it this array exists and is ignored, which is exactly the
-    // property key_needs_level declares.
+    // The builder gets lengths; the keys stay integer. unit_w[d] is the
+    // half-width at depth d, w_root / 2^d, exact in binary floating point. A
+    // basis with key_needs_level = false must not read it.
     // -----------------------------------------------------------------------
     {
         const int Nt = KernelType::num_coeffs_per_cell;
         const int Ns = KernelType::m2l_num_src_coeffs;
 
-        // The cache is held to the same column cap as the table. It can be
-        // over it without any key being missing: set_m2l_op_table_byte_budget
-        // can lower the budget under a cache that is already larger, and that
-        // setter deliberately does not empty the cache (the budget does not
-        // change what an operator IS, only how many may be held). Enforce the
-        // bound here, where the cap is read, rather than there.
+        // The cache can exceed the cap when the budget or count cap was
+        // lowered under it; those setters do not empty the cache.
         if ( _m2l_op_cache_size > effective_op_cap )
             clear_m2l_op_cache();
 
@@ -2580,8 +2172,7 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
         if ( n_unique_ops > 0 )
         {
             // The keys this tree realized that are not in the cache, in this
-            // build's column order. `ops` is already distinct, so no dedup is
-            // needed here.
+            // build's column order. `ops` is already distinct.
             std::vector<M2LKey> missing;
             for ( int op_idx = 0; op_idx < n_unique_ops; op_idx++ )
                 if ( _m2l_op_cache_index.find( ops[op_idx] ) ==
@@ -2608,9 +2199,6 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
                 CANOPY_SCOPED_TIMER_DETAILED(
                     Canopy::Profiling::TIMER_ILIST_S4_OP_TABLE_BUILD );
 
-                // The unit length at each level, handed to the builder. See
-                // set_root_half_width for why this is a stored scalar rather
-                // than something recovered from the cells here.
                 std::vector<double> unit_w( _max_depth + 1, 0.0 );
                 if ( _max_depth >= 0 )
                 {
@@ -2620,14 +2208,9 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
                 }
 
                 // build_m2l_operators runs on host, so it needs a HostSpace
-                // aux. Build one rather than mirroring the device aux: the
-                // sweep cannot mirror a struct it is not allowed to look
-                // inside. This is bit-identical, not merely equal —
-                // build_aux_tables fills every entry on a host mirror from a
-                // pure function of (n, m) before deep-copying, so the host
-                // build and a mirror of the device build produce the same
-                // bytes. Built only when there are keys to build, so a
-                // rebuild that hits the cache entirely costs nothing here.
+                // aux. Built rather than mirrored because the sweep cannot
+                // look inside the struct; build_aux_tables is deterministic,
+                // so the bytes are identical to the device aux.
                 const auto h_aux =
                     KernelType::template build_aux_tables<Kokkos::HostSpace>(
                         KernelType::max_order, _m2l_kernel_params );
@@ -2639,9 +2222,8 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
                     _m2l_op_cache, Kokkos::ALL, Kokkos::ALL,
                     Kokkos::make_pair( first_col, first_col + n_missing ) );
 
-                // ONE CALL FOR THE WHOLE MISSING SET, deliberately: a basis
-                // that can share a factorization across keys has nowhere else
-                // to do it.
+                // One call for the whole missing set, so a basis can share a
+                // factorization across keys.
                 KernelType::build_m2l_operators(
                     missing.data(), n_missing, unit_w.data(),
                     static_cast<int>( unit_w.size() ), _m2l_kernel_params,
@@ -2707,23 +2289,17 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
     }
 
     // -----------------------------------------------------------------------
-    // Stage 5 (Tier 2): build target-major CSRs, partitioned by target
-    // sharedness, in execution_space. The fused team-per-target kernel walks
-    // each target's source slice and writes its local once; no atomics on
-    // _locals. Pairs with op_idx == -1 stay in the CSR (skipped at runtime)
-    // and are also entered into the per-depth fallback tables. Each physical
-    // pair is therefore processed by exactly one path: fast pairs by the
-    // fused kernel, fallback pairs by run_m2l_fallback_at_depth.
+    // Stage 5: build target-major CSRs, partitioned by target sharedness, in
+    // execution_space. Pairs with op_idx == -1 stay in the CSR (skipped by
+    // the fused kernel) and are also entered into the per-depth fallback
+    // tables, so each pair is processed by exactly one path.
     //
     // Entries are in (depth, target_idx) order, so each partition keeps that
     // order and run_m2l_at_depth(d) operates on the contiguous depth-d slice
-    // of the shared CSR given by _m2l_sh_csr_depth_offsets. Entry e's pairs
-    // [entry_offset(e), entry_offset(e + 1)) of pair_source and pair_op_idx
-    // are copied in order. The fallback table holds the pairs with
-    // op_idx < 0 of the entries whose depth is in [0, max_depth], entries in
-    // order and each entry's pairs in order, which is ascending depth. The
-    // output Views are allocated fresh on every build: compact_m2l_lists's
-    // alias check relies on it.
+    // of the shared CSR given by _m2l_sh_csr_depth_offsets. The fallback
+    // table holds the op_idx < 0 pairs of entries whose depth is in
+    // [0, max_depth], in entry and pair order. The output Views are allocated
+    // fresh on every build: compact_m2l_lists's alias check relies on it.
     // -----------------------------------------------------------------------
     {
         using team_policy = Kokkos::TeamPolicy<execution_space>;
@@ -3174,10 +2750,8 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
         const CommunicationPlan<MemorySpace, ExecutionSpace>& comm_plan )
 {
     CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_M2L_COMM );
-    // Pre-sweep bulk exchange: we send each of our cells whose multipole
-    // is in another rank's interaction list, and receive remote source
-    // multipoles we need. This overwrites multipoles at the remote
-    // cell indices in our view.
+    // Send our multipoles that other ranks' interaction lists need and
+    // overwrite the remote cells' entries in our view with theirs.
     const auto& m2l = comm_plan.m2l_plan();
 
     // Group transfers by peer rank so we issue O(#peers) messages instead
@@ -3232,33 +2806,24 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
 }
 
 // -------------------------------------------------------------------------
-// Tier 2 fused team-per-target M2L kernel. Each team owns one target cell
-// and walks its CSR source slice, driving the basis's three M2L stages:
+// Fused team-per-target M2L kernel. Each team owns one target cell and walks
+// its CSR source slice, driving the basis's three M2L stages:
 //
 //   KernelType::m2l_pre_cell   once per source cell in the slice,
 //   KernelType::m2l_core       once per (target, source) pair,
 //   KernelType::m2l_post_cell  once, after the slice, to write _locals.
 //
-// The sweep owns the traversal, the CSR walk, the team launch, the scratch
-// allocation and its zero-fill; it owns nothing about the arithmetic. The
-// operator set is opaque here — it is carried into the stages untouched and
-// selected only by the integer op_idx the CSR holds. Pairs with
-// op_idx == -1 are skipped; they are processed by the per-depth fallback
-// path.
+// The sweep owns the traversal, team launch and scratch; the arithmetic and
+// the operator set are the basis's, selected only by op_idx. Pairs with
+// op_idx == -1 are skipped.
 //
-// The scratch is KernelType::m2l_scratch_bytes(NComps) raw bytes of team
-// scratch, zero-filled once per team before the pair loop and shared by all
-// three stages. The layout inside is the basis's: the solid-harmonic basis
-// splits it into separate real and imaginary scalar arrays, a choice that
-// halves shared-memory bank conflicts and is arithmetic-visible, and that
-// is why the sweep hands over bytes rather than a typed accumulator view.
-// A basis whose accumulator identity element is not all-zero bytes must
-// establish it itself.
+// The scratch is KernelType::m2l_scratch_bytes(NComps) raw bytes, zero-filled
+// once per team and shared by all three stages; its layout is the basis's.
+// A basis whose accumulator identity is not all-zero bytes must establish it
+// itself.
 //
-// m2l_post_cell uses += into _locals (read-modify-write, no atomics) so the
-// kernel is composable with both the L2L-pre-existing state on shared
-// targets at per-depth time and the (zero-initialized) state on nonshared
-// targets.
+// m2l_post_cell adds into _locals (no atomics), so it composes with the
+// L2L-inherited state on shared targets.
 // -------------------------------------------------------------------------
 template <class MemorySpace, class ExecutionSpace, class KernelType>
 void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::run_m2l_fused(
@@ -3280,22 +2845,14 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::run_m2l_fused(
     using member_t = typename team_policy::member_type;
     using scratch_space = typename execution_space::scratch_memory_space;
 
-    // Raw bytes: the basis owns the layout inside (see
-    // KernelType::m2l_scratch_bytes), the sweep only sizes it, zero-fills
-    // it and passes it to the stages.
     using ScratchBytes = Kokkos::View<char*, scratch_space,
                                       Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
 
-    // constexpr, not a runtime size: NComps is a compile-time constant and
-    // m2l_scratch_bytes is constexpr, so the stages' internal extents stay
-    // compile-time and the fused kernel keeps unrolling as it did before
-    // the arithmetic moved into the basis.
+    // constexpr so the stages' internal extents stay compile-time and the
+    // fused kernel unrolls.
     constexpr size_t scratch_bytes = KernelType::m2l_scratch_bytes( NComps );
     constexpr int scratch_bytes_int = static_cast<int>( scratch_bytes );
 
-    // Kokkos::AUTO picks a sensible team_size per backend (e.g. 32-128 on
-    // CUDA, 1 on Serial). Nt=28 at P=6 fits inside a warp; AUTO has been
-    // observed to choose ~32 there, which gives good occupancy.
     team_policy policy( n_teams, Kokkos::AUTO );
     policy.set_scratch_size(
         0, Kokkos::PerTeam( ScratchBytes::shmem_size( scratch_bytes ) ) );
@@ -3309,9 +2866,8 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::run_m2l_fused(
 
             ScratchBytes scratch( team.team_scratch( 0 ), scratch_bytes );
 
-            // Zero-fill is a byte fill because the layout is the basis's.
-            // Every floating-point accumulator this can hold has an
-            // all-zero-bytes representation under IEEE-754.
+            // Byte fill because the layout is the basis's; IEEE-754 zero is
+            // all-zero bytes.
             Kokkos::parallel_for(
                 Kokkos::TeamVectorRange( team, scratch_bytes_int ),
                 [&]( int i ) { scratch( i ) = char( 0 ); } );
@@ -3336,10 +2892,9 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::run_m2l_fused(
 }
 
 // -------------------------------------------------------------------------
-// run_m2l_all: process M2L for every nonshared target, batched across all
-// depths in one kernel launch. Safe to do before the per-depth loop
-// because the snapshot/allreduce barrier only operates on shared cells,
-// which run_m2l_all does not touch.
+// run_m2l_all: M2L for every nonshared target, all depths in one launch.
+// Safe before the per-depth loop because the snapshot/allreduce touches only
+// shared cells.
 // -------------------------------------------------------------------------
 template <class MemorySpace, class ExecutionSpace, class KernelType>
 void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::run_m2l_all()
@@ -3357,10 +2912,8 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::run_m2l_all()
 }
 
 // -------------------------------------------------------------------------
-// run_m2l_at_depth: process M2L contributions whose target sits at the
-// given depth and is shared (i.e., needs the snapshot/allreduce barrier),
-// plus the per-depth fallback slice. Nonshared targets are handled in
-// one batch by run_m2l_all() before the per-depth loop.
+// run_m2l_at_depth: M2L for shared targets at the given depth, plus the
+// depth's fallback slice.
 // -------------------------------------------------------------------------
 template <class MemorySpace, class ExecutionSpace, class KernelType>
 void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::run_m2l_at_depth(
@@ -3382,11 +2935,8 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::run_m2l_at_depth(
 }
 
 // -------------------------------------------------------------------------
-// Per-pair m2l_translate fallback for guard-rail-violating pairs at one
-// depth. Reads the (target, source) slice
-//   [_m2l_fallback_offsets_host[depth], _m2l_fallback_offsets_host[depth+1])
-// and applies the existing m2l_translate kernel one team per pair. In
-// healthy MAC traversals this list is empty.
+// Per-pair m2l_translate fallback at one depth, one team per pair, over
+//   [_m2l_fallback_offsets_host[depth], _m2l_fallback_offsets_host[depth+1]).
 // -------------------------------------------------------------------------
 template <class MemorySpace, class ExecutionSpace, class KernelType>
 void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
@@ -3436,11 +2986,8 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::run_l2l_at_depth(
     int depth )
 {
     CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_L2L_KERNEL );
-    // Parents at `depth` translate to their children at `depth+1`.
-    // For each parent this rank processes, iterate over its children
-    // and call l2l_translate. One team per parent. Each team writes
-    // to its (up to 8) children; since each child has only one parent,
-    // no atomics are needed.
+    // Parents at `depth` translate to their children at `depth+1`, one team
+    // per parent. Each child has one parent, so no atomics are needed.
     const int nparents =
         static_cast<int>( _internals_at_depth_local[depth].size() );
     if ( nparents == 0 )
@@ -3491,11 +3038,6 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
         int depth,
         const CommunicationPlan<MemorySpace, ExecutionSpace>& comm_plan )
 {
-    // Capture the value of _locals at all shared cells at this depth
-    // BEFORE M2L runs. After M2L, allreduce_shared_locals_at_depth will
-    // use the snapshot to isolate the M2L contribution (which differs
-    // between ranks and must be summed) from the L2L-inherited part
-    // (which is identical on all ranks and must NOT be summed).
     const auto& m2m = comm_plan.m2m_plan();
     _shared_snapshot_indices.clear();
 
@@ -3544,12 +3086,6 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
         int depth,
         const CommunicationPlan<MemorySpace, ExecutionSpace>& comm_plan )
 {
-    // Shared cells at this depth had M2L run by every rank with each
-    // rank using the multipoles it has locally. We need to sum the
-    // partial M2L contributions across ranks. The snapshot captured
-    // before M2L lets us subtract out the L2L-inherited value (which
-    // is the same on every rank) so the allreduce only sums the
-    // genuinely-disjoint M2L deltas.
     (void)comm_plan; // shared_cell_indices already cached in snapshot
     const int nshared = static_cast<int>( _shared_snapshot_indices.size() );
     if ( nshared == 0 )
@@ -3618,40 +3154,15 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::
         const CommunicationPlan<MemorySpace, ExecutionSpace>& comm_plan )
 {
     CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_L2L_COMM );
-    // L2L plan: parent-owner sends L to child-owner. The cell_key in
-    // the L2L plan is the PARENT's key. We filter entries where the
-    // parent is at `depth` — meaning this exchange happens after L2L
-    // has completed at depth d and populated children at d+1 on the
-    // parent's rank. The children on child-owner rank are at d+1 too,
-    // so we send the children's resulting local coefficients.
-    //
-    // Wait — the L2L plan as built in CommunicationPlan encodes what
-    // we need to send and receive for the parent->child transfer. The
-    // cell_key is the PARENT, and remote_rank is the CHILD's owner.
-    // We send the parent's local, but actually what we want to transmit
-    // is the result of applying L2L to each child — which is the child's
-    // local coefficients AFTER this rank (the parent owner) has added
-    // the L2L contribution.
-    //
-    // Reconsidering: after L2L runs on the parent's rank, it writes
-    // into the CHILD'S storage on the parent's rank. We then send the
-    // CHILD'S updated local to the CHILD'S owner. The child's owner
-    // adds the received values to its own child-local storage (which
-    // may have additional M2L contributions that arrived from elsewhere).
-    //
-    // To implement this cleanly, we should send the children's locals,
-    // not the parent's. We iterate the plan and use the parent key to
-    // discover which children need to be sent.
-
+    // After L2L at `depth`, the parent's owner sends each child's updated
+    // local to the child's owner.
     const auto& l2l = comm_plan.l2l_plan();
 
     auto h_dc = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{},
                                                      _device_cells );
 
-    // The cell_key in each L2L plan entry is the CHILD's key. Filter to
-    // entries whose child is at depth+1 (i.e. whose parent is at the depth
-    // we just finished L2L'ing on), then group by peer rank and sort each
-    // peer's list by MortonKey for deterministic pack/unpack alignment.
+    // Each L2L plan entry's cell_key is the child's key. Keep children at
+    // depth+1, group by peer and sort by MortonKey so pack and unpack align.
     std::map<int, std::vector<std::pair<MortonKey, int>>> send_by_peer_kv;
     for ( const auto& ct : l2l.sends )
     {
@@ -3745,9 +3256,6 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::run_l2p(
 
             scalar_type phi[NComps];
 
-            // GradWriter is a class-level struct (not a nested lambda) so
-            // CUDA can use it inside a device lambda without the
-            // "nested extended lambda" restriction firing.
             GradWriter writer{ gradient_out, p };
             KernelType::l2p_evaluate( locals, cidx, dx, dy, dz,
                                       dci.half_width, phi, writer,
@@ -3762,20 +3270,6 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::run_l2p(
 
 }
 
-// -------------------------------------------------------------------------
-// Private member for multipoles pointer used by M2L kernels.
-// We store it at the start of execute() and reference inside
-// run_m2l_at_depth. Declared here as a trailing private data member.
-// -------------------------------------------------------------------------
-// (Declared in a separate section below in the class to keep the
-// implementation above readable. For this single-file header, we
-// add the member as an 'mutable' so we can set it from execute(),
-// which is a non-const method anyway.)
-
-// Forward-declared storage for the multipoles view during execute().
-// We add this member to the class.
-// (Implemented by adding _m2l_multipoles_view as a member.)
-
 template <class MemorySpace, class ExecutionSpace, class KernelType>
 template <class PositionType>
 void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::execute(
@@ -3789,7 +3283,6 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::execute(
     CANOPY_RESET_TIMERS();
     {
         CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_DOWNWARD_TOTAL );
-        // Zero local coefficients
         {
             CANOPY_SCOPED_TIMER_DETAILED(
                 Canopy::Profiling::TIMER_DN_ZERO_LOCALS );
@@ -3798,11 +3291,9 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::execute(
             Kokkos::fence();
         }
 
-        // Stash the multipoles for the M2L kernel
         _m2l_multipoles_view = multipoles;
 
-        // Shared-cell slot coverage is per-solve, so a caller re-executing
-        // reads this solve's numbers and not the sum over every solve.
+        // Shared-cell slot coverage is per solve.
         _shared_slot_expected = 0;
         _shared_snapshot_writes = 0;
         _shared_pack_writes = 0;
@@ -3810,9 +3301,7 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::execute(
         _shared_slot_aliased = 0;
         _shared_slot_unwritten = 0;
 
-        // Build device-side interaction list if dirty. The function
-        // early-returns when clean, so the timer just measures the
-        // dirty-flag check on the cached path.
+        // Rebuilds only if dirty.
         {
             CANOPY_SCOPED_TIMER_DETAILED(
                 Canopy::Profiling::TIMER_DN_BUILD_ILIST );
@@ -3824,13 +3313,8 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::execute(
             }
         }
 
-        // Pre-sweep: exchange remote multipoles needed for M2L
         exchange_multipoles_for_m2l( multipoles, comm_plan );
 
-        // Process all M2L pairs whose target is non-shared in one batch,
-        // pooling across depths for maximum GEMM size. Safe because the
-        // snapshot/allreduce barrier in the per-depth loop only operates
-        // on shared cells, which run_m2l_all does not touch.
         run_m2l_all();
 
         // Layer-by-layer: snapshot shared, M2L (shared targets only),
@@ -3857,9 +3341,6 @@ void DownwardSweep<MemorySpace, ExecutionSpace, KernelType>::execute(
             }
         }
 
-        // L2P: evaluate local expansion at each particle. After step 5
-        // every multipole/local in the pipeline is in scale-normalized
-        // form, so l2p_evaluate consumes L̄ directly.
         run_l2p( particle_positions, potential_out, gradient_out,
                  compute_gradient );
     }

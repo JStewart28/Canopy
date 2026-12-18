@@ -28,20 +28,16 @@ namespace Canopy
 namespace detail
 {
 
-// The real-scalar decomposition of a coefficient element, for MPI's benefit:
-// MPI wants a (count, datatype) pair in real scalars, so it needs to know
-// that one coefficient is scalars_per_coeff contiguous
-// component_scalar_type.
+// The real-scalar decomposition of a coefficient element: one coefficient is
+// scalars_per_coeff contiguous component_scalar_type, which is what MPI is
+// given as (count, datatype).
 //
-// This mirrors the basis contract members of the same names
-// (KernelType::component_scalar_type, KernelType::scalars_per_coeff) and
-// exists separately only because coalesced_view_exchange is handed a View and
-// never a basis. The two are cross-checked by a static_assert in each sweep,
-// which is the only place a basis and this function meet.
+// Mirrors KernelType::component_scalar_type / scalars_per_coeff, because
+// coalesced_view_exchange is handed a View and never a basis; each sweep
+// static_asserts that the two agree.
 //
-// The primary template covers a real-coefficient basis. A basis whose
-// coeff_type is neither a real scalar nor Kokkos::complex must specialize
-// this alongside declaring its own traits.
+// A basis whose coeff_type is neither a real scalar nor Kokkos::complex must
+// specialize this.
 template <class CoeffType>
 struct coeff_traits
 {
@@ -60,11 +56,9 @@ struct coeff_traits<Kokkos::complex<RealType>>
     static constexpr int scalars_per_coeff = 2;
 };
 
-// Persistent, grow-only staging buffers for coalesced_view_exchange(). One
-// stable registered region per direction (coefficient data buffer + int pack
-// index), reused across solve() calls so the CXI NIC registration cache does
-// not churn. Hold one instance per exchanging object (UpwardSweep,
-// DownwardSweep) and pass it into every coalesced_view_exchange() call.
+// Persistent, grow-only staging buffers for coalesced_view_exchange(), reused
+// across solve() calls so the CXI NIC registration cache does not churn. Hold
+// one instance per exchanging object and pass it to every call.
 template <class CoeffType, class MemorySpace>
 struct CoalescedExchangeBuffers
 {
@@ -77,23 +71,18 @@ struct CoalescedExchangeBuffers
 // Coalesced per-(rank,call) point-to-point exchange of (cell, ci, c) data
 // from a Kokkos View of shape (num_cells, coeffs_per_cell, NComps).
 //
-// One MPI_Isend / MPI_Irecv per peer rank instead of one per cell — needed
-// because the per-cell pattern exhausts the Cray-MPICH request freelist at
-// O(1e5) in-flight requests on large M2L lists.
+// One MPI_Isend / MPI_Irecv per peer rank, not per cell: per-cell requests
+// exhaust the Cray-MPICH request freelist at O(1e5) in flight.
 //
-// Pack/unpack run on the execution space of the view; the .data() pointer
-// passed to MPI is therefore a device pointer on GPU backends. This requires
-// MPICH_GPU_SUPPORT_ENABLED=1 at runtime when launching with a GPU backend
-// (Cray MPICH on Slingshot/HSN). On host backends the pointer is a host
-// pointer and no env var is needed.
+// Pack/unpack run on the view's execution space, so MPI gets a device pointer
+// on GPU backends; this needs MPICH_GPU_SUPPORT_ENABLED=1 at runtime.
 //
-// Pack order on both ends is the cell list per peer sorted by MortonKey
-// (which both sides compute from their plan entries) so packing and
-// unpacking align without an extra metadata exchange.
+// Precondition: each peer's cell list is sorted by MortonKey on both ends, so
+// packing and unpacking align without a metadata exchange.
 //
-// If accumulate_on_recv is true, received values are += into the view
-// (used for the L2L-after-L2L exchange where the child owner already has
-// M2L contributions). Otherwise they overwrite.
+// accumulate_on_recv: received values are += into the view (the L2L exchange,
+// where the child owner already holds M2L contributions); otherwise they
+// overwrite.
 template <class CoeffView, class ExchBuffers>
 void coalesced_view_exchange(
     const CoeffView& view, MPI_Comm comm,
@@ -108,12 +97,9 @@ void coalesced_view_exchange(
     using memory_space = typename CoeffView::memory_space;
     using execution_space = typename CoeffView::execution_space;
 
-    // Drop self-peer entries before doing any MPI work. With 1 MPI rank
-    // the comm plan can still emit entries with remote_rank == self; the
-    // referenced cells already live in `view` at the same local indices,
-    // so the exchange is a no-op semantically. Posting self-send/recv on
-    // device buffers under GPU-aware Cray-MPICH on MI300A has been
-    // observed to deadlock or trigger a memory-access fault.
+    // Drop self-peer entries: the cells already live in `view`, and
+    // self-send/recv on device buffers under GPU-aware Cray-MPICH on MI300A
+    // can deadlock or fault.
     int self_rank = 0;
     MPI_Comm_rank( comm, &self_rank );
     std::map<int, std::vector<int>> send_cells_by_peer;
@@ -136,9 +122,7 @@ void coalesced_view_exchange(
     const int n_send_peers = static_cast<int>( send_cells_by_peer.size() );
     const int n_recv_peers = static_cast<int>( recv_cells_by_peer.size() );
 
-    // Per-peer index/data buffers are unmanaged sub-ranges of the persistent
-    // grow-only pools (one registered region per direction), reused every
-    // call so the CXI NIC registration footprint stays bounded.
+    // Per-peer index/data buffers are unmanaged sub-ranges of the pools.
     using umint_view = Kokkos::View<int*, memory_space,
                                     Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
     using umcplx_view = Kokkos::View<coeff_type*, memory_space,
@@ -154,7 +138,6 @@ void coalesced_view_exchange(
     std::vector<int> recv_peer_ranks( n_recv_peers );
     std::vector<int> recv_peer_ncells( n_recv_peers );
 
-    // Host->device upload of a peer's cell-index list into a pool subview.
     auto upload_idx = [&]( const std::vector<int>& h_idx, umint_view dst )
     {
         if ( h_idx.empty() )
@@ -165,8 +148,8 @@ void coalesced_view_exchange(
         Kokkos::deep_copy( dst, h );
     };
 
-    // Post receives first. Size the recv pools up front so every subview
-    // handed out below has a stable base address.
+    // Post receives first. Size the pools up front so every subview has a
+    // stable base address.
     std::vector<MPI_Request> recv_reqs( n_recv_peers );
     {
         std::vector<size_t> recv_cell_off( n_recv_peers );
@@ -201,7 +184,6 @@ void coalesced_view_exchange(
         }
     }
 
-    // Build send buffers and post sends.
     std::vector<MPI_Request> send_reqs( n_send_peers );
     {
         std::vector<size_t> send_cell_off( n_send_peers );
@@ -263,7 +245,6 @@ void coalesced_view_exchange(
     if ( !send_reqs.empty() )
         MPI_Waitall( send_reqs.size(), send_reqs.data(), MPI_STATUSES_IGNORE );
 
-    // Unpack on device.
     for ( int p = 0; p < n_recv_peers; p++ )
     {
         const int n = recv_peer_ncells[p];

@@ -34,76 +34,33 @@
 namespace Canopy
 {
 
-// ============================================================================
-// CellTransfer — a single cell-data send or receive between ranks
-// ============================================================================
-
 struct CellTransfer
 {
-    MortonKey cell_key; // which cell's data is being transferred
-    int remote_rank;    // the other rank involved
+    MortonKey cell_key;
+    int remote_rank;
 };
 
-// ============================================================================
-// VerticalPlan — communication plan for M2M (upward) or L2L (downward)
-//
-// During the upward sweep, a child cell's multipole coefficients must
-// reach the parent cell's owner. During the downward sweep, a parent
-// cell's local expansion must reach each child cell's owner.
-//
-// For shared (replicated) cells at or above the replication depth,
-// no point-to-point communication is needed — all ranks compute
-// partial contributions and use MPI_Allreduce instead.
-// ============================================================================
-
+// M2M (upward: child multipole to parent owner) or L2L (downward: parent
+// local to child owner) plan. Shared cells (depth <= replication depth)
+// need no point-to-point transfer.
 struct VerticalPlan
 {
-    // Point-to-point transfers for cells below the replication depth.
-    // Sends: cells whose data this rank must send to another rank.
-    // Receives: cells whose data this rank expects from another rank.
     std::vector<CellTransfer> sends;
     std::vector<CellTransfer> receives;
 
-    // Shared cells at or above replication depth that need allreduce
-    // during the upward sweep (M2M). During the downward sweep (L2L),
-    // shared cells don't need allreduce — all ranks already have
-    // the complete local expansion from the parent.
+    // Shared internal cells, Allreduced after M2M. L2L needs no Allreduce:
+    // every rank already holds the complete local expansion.
     std::vector<MortonKey> shared_cells;
 
-    // Maximum tree depth (for iterating layers in order)
     int max_depth;
 };
 
-// ============================================================================
-// M2LPlan — communication plan for the M2L interaction phase
-//
-// Each cell needs multipole coefficients from cells in its interaction
-// list. If a source cell is owned by a different rank (or is shared),
-// the data must be communicated.
-//
-// We precompute the full interaction list for every cell this rank
-// processes, then extract the cross-rank subset as sends/receives.
-// ============================================================================
-
+// Cross-rank M2L source transfers.
 struct M2LPlan
 {
-    // Cross-rank transfers: source cells this rank needs from others
     std::vector<CellTransfer> receives;
-
-    // Source cells other ranks need from this rank
     std::vector<CellTransfer> sends;
 };
-
-// ============================================================================
-// P2PPlan — communication plan for direct near-field particle interactions
-//
-// Each leaf cell needs particle data from neighboring leaf cells for
-// direct (P2P) evaluation. If a neighbor is on a different rank,
-// those particles must be halo-exchanged.
-//
-// The plan stores which neighbor leaves are remote (for building a
-// Cabana::Halo) and the neighbor list for each local leaf.
-// ============================================================================
 
 // P2P neighbour lists of a build as a CSR over the `cells` passed to
 // build() (host memory, owned by the CommunicationPlan). Target t's sources
@@ -119,67 +76,42 @@ struct P2PNeighborCSR
 
 struct P2PPlan
 {
-    // For each locally-owned leaf, the set of leaf cell keys that are
-    // its P2P neighbors (same level or different level in adaptive case).
-    // Includes the leaf itself (self-interaction).
+    // Per locally-owned leaf, its P2P neighbour leaf keys (any depth),
+    // itself included.
     std::unordered_map<MortonKey, std::vector<MortonKey>> neighbor_lists;
 
-    // Remote leaf keys whose particles this rank needs (ghost leaves)
+    // Remote leaves whose particles this rank needs, and their owners.
     std::vector<MortonKey> ghost_leaf_keys;
-
-    // Which rank owns each ghost leaf
     std::vector<int> ghost_leaf_owners;
 
-    // Locally-owned leaves that this rank must send to other ranks, because
-    // a remote rank has this leaf in its P2P neighbor list.
-    // cell_key is the local leaf; remote_rank is the destination rank.
-    // A single leaf may appear multiple times (once per destination rank).
+    // Owned leaves a remote rank needs; one entry per destination rank.
     std::vector<CellTransfer> send_leaves;
 };
 
-// ============================================================================
-// EmptyLeafPairs — which pairs naming an empty leaf the plan's traversal keeps.
-//
+// Which pairs naming an empty leaf the plan's traversal keeps.
 //   All           Every cell is live; the plan has every pair.
 //   NearOccupied  Live cells are the occupied leaves, the empty leaves that
 //                 touch an occupied leaf (face, edge or corner), and every
 //                 internal cell with a live child. No pair names a cell
 //                 outside that set.
-// ============================================================================
 enum class EmptyLeafPairs
 {
     All,
     NearOccupied
 };
 
-// ============================================================================
-// M2LListStorage — whether build() materializes the per-target M2L
-// interaction lists (m2l_interaction_lists()).
-//
-//   Materialized   The lists and m2l_emissions().
+// Whether build() materializes the per-target M2L interaction lists.
+//   Materialized   m2l_interaction_lists() and m2l_emissions().
 //   EmissionsOnly  m2l_emissions() only.
-// ============================================================================
 enum class M2LListStorage
 {
     Materialized,
     EmissionsOnly
 };
 
-// ============================================================================
-// CommunicationPlan
-//
-// Precomputes and stores persistent communication plans for all four
-// FMM phases. Call build() after tree construction and partitioning.
-// If the tree topology or ownership changes, call build() again.
-//
-// The plans are independent of the expansion coefficients and particle
-// data — they describe WHAT needs to be communicated and between WHICH
-// ranks, not the data itself. The actual data exchange is performed by
-// the FMM solver using these plans.
-//
-// Template Parameters:
-//   DeviceType - Kokkos device type
-// ============================================================================
+// What each of the four FMM phases communicates, and between which ranks.
+// Call build() after tree construction and partitioning, and again whenever
+// topology or ownership changes.
 
 template <class MemorySpace, class ExecutionSpace>
 class CommunicationPlan
@@ -188,19 +120,9 @@ class CommunicationPlan
     using memory_space = MemorySpace;
     using execution_space = ExecutionSpace;
 
-    // -----------------------------------------------------------------------
-    // Constructor
-    //
-    // mac_theta selects the multipole acceptance criterion used by the
-    // dual-tree traversal in build_all_interaction_lists. The MAC is the
-    // exafmm-style spherical test R*theta > r_T + r_S where r is the
-    // circumradius of a cube cell (sqrt(3)*half_width). Smaller theta is
-    // more conservative (more pairs, deeper expansions converge); larger
-    // theta is less conservative (fewer pairs, requires larger P for
-    // equivalent accuracy). Default 0.5 is the closest single-knob match
-    // to the legacy 4*max(half_width) Chebyshev rule. exafmm's default
-    // is 0.4. Must satisfy 0 < theta < 1.
-    // -----------------------------------------------------------------------
+    // mac_theta, 0 < theta < 1, is the MAC opening parameter (see
+    // mac_satisfied). Smaller is more conservative: more pairs, convergence
+    // at lower P.
     CommunicationPlan( MPI_Comm comm, double mac_theta = 0.5 )
         : _comm( comm )
         , _valid( false )
@@ -222,13 +144,11 @@ class CommunicationPlan
         _near_softening_k = factor;
     }
 
-    // Which pairs naming an empty leaf the next build() keeps; see
-    // EmptyLeafPairs.
+    // Applies from the next build().
     void set_empty_leaf_pairs( EmptyLeafPairs mode ) { _empty_leaf_pairs = mode; }
     EmptyLeafPairs empty_leaf_pairs() const { return _empty_leaf_pairs; }
 
-    // Whether the next build() materializes the M2L interaction lists; see
-    // M2LListStorage.
+    // Applies from the next build().
     void set_m2l_list_storage( M2LListStorage s ) { _m2l_list_storage = s; }
     // The storage the last build() used.
     M2LListStorage built_m2l_list_storage() const
@@ -236,25 +156,17 @@ class CommunicationPlan
         return _built_m2l_list_storage;
     }
 
-    // -----------------------------------------------------------------------
-    // build()
-    //
-    // Constructs all communication plans from the tree topology and
-    // ownership. Call after TopDownTreeBuilder::build() and
-    // TreePartitioner::partition().
-    //
-    // Parameters:
-    //   cells      - the global cell list from TopDownTreeBuilder::cells()
-    //   ownership  - the ownership list from TreePartitioner::ownership()
-    //   cell_owner_fn - function to look up a cell's owner by key
-    //   replication_depth - depth at or below which cells are shared
-    // -----------------------------------------------------------------------
+    // cells: the global cell list (TopDownTreeBuilder::cells()).
+    // cell_owner_map: owner rank by key; a key absent from it is shared. It is
+    // borrowed only for the duration of build().
+    // replication_depth: internal cells with depth <= this are listed in the
+    // vertical plans' shared_cells.
     void build( const std::vector<CellInfo>& cells,
                 const std::vector<CellOwnership>& ownership,
                 const std::unordered_map<MortonKey, int>& cell_owner_map,
                 int replication_depth );
 
-    // Accessors (valid after build())
+    // Valid after build().
     const VerticalPlan& m2m_plan() const { return _m2m_plan; }
     const VerticalPlan& l2l_plan() const { return _l2l_plan; }
     const M2LPlan& m2l_plan() const { return _m2l_plan; }
@@ -315,7 +227,6 @@ class CommunicationPlan
         return n;
     }
 
-    // Invalidate — call when tree changes
     void invalidate() { _valid = false; }
 
   private:
@@ -334,19 +245,13 @@ class CommunicationPlan
     M2LListStorage _m2l_list_storage = M2LListStorage::Materialized;
     M2LListStorage _built_m2l_list_storage = M2LListStorage::Materialized;
 
-    // MAC theta used by the dual-tree traversal. See constructor.
     double _theta;
 
-    // Plummer softening length for the near-field-widening floor in
-    // mac_satisfied. 0 disables the floor (pure geometric MAC).
+    // 0 disables the softening floor in mac_satisfied.
     double _near_softening = 0.0;
-    // Multiple of the softening length below which pairs are forced to P2P.
     // factor=4 => far-field relative softening error ~1/(2*factor^2) ~ 3%.
     double _near_softening_k = 4.0;
 
-    // -----------------------------------------------------------------------
-    // Cell lookup helpers built during build()
-    // -----------------------------------------------------------------------
     const std::unordered_map<MortonKey, int>* _owner_map;
     int _replication_depth;
 
@@ -363,7 +268,8 @@ class CommunicationPlan
     std::vector<int> _cell_owner;  // owner_of() per cell
     std::vector<char> _relevant;   // subtree relevance per cell (nprocs > 1)
 
-    // Emission buffers for the DTT, consumed by the finalizers. Kept as members so their capacity survives across builds.
+    // DTT emission buffers, consumed by the finalizers; members so their
+    // capacity survives across builds.
     std::vector<std::pair<int, int>> _m2l_emits;           // (target, source)
     std::vector<std::pair<MortonKey, int>> _m2l_recv_buf;  // (source, rank)
     std::vector<std::pair<MortonKey, int>> _m2l_send_buf;  // (source, rank)
@@ -373,18 +279,14 @@ class CommunicationPlan
     std::vector<std::pair<MortonKey, int>> _p2p_send_buf;  // (target, rank)
 
     // First-emission marks, so each send, receive and ghost enters its buffer
-    // once: the traversal repeats the same one many times (one receive per
-    // M2L pair that names a remote source). A receive or a ghost is fixed by
-    // its cell, since the remote rank is the cell's owner; a send is keyed by
-    // (cell, rank), so those marks hold cells x nprocs bytes.
+    // once although the traversal repeats it. A receive or ghost is keyed by
+    // cell (the remote rank is its owner); a send by (cell, rank), so those
+    // marks hold cells x nprocs bytes.
     std::vector<char> _m2l_recv_mark;
     std::vector<char> _m2l_send_mark;
     std::vector<char> _p2p_ghost_mark;
     std::vector<char> _p2p_send_mark;
 
-    // -----------------------------------------------------------------------
-    // Internal: look up owner of a cell, defaulting to OWNER_SHARED
-    // -----------------------------------------------------------------------
     int owner_of( MortonKey key ) const
     {
         auto it = _owner_map->find( key );
@@ -393,33 +295,18 @@ class CommunicationPlan
         return OWNER_SHARED;
     }
 
-    // -----------------------------------------------------------------------
-    // Internal: does this rank own or share a cell?
-    // -----------------------------------------------------------------------
     bool rank_processes( MortonKey key ) const
     {
         int o = owner_of( key );
         return ( o == _rank || o == OWNER_SHARED );
     }
 
-    // -----------------------------------------------------------------------
-    // mac_satisfied — exafmm-style spherical multipole acceptance criterion.
-    //
-    // Two cells A, B are accepted as well-separated for M2L iff
+    // Spherical MAC: A, B are well-separated for M2L iff
     //     R * theta > r_A + r_B
-    // where R = ||center_A - center_B||_2 and r = sqrt(3) * half_width is
-    // the circumradius of a cube cell. The squared form below avoids the
-    // sqrt. The predicate is symmetric in A, B, which is required by the
-    // symmetric pair emission in emit_m2l_pair: both ranks (target owner,
-    // source owner) must independently reach the same accept/reject
-    // conclusion or send/receive sets diverge.
-    //
-    // Selecting theta is a knob: smaller theta is more conservative (more
-    // pairs, M2L converges at lower P); larger theta is less conservative
-    // (fewer pairs, requires larger P for the same accuracy). exafmm's
-    // default is 0.4; Canopy's default 0.5 is the closest single-knob
-    // match to the legacy 4*max(hw) Chebyshev rule for same-depth pairs.
-    // -----------------------------------------------------------------------
+    // with R = ||center_A - center_B||_2 and r = sqrt(3) * half_width the
+    // cube circumradius. Must stay symmetric in A, B: both the target and
+    // source owner evaluate it independently (emit_m2l_pair), and their
+    // send/receive sets diverge if they disagree.
     bool mac_satisfied( const CellInfo& a, const CellInfo& b ) const
     {
         const double dx = a.center[0] - b.center[0];
@@ -436,12 +323,9 @@ class CommunicationPlan
         constexpr double MAC_TIE_REL = 1.0e-10;
         if ( !( R2 * _theta * _theta > r_sum * r_sum * ( 1.0 + MAC_TIE_REL ) ) )
             return false;
-        // Softening floor: the multipole far-field uses the UNSOFTENED 1/r
-        // kernel, so it is only accurate where the Plummer softening is
-        // negligible, i.e. R >> eps. Reject (force to softened P2P) any pair
-        // closer than K*eps. Without this, a rolled-up cluster whose cells
-        // shrink below eps gets a spurious unsoftened far field (the premature
-        // full-rollup NaN). No-op when _near_softening == 0.
+        // Softening floor: the multipole far field uses the unsoftened 1/r
+        // kernel, accurate only for R >> eps, so force any pair closer than
+        // K*eps to softened P2P.
         if ( _near_softening > 0.0 && _near_softening_k > 0.0 )
         {
             const double floor = _near_softening_k * _near_softening;
@@ -451,9 +335,6 @@ class CommunicationPlan
         return true;
     }
 
-    // -----------------------------------------------------------------------
-    // Internal plan builders
-    // -----------------------------------------------------------------------
     // Fill _key_to_idx, _child_idx, _parent_idx and _cell_owner.
     void build_index_tables( const std::vector<CellInfo>& cells );
 
@@ -472,19 +353,11 @@ class CommunicationPlan
     void sort_interaction_lists();
 };
 
-// ============================================================================
-// Implementation
-// ============================================================================
-
-// --------------------------------------------------------------------------
-// compute_live_set
-//
 // Under NearOccupied a cell is live if it is an occupied leaf, an empty leaf
 // touching an occupied leaf (for_each_touching_leaf, marked from both sides
 // so each touching pair counts whichever side the walk starts from), or an
 // internal cell with a live child. Computed from the replicated cell list
 // and global counts, so every rank gets the same set.
-// --------------------------------------------------------------------------
 template <class MemorySpace, class ExecutionSpace>
 void CommunicationPlan<MemorySpace, ExecutionSpace>::compute_live_set(
     const std::vector<CellInfo>& cells )
@@ -547,28 +420,11 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::compute_live_set(
         _num_pruned_leaves += cells[i].is_leaf && !_live[i];
 }
 
-// --------------------------------------------------------------------------
-// sort_interaction_lists
-//
-// Each interaction list is sorted before being exposed so that downstream
-// CSR construction is deterministic across runs; the DTT visit order would
-// otherwise shuffle entries.
-// --------------------------------------------------------------------------
 namespace impl
 {
-// Stable LSD radix sort by .first (uint64 MortonKey). Equal keys preserve
-// input order. n >= 1; scratch must hold n elements.
-//
-// Why: std::sort on vector<pair<MortonKey,int>> moves 12/16-byte payloads
-// with branchy partition; radix-256 with parallel-array layout is
-// sequential-access and branch-free, ~1.5-2x faster on uniform u64 keys
-// for the list sizes we see here (~thousands per target).
-//
-// Determinism: stable LSD over u64 is order-deterministic for any input,
-// satisfying the run-to-run reproducibility the previous std::sort was
-// there to provide (tiebreak-by-int is dropped — equal source MortonKey
-// within a target should not occur from DTT, and even if it did, any
-// deterministic order would suffice).
+// Stable LSD radix sort by .first (uint64 MortonKey), faster than std::sort
+// on the per-target list sizes here (~thousands). Equal keys keep input
+// order, so the result is deterministic. n >= 1; scratch holds n elements.
 inline void radix_sort_pairs_by_key(
     std::pair<MortonKey, int>* data, int n,
     std::pair<MortonKey, int>* scratch )
@@ -601,17 +457,15 @@ inline void radix_sort_pairs_by_key(
         }
         std::swap( src, dst );
     }
-    // 8 (even) passes => src == data on exit; result already in `data`.
+    // 8 (even) passes => result is in `data`.
 }
 } // namespace impl
 
 template <class MemorySpace, class ExecutionSpace>
 void CommunicationPlan<MemorySpace, ExecutionSpace>::sort_interaction_lists()
 {
-    // Sort each per-target source list for downstream determinism.
-    // The sorts are independent across targets — parallelize over a
-    // materialized pointer array so the host execution space (OpenMP if
-    // enabled, else Serial) can sort lists concurrently.
+    // Sorted so the lists do not depend on DTT visit order. Independent per
+    // target, so sorted in parallel on the host execution space.
     {
         std::vector<std::vector<std::pair<MortonKey, int>>*> list_ptrs;
         list_ptrs.reserve( _m2l_lists.size() );
@@ -626,8 +480,7 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::sort_interaction_lists()
             {
                 auto& list = *list_ptrs[i];
                 const int n = static_cast<int>( list.size() );
-                // Small lists: introsort wins on tiny n (radix's 8-pass
-                // overhead dominates).
+                // Radix's 8-pass overhead dominates on small lists.
                 constexpr int RADIX_THRESHOLD = 64;
                 if ( n < RADIX_THRESHOLD )
                 {
@@ -635,8 +488,6 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::sort_interaction_lists()
                 }
                 else
                 {
-                    // Per-thread reusable scratch — one alloc per OS
-                    // thread amortized over all lists, no per-list malloc.
                     thread_local std::vector<std::pair<MortonKey, int>>
                         scratch;
                     if ( static_cast<int>( scratch.size() ) < n )
@@ -663,9 +514,6 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::sort_interaction_lists()
     }
 }
 
-// --------------------------------------------------------------------------
-// Plan construction
-//
 // Children, parent and owner of every cell are resolved once, by index
 // (build_index_tables). A single dual-tree traversal (DTT) then enumerates
 // every unordered (T, S) cell pair exactly once and either records an M2L
@@ -681,13 +529,10 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::sort_interaction_lists()
 // (compute_live_set) is never pushed.
 //
 // M2L pairs are emitted symmetrically so each rank infers its own sends and
-// receives locally. Receives and sends are skipped for shared targets: their
-// sources are also shared, handled by DownwardSweep's allreduce.
+// receives locally. A shared target is computed on rank 0.
 //
-// Emissions go to flat buffers; a send, receive or ghost enters its buffer
-// only on first emission, through a per-cell mark. The finalizers group the
-// pair buffers by target and sort the send/receive/ghost buffers.
-// --------------------------------------------------------------------------
+// The finalizers group the pair buffers by target and sort the
+// send/receive/ghost buffers.
 template <class MemorySpace, class ExecutionSpace>
 void CommunicationPlan<MemorySpace, ExecutionSpace>::build_index_tables(
     const std::vector<CellInfo>& cells )
@@ -920,7 +765,6 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::
     stack.push_back( { root_it->second, root_it->second } );
 
     const int* child = _child_idx.data();
-    // No pair naming a cell outside the live set is pushed.
     const char* live = _live.data();
     while ( !stack.empty() )
     {
@@ -1114,9 +958,6 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::finalize_p2p_plan(
     }
 }
 
-// --------------------------------------------------------------------------
-// build() — main entry point
-// --------------------------------------------------------------------------
 template <class MemorySpace, class ExecutionSpace>
 void CommunicationPlan<MemorySpace, ExecutionSpace>::build(
     const std::vector<CellInfo>& cells,
@@ -1138,8 +979,6 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::build(
             Canopy::Profiling::TIMER_COMMPLAN_LIVE_SET );
         compute_live_set( cells );
     }
-    // Vertical plans (M2M / L2L) follow the parent-child topology and are
-    // independent of the M2L/P2P pair set.
     {
         CANOPY_SCOPED_TIMER_DETAILED(
             Canopy::Profiling::TIMER_COMMPLAN_VERTICAL_PLANS );

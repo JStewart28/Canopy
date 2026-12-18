@@ -14,18 +14,15 @@
 
 #include "Canopy_Config.hpp"
 
-// ---------------------------------------------------------------------------
-// Profiling level hierarchy
-//
+// Profiling levels:
 //   0 — off (no instrumentation)
 //   1 — basic: top-level phases (P2M, M2M, M2L kernel, L2L, L2P, P2P, ...)
-//   2 — detailed: sub-phases inside DownwardSweep::execute() — allocations,
-//       interaction-list build, per-depth pre-M2L / M2L call / post-M2L
-//   3 — verbose (reserved for future even finer-grained timers)
+//   2 — detailed: sub-phases (downward sweep, comm-plan and ilist builds,
+//       maintenance setups)
+//   3 — verbose: diagnostic timers (P2P inter-leaf warm rerun)
 //
-// Set via CMake: -DCanopy_PROFILING_LEVEL=2 (or the legacy
-// -DCanopy_ENABLE_PROFILING=ON, which defaults to level 1).
-// ---------------------------------------------------------------------------
+// Set via CMake: -DCanopy_ENABLE_PROFILING=ON (level 1 by default) with
+// optional -DCanopy_PROFILING_LEVEL=N; ENABLE_PROFILING=OFF forces level 0.
 #ifndef CANOPY_PROFILING_LEVEL
 #  ifdef CANOPY_ENABLE_PROFILING
 #    define CANOPY_PROFILING_LEVEL 1
@@ -39,19 +36,17 @@ namespace Canopy
 namespace Profiling
 {
 
-// ---------------------------------------------------------------------------
 // Run-time reporting switch. When off, every print_* table, the
 // "[Canopy diag]" maintenance and partition lines, and the per-rank M2L
 // operator-table line are suppressed; timers still accumulate into
 // timer_registry() and timer_totals(). Default on.
 //
-// PRECONDITION: set identically on every rank of every communicator Canopy
+// Precondition: set identically on every rank of every communicator Canopy
 // uses. The print_* functions are collectives (MPI_Reduce); turning them off
 // on some ranks only deadlocks the rest. A mismatch is not detected.
 //
-// Without CANOPY_ENABLE_PROFILING both functions exist and do nothing:
-// set_reporting() is ignored and reporting_enabled() is false.
-// ---------------------------------------------------------------------------
+// Without CANOPY_ENABLE_PROFILING, set_reporting() is ignored and
+// reporting_enabled() is false.
 #ifdef CANOPY_ENABLE_PROFILING
 inline bool& reporting_flag()
 {
@@ -86,11 +81,7 @@ namespace Canopy
 namespace Profiling
 {
 
-// ---------------------------------------------------------------------------
-// Phase key constants — used as keys in the timer registry and as labels in
-// the PhaseEntry descriptors. Defined here so all instrumented headers share
-// the same strings without risk of typos.
-// ---------------------------------------------------------------------------
+// Timer-registry keys, shared by all instrumented headers.
 
 // Setup phases
 static constexpr const char* TIMER_SETUP_TOTAL    = "setup_total";
@@ -121,8 +112,6 @@ static constexpr const char* TIMER_L2L_COMM       = "l2l_comm";
 static constexpr const char* TIMER_L2P            = "l2p";
 
 // Downward sweep — detailed (level 2) sub-phases.
-// These dissolve unaccounted time inside DownwardSweep::execute() that the
-// basic timers do not name explicitly.
 static constexpr const char* TIMER_DN_ZERO_LOCALS = "dn_zero_locals";
 static constexpr const char* TIMER_DN_BUILD_ILIST = "dn_build_ilist";
 // Nested in TIMER_DN_BUILD_ILIST: compact_m2l_lists().
@@ -151,8 +140,7 @@ static constexpr const char* TIMER_COMMPLAN_P2P_LISTS          = "commplan_p2p_l
 static constexpr const char* TIMER_COMMPLAN_P2P_XFER           = "commplan_p2p_xfer";
 
 // Build-ilist — detailed (level 2) sub-phases inside
-// DownwardSweep::build_interaction_list_device(). Names match the Stage 1-5
-// comments in that routine.
+// DownwardSweep::build_interaction_list_device(), named by its Stages 1-5.
 static constexpr const char* TIMER_ILIST_S1_COLLECT_ENTRIES   = "ilist_s1_collect_entries";
 static constexpr const char* TIMER_ILIST_S2_SORT_BY_DEPTH     = "ilist_s2_sort_by_depth";
 static constexpr const char* TIMER_ILIST_S3_CLASSIFY_PAIRS    = "ilist_s3_classify_pairs";
@@ -179,10 +167,8 @@ static constexpr const char* TIMER_P2P_TOTAL        = "p2p_total";
 static constexpr const char* TIMER_P2P_GHOST_COMM   = "p2p_ghost_comm";
 static constexpr const char* TIMER_P2P_INTRA_KERNEL = "p2p_intra_kernel";
 static constexpr const char* TIMER_P2P_INTER_KERNEL = "p2p_inter_kernel";
-// Level-3 diagnostic only: a warm re-launch of the inter-leaf kernel into a
-// scratch output within the same solve. Used to distinguish a one-time
-// first-touch/allocation cost (rerun fast) from genuinely heavier kernel
-// work at a given step (rerun also slow). Never populated below level 3.
+// Level 3 only: a warm re-launch of the inter-leaf kernel into scratch
+// output, separating one-time first-touch cost from heavier kernel work.
 static constexpr const char* TIMER_P2P_INTER_KERNEL_RERUN =
     "p2p_inter_kernel_rerun";
 
@@ -215,11 +201,8 @@ static constexpr const char* TIMER_P2P_SETUP_NBR_LISTS = "p2p_setup_nbr_lists";
 static constexpr const char* TIMER_MAINT_REBIN         = "maint_rebin";
 static constexpr const char* TIMER_MAINT_ADMISSIBILITY = "maint_admissibility";
 
-// ---------------------------------------------------------------------------
-// Timer registry — process-local accumulator map, key -> elapsed seconds.
-// Using a function-local static so this is safe in a header-only library:
-// exactly one instance per process, initialized on first use.
-// ---------------------------------------------------------------------------
+// Process-local accumulator, key -> elapsed seconds. A function-local static
+// gives one instance per process in a header-only library.
 inline std::unordered_map<std::string, double>& timer_registry()
 {
     static std::unordered_map<std::string, double> s_reg;
@@ -252,16 +235,8 @@ inline void accumulate( const char* key, double elapsed )
     timer_totals()[key] += elapsed;
 }
 
-// ---------------------------------------------------------------------------
-// ScopedTimer — RAII guard. Records wall time at construction via MPI_Wtime
-// and accumulates the elapsed time at destruction. Non-copyable.
-//
-// Usage:
-//   { ScopedTimer t( TIMER_P2M ); /* work */ }  // accumulates on scope exit
-//
-// Because each instrumented method already has a Kokkos::fence() at the end,
-// the destructor fires after device work completes, giving accurate wall time.
-// ---------------------------------------------------------------------------
+// RAII wall-time (MPI_Wtime) timer; accumulates into `key` on scope exit.
+// It does not fence: the timed scope must fence for device work to count.
 struct ScopedTimer
 {
     const char* key;
@@ -284,9 +259,7 @@ struct ScopedTimer
     ScopedTimer& operator=( const ScopedTimer& ) = delete;
 };
 
-// ---------------------------------------------------------------------------
-// PhaseEntry — describes one row in the printed timing table.
-// ---------------------------------------------------------------------------
+// One row of a printed timing table.
 struct PhaseEntry
 {
     const char* label;
@@ -294,9 +267,6 @@ struct PhaseEntry
     int         indent; // 0 = top-level, 1 = sub-phase (2 leading spaces each)
 };
 
-// ---------------------------------------------------------------------------
-// Ordered phase entry lists for each print site.
-// ---------------------------------------------------------------------------
 inline std::vector<PhaseEntry> setup_phase_entries()
 {
     return {
@@ -330,9 +300,8 @@ inline std::vector<PhaseEntry> downward_phase_entries()
         { "L2P",                        TIMER_L2P,            1 },
     };
 #if CANOPY_PROFILING_LEVEL >= 2
-    // Detailed sub-phases — sum to the in-execute() share of "Downward
-    // sweep total" not already attributed above. Indented one further
-    // level in the printed table for readability.
+    // Detailed sub-phases of the in-execute() share of "Downward sweep
+    // total" not attributed above.
     entries.push_back( { "[detail] Zero locals",      TIMER_DN_ZERO_LOCALS, 1 } );
     entries.push_back( { "[detail] Build ilist",     TIMER_DN_BUILD_ILIST, 1 } );
     entries.push_back( { "[detail] Pre-M2L setup",   TIMER_DN_PRE_M2L,     1 } );
@@ -351,7 +320,6 @@ inline std::vector<PhaseEntry> p2p_phase_entries()
         { "P2P inter-leaf kernel", TIMER_P2P_INTER_KERNEL, 1 },
     };
 #if CANOPY_PROFILING_LEVEL >= 3
-    // Warm re-launch of the inter-leaf kernel (diagnostic, level 3 only).
     entries.push_back(
         { "[detail] inter-leaf RERUN (warm)", TIMER_P2P_INTER_KERNEL_RERUN, 1 } );
 #endif
@@ -416,13 +384,8 @@ inline std::vector<PhaseEntry> rebalance_phase_entries()
     };
 }
 
-// ---------------------------------------------------------------------------
-// print_solve_breakdown
-//
-// Prints a compact percentage-of-total table for Solver::solve(). Each
-// execute() call resets the shared registry, so solve() captures per-phase
-// wall time with raw MPI_Wtime() and passes the three values here.
-// ---------------------------------------------------------------------------
+// Percentage-of-total table for Solver::solve(). Each execute() resets the
+// registry, so solve() passes its own MPI_Wtime() phase times. Collective.
 inline void print_solve_breakdown( MPI_Comm comm,
                                    double t_up, double t_dn, double t_p2p )
 {
@@ -471,19 +434,9 @@ inline void print_solve_breakdown( MPI_Comm comm,
     std::fflush( stdout );
 }
 
-// ---------------------------------------------------------------------------
-// print_timing_table
-//
-// Gathers per-rank timing data via three MPI_Reduce calls (MIN, MAX, SUM)
-// to rank 0. Only rank 0 prints the formatted table. Other ranks return
-// immediately after the reduce, so this is a collective call. With reporting
-// off it returns before the reduce, on every rank.
-//
-// Parameters:
-//   comm         - MPI communicator (same one used for the solve)
-//   section_name - printed in the header line (e.g. "solve()")
-//   phases       - ordered list of PhaseEntry rows to print
-// ---------------------------------------------------------------------------
+// Collective: reduces per-rank times (min, max, mean) to rank 0, which
+// prints the `phases` rows under `section_name`. With reporting off it
+// returns before the reduce, on every rank.
 inline void print_timing_table( MPI_Comm comm, const char* section_name,
                                  const std::vector<PhaseEntry>& phases )
 {
@@ -516,7 +469,6 @@ inline void print_timing_table( MPI_Comm comm, const char* section_name,
     if ( rank != 0 )
         return;
 
-    // Column widths
     static constexpr int COL_LABEL = 36;
     static constexpr int COL_NUM   = 9;
 
@@ -544,7 +496,6 @@ inline void print_timing_table( MPI_Comm comm, const char* section_name,
                             ? ( mx - mean ) / mean * 100.0
                             : 0.0;
 
-        // Build indented label
         char buf[64];
         const int indent_spaces = 2 * phases[i].indent;
         std::snprintf( buf, sizeof( buf ), "%*s%s",
@@ -566,10 +517,7 @@ inline void print_timing_table( MPI_Comm comm, const char* section_name,
 
 #endif // CANOPY_ENABLE_PROFILING
 
-// ---------------------------------------------------------------------------
-// Convenience macros — defined whether or not diagnostics are enabled so
-// instrumentation in other headers compiles in both modes.
-// ---------------------------------------------------------------------------
+// Macros are defined in both modes so instrumentation always compiles.
 #ifdef CANOPY_ENABLE_PROFILING
 #  define CANOPY_SCOPED_TIMER( key ) \
        ::Canopy::Profiling::ScopedTimer _canopy_timer_##__LINE__( (key) )
@@ -599,10 +547,8 @@ inline void print_timing_table( MPI_Comm comm, const char* section_name,
 #  define CANOPY_PRINT_REBALANCE_TIMERS( comm ) \
        ::Canopy::Profiling::print_timing_table( \
            (comm), "rebalance()", ::Canopy::Profiling::rebalance_phase_entries() )
-// The comm-plan and interaction-list breakdowns are pure level-2 detail:
-// their timers are only populated by CANOPY_SCOPED_TIMER_DETAILED, which is a
-// no-op below level 2. Skip the tables entirely there rather than printing a
-// table full of zeros.
+// The comm-plan and ilist timers are all level-2 detail; below level 2 their
+// tables would be all zeros, so they are not printed.
 #  if CANOPY_PROFILING_LEVEL >= 2
 #    define CANOPY_PRINT_COMMPLAN_TIMERS( comm ) \
          ::Canopy::Profiling::print_timing_table( \
@@ -616,8 +562,7 @@ inline void print_timing_table( MPI_Comm comm, const char* section_name,
 #    define CANOPY_PRINT_COMMPLAN_TIMERS( comm )  do {} while ( 0 )
 #    define CANOPY_PRINT_ILIST_TIMERS( comm )     do {} while ( 0 )
 #  endif
-// Detailed (level 2) and verbose (level 3) timer macros. They compile away
-// to no-ops below the requested level so call sites can be left in place.
+// Level-2 and level-3 timers compile to no-ops below their level.
 #  if CANOPY_PROFILING_LEVEL >= 2
 #    define CANOPY_SCOPED_TIMER_DETAILED( key ) \
          ::Canopy::Profiling::ScopedTimer _canopy_timer_d_##__LINE__( (key) )
