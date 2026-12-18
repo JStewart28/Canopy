@@ -644,17 +644,17 @@ void testSingleRankNoTransfers( int num_particles_per_rank, int ncrit,
 
 //---------------------------------------------------------------------------//
 /**
- * Verify that the indexed build (set_indexed_build( true )) produces exactly
- * the plan the hash-driven build produces, on one tree and one partition.
+ * A second build on the same plan object produces exactly the plan a fresh
+ * object builds, on one tree and one partition, so emission buffers kept
+ * across builds leave no residue.
  *
  * Every public field is compared, in order where it is a vector: the M2M and
  * L2L sends, receives, shared cells and max depth; every M2L interaction
  * list (source keys and cell indices) and the M2L sends and receives; every
  * P2P neighbor list, the ghost keys and owners, and the send leaves. The
- * maps are compared by key. A second indexed build on the same plan object
- * must match too, so emission buffers kept across builds leave no residue.
+ * maps are compared by key.
  */
-void testIndexedMatchesLegacy( int num_particles_per_rank, int ncrit,
+void testRebuildMatchesFresh( int num_particles_per_rank, int ncrit,
                                int max_depth, double tolerance,
                                int replication_depth, double mac_theta,
                                double softening )
@@ -676,52 +676,45 @@ void testIndexedMatchesLegacy( int num_particles_per_rank, int ncrit,
     partitioner.partition( builder, particles, num_particles_per_rank );
 
     using Plan = CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE>;
-    auto make = [&]( bool indexed )
+    auto make = [&]()
     {
         Plan p( MPI_COMM_WORLD, mac_theta );
         p.set_near_softening( softening, 4.0 );
-        p.set_indexed_build( indexed );
         p.build( builder.cells(), partitioner.ownership(),
                  partitioner.cell_owner_map(),
                  partitioner.replication_depth() );
         return p;
     };
-    Plan legacy = make( false );
-    Plan indexed = make( true );
-    ASSERT_TRUE( indexed.indexed_build() );
-    ASSERT_FALSE( legacy.indexed_build() );
+    const Plan fresh = make();
+    Plan rebuilt = make();
 
     // The fixture must exercise every part of the plan being compared.
-    EXPECT_GT( legacy.m2l_interaction_lists().size(), 0u );
-    EXPECT_GT( legacy.p2p_plan().neighbor_lists.size(), 0u );
+    EXPECT_GT( fresh.m2l_interaction_lists().size(), 0u );
+    EXPECT_GT( fresh.p2p_plan().neighbor_lists.size(), 0u );
     int nprocs;
     MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
     if ( nprocs > 1 )
     {
         long long local = static_cast<long long>(
-            legacy.m2l_plan().receives.size() +
-            legacy.p2p_plan().ghost_leaf_keys.size() );
+            fresh.m2l_plan().receives.size() +
+            fresh.p2p_plan().ghost_leaf_keys.size() );
         long long global = 0;
         MPI_Allreduce( &local, &global, 1, MPI_LONG_LONG, MPI_SUM,
                        MPI_COMM_WORLD );
         EXPECT_GT( global, 0 ) << "no cross-rank traffic to compare";
     }
 
-    expectSamePlan( legacy, indexed );
-
-    indexed.build( builder.cells(), partitioner.ownership(),
+    rebuilt.build( builder.cells(), partitioner.ownership(),
                    partitioner.cell_owner_map(),
                    partitioner.replication_depth() );
-    expectSamePlan( legacy, indexed );
+    expectSamePlan( fresh, rebuilt );
 }
 
 //---------------------------------------------------------------------------//
 /**
- * The indexed plan's P2P CSR holds exactly P2PPlan::neighbor_lists: its
- * targets with a non-empty group are the map's keys, and each group, mapped
- * to keys, is its target's list in order. The CSR has cells.size() + 1
- * offsets, and p2p_neighbor_csr() throws std::logic_error on a hash-driven
- * plan.
+ * The plan's P2P CSR holds exactly P2PPlan::neighbor_lists: its targets with
+ * a non-empty group are the map's keys, and each group, mapped to keys, is
+ * its target's list in order. The CSR has cells.size() + 1 offsets.
  */
 void testP2PCsrMatchesNeighborLists( int num_particles_per_rank, int ncrit,
                                      int max_depth, double tolerance,
@@ -747,7 +740,6 @@ void testP2PCsrMatchesNeighborLists( int num_particles_per_rank, int ncrit,
     CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> plan( MPI_COMM_WORLD );
     plan.build( cells, partitioner.ownership(), partitioner.cell_owner_map(),
                 partitioner.replication_depth() );
-    ASSERT_TRUE( plan.has_p2p_neighbor_csr() );
 
     const auto& lists = plan.p2p_plan().neighbor_lists;
     const auto& csr = plan.p2p_neighbor_csr();
@@ -780,25 +772,16 @@ void testP2PCsrMatchesNeighborLists( int num_particles_per_rank, int ncrit,
         EXPECT_EQ( keys, it->second ) << "CSR target " << t;
     }
     EXPECT_EQ( n_targets, lists.size() );
-
-    CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> hashed( MPI_COMM_WORLD );
-    hashed.set_indexed_build( false );
-    hashed.build( cells, partitioner.ownership(),
-                  partitioner.cell_owner_map(),
-                  partitioner.replication_depth() );
-    EXPECT_FALSE( hashed.has_p2p_neighbor_csr() );
-    EXPECT_THROW( hashed.p2p_neighbor_csr(), std::logic_error );
 }
 
 //---------------------------------------------------------------------------//
 /**
  * M2LListStorage::EmissionsOnly changes what the plan keeps, not what it
- * sends. On one tree, a Materialized and an EmissionsOnly indexed plan have
+ * sends. On one tree, a Materialized and an EmissionsOnly plan have
  * equal m2l_emissions(), M2L receives and sends, element for element; the
  * Materialized plan's lists are exactly its emissions grouped by target and
- * sorted by source key; m2l_interaction_lists() on the EmissionsOnly plan
- * throws std::logic_error; and build() throws std::logic_error for
- * EmissionsOnly without the indexed build, before it touches the plan.
+ * sorted by source key; and m2l_interaction_lists() on the EmissionsOnly
+ * plan throws std::logic_error.
  */
 void testEmissionsOnlyKeepsTransfers( int num_particles_per_rank, int ncrit,
                                       int max_depth, double tolerance,
@@ -825,7 +808,6 @@ void testEmissionsOnlyKeepsTransfers( int num_particles_per_rank, int ncrit,
     auto make = [&]( M2LListStorage storage )
     {
         Plan p( MPI_COMM_WORLD );
-        p.set_indexed_build( true );
         p.set_m2l_list_storage( storage );
         p.build( cells, partitioner.ownership(), partitioner.cell_owner_map(),
                  partitioner.replication_depth() );
@@ -874,15 +856,6 @@ void testEmissionsOnlyKeepsTransfers( int num_particles_per_rank, int ncrit,
     }
 
     EXPECT_THROW( lean.m2l_interaction_lists(), std::logic_error );
-
-    Plan hashed( MPI_COMM_WORLD );
-    hashed.set_indexed_build( false );
-    hashed.set_m2l_list_storage( M2LListStorage::EmissionsOnly );
-    EXPECT_THROW( hashed.build( cells, partitioner.ownership(),
-                                partitioner.cell_owner_map(),
-                                partitioner.replication_depth() ),
-                  std::logic_error );
-    EXPECT_FALSE( hashed.valid() );
 }
 
 //---------------------------------------------------------------------------//
@@ -943,10 +916,9 @@ inline void build_and_partition( Builder& builder, Partitioner& partitioner,
 }
 
 inline Plan make_plan( const Builder& builder, const Partitioner& partitioner,
-                       EmptyLeafPairs mode, bool indexed = true )
+                       EmptyLeafPairs mode )
 {
     Plan p( MPI_COMM_WORLD );
-    p.set_indexed_build( indexed );
     p.set_empty_leaf_pairs( mode );
     p.build( builder.cells(), partitioner.ownership(),
              partitioner.cell_owner_map(), partitioner.replication_depth() );
@@ -1213,10 +1185,10 @@ void testLiveSetKeepsOccupiedPairs()
 }
 
 /**
- * Under NearOccupied the indexed and the hash-driven builds give equal plans
- * and equal live sets, also on a second indexed build of the same object.
+ * Under NearOccupied a second build of the same object gives the plan and
+ * live set a fresh object builds.
  */
-void testLiveSetIndexedMatchesLegacy()
+void testLiveSetRebuildMatchesFresh()
 {
     using namespace LiveSetTest;
     int nprocs;
@@ -1227,35 +1199,30 @@ void testLiveSetIndexedMatchesLegacy()
     Partitioner partitioner( MPI_COMM_WORLD, REPL_DEPTH );
     build_and_partition( builder, partitioner, particles );
 
-    const Plan legacy = make_plan( builder, partitioner,
-                                   EmptyLeafPairs::NearOccupied, false );
-    Plan indexed = make_plan( builder, partitioner,
-                              EmptyLeafPairs::NearOccupied, true );
-    ASSERT_FALSE( legacy.indexed_build() );
-    ASSERT_TRUE( indexed.indexed_build() );
-    EXPECT_GT( legacy.num_pruned_leaves(), 0 );
-    EXPECT_GT( legacy.m2l_interaction_lists().size(), 0u );
-    EXPECT_GT( legacy.p2p_plan().neighbor_lists.size(), 0u );
+    const Plan fresh = make_plan( builder, partitioner,
+                                  EmptyLeafPairs::NearOccupied );
+    Plan rebuilt = make_plan( builder, partitioner,
+                              EmptyLeafPairs::NearOccupied );
+    EXPECT_GT( fresh.num_pruned_leaves(), 0 );
+    EXPECT_GT( fresh.m2l_interaction_lists().size(), 0u );
+    EXPECT_GT( fresh.p2p_plan().neighbor_lists.size(), 0u );
     if ( nprocs > 1 )
     {
         long long local = static_cast<long long>(
-            legacy.m2l_plan().receives.size() +
-            legacy.p2p_plan().ghost_leaf_keys.size() );
+            fresh.m2l_plan().receives.size() +
+            fresh.p2p_plan().ghost_leaf_keys.size() );
         long long global = 0;
         MPI_Allreduce( &local, &global, 1, MPI_LONG_LONG, MPI_SUM,
                        MPI_COMM_WORLD );
         EXPECT_GT( global, 0 ) << "no cross-rank traffic to compare";
     }
 
-    EXPECT_EQ( legacy.live_cells(), indexed.live_cells() );
-    EXPECT_EQ( legacy.num_pruned_leaves(), indexed.num_pruned_leaves() );
-    CommunicationPlanTest::expectSamePlan( legacy, indexed );
-
-    indexed.build( builder.cells(), partitioner.ownership(),
+    rebuilt.build( builder.cells(), partitioner.ownership(),
                    partitioner.cell_owner_map(),
                    partitioner.replication_depth() );
-    EXPECT_EQ( legacy.live_cells(), indexed.live_cells() );
-    CommunicationPlanTest::expectSamePlan( legacy, indexed );
+    EXPECT_EQ( fresh.live_cells(), rebuilt.live_cells() );
+    EXPECT_EQ( fresh.num_pruned_leaves(), rebuilt.num_pruned_leaves() );
+    CommunicationPlanTest::expectSamePlan( fresh, rebuilt );
 }
 
 /**
@@ -1394,14 +1361,14 @@ TEST( CommunicationPlan, testSingleRankNoTransfers )
 
 // A deep tree at Beatnik's measurement leaf size and MAC, with the
 // near-softening floor active, and the default configuration.
-TEST( CommunicationPlan, testIndexedMatchesLegacyDeep )
+TEST( CommunicationPlan, testRebuildMatchesFreshDeep )
 {
-    testIndexedMatchesLegacy( 4000, 8, 10, 0.1, 1, 0.3, 1.0e-3 );
+    testRebuildMatchesFresh( 4000, 8, 10, 0.1, 1, 0.3, 1.0e-3 );
 }
 
-TEST( CommunicationPlan, testIndexedMatchesLegacyBasic )
+TEST( CommunicationPlan, testRebuildMatchesFreshBasic )
 {
-    testIndexedMatchesLegacy( 10000, 128, 15, 0.1, 3, 0.5, 0.0 );
+    testRebuildMatchesFresh( 10000, 128, 15, 0.1, 3, 0.5, 0.0 );
 }
 
 TEST( CommunicationPlan, p2pCsrMatchesNeighborLists )
@@ -1421,9 +1388,9 @@ TEST( CommunicationPlan, liveSetKeepsOccupiedPairs )
     testLiveSetKeepsOccupiedPairs();
 }
 
-TEST( CommunicationPlan, liveSetIndexedMatchesLegacy )
+TEST( CommunicationPlan, liveSetRebuildMatchesFresh )
 {
-    testLiveSetIndexedMatchesLegacy();
+    testLiveSetRebuildMatchesFresh();
 }
 
 TEST( CommunicationPlan, occupiedOutsideLive ) { testOccupiedOutsideLive(); }

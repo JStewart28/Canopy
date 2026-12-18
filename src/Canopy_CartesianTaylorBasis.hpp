@@ -92,12 +92,6 @@ KOKKOS_INLINE_FUNCTION
 constexpr int slot_degree_base( int n ) { return n * ( n + 1 ) * ( n + 2 ) / 6; }
 
 //---------------------------------------------------------------------------//
-// Number of multi-indices of degree EXACTLY n, i.e. C(n+2,2).
-//---------------------------------------------------------------------------//
-KOKKOS_INLINE_FUNCTION
-constexpr int num_slots_at_degree( int n ) { return ( n + 1 ) * ( n + 2 ) / 2; }
-
-//---------------------------------------------------------------------------//
 // Total number of slots covering every |k| <= p, i.e. C(p+3,3). This is the
 // length the caller must allocate for derivative_ladder()'s `out`.
 //---------------------------------------------------------------------------//

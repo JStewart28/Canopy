@@ -139,13 +139,13 @@ static constexpr const char* TIMER_COMMPLAN_SUBTREE_RELEVANCE  = "commplan_subtr
 static constexpr const char* TIMER_COMMPLAN_DTT_TRAVERSAL      = "commplan_dtt_traversal";
 static constexpr const char* TIMER_COMMPLAN_LIVE_SET          = "commplan_live_set";
 static constexpr const char* TIMER_COMMPLAN_FINALIZE_M2L       = "commplan_finalize_m2l";
-// Nested in TIMER_COMMPLAN_FINALIZE_M2L (indexed build): the grouping and
+// Nested in TIMER_COMMPLAN_FINALIZE_M2L: the grouping and
 // map fill, sort_interaction_lists(), and the receives/sends dedup and copy.
 static constexpr const char* TIMER_COMMPLAN_M2L_GROUP          = "commplan_m2l_group";
 static constexpr const char* TIMER_COMMPLAN_M2L_SORT           = "commplan_m2l_sort";
 static constexpr const char* TIMER_COMMPLAN_M2L_XFER           = "commplan_m2l_xfer";
 static constexpr const char* TIMER_COMMPLAN_FINALIZE_P2P       = "commplan_finalize_p2p";
-// Nested in TIMER_COMMPLAN_FINALIZE_P2P (indexed build): the grouping, map
+// Nested in TIMER_COMMPLAN_FINALIZE_P2P: the grouping, map
 // fill and per-list sort, and the ghost/send dedup and copy.
 static constexpr const char* TIMER_COMMPLAN_P2P_LISTS          = "commplan_p2p_lists";
 static constexpr const char* TIMER_COMMPLAN_P2P_XFER           = "commplan_p2p_xfer";
@@ -162,13 +162,10 @@ static constexpr const char* TIMER_ILIST_S3_CLASSIFY_PAIRS    = "ilist_s3_classi
 static constexpr const char* TIMER_ILIST_S3_CLASSIFY_SHARD    = "ilist_s3_classify_shard";
 static constexpr const char* TIMER_ILIST_S3_MERGE             = "ilist_s3_merge";
 static constexpr const char* TIMER_ILIST_S3_REMAP             = "ilist_s3_remap";
-// Nested in TIMER_ILIST_S3_REMAP on the dense-key path: the remap's kernels,
+// Nested in TIMER_ILIST_S3_REMAP: the remap's kernels,
 // from the slot fill through the slot reset, without the pair_op_idx copy.
 static constexpr const char* TIMER_ILIST_S3_REMAP_KERNELS     = "ilist_s3_remap_kernels";
-// Nested in TIMER_ILIST_S3_MERGE, and only on the dense-key path
-// (DownwardSweep::set_dense_key_classify): the profiling-only demanded-key
-// count, timed on its own. The hash-map path counts inside its merge loop,
-// where it cannot be timed apart.
+// Nested in TIMER_ILIST_S3_MERGE: the profiling-only demanded-key count.
 static constexpr const char* TIMER_ILIST_S3_INSTRUMENTATION   = "ilist_s3_instrumentation";
 static constexpr const char* TIMER_ILIST_S4_OP_TABLE_BUILD    = "ilist_s4_op_table_build";
 static constexpr const char* TIMER_ILIST_S4_OP_TABLE_COPY     = "ilist_s4_op_table_copy";

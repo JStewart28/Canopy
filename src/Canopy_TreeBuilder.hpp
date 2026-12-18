@@ -77,12 +77,6 @@ int key_depth( MortonKey k )
     return d;
 }
 
-KOKKOS_INLINE_FUNCTION
-int key_octant( MortonKey k )
-{
-    return static_cast<int>( k & 7 ); // last 3 bits
-}
-
 // Lattice coordinates of a cell at its own depth, in [0, 2^depth) per axis.
 // Octant bit 0 is x, bit 1 is y, bit 2 is z (TreeBuilder::which_octant).
 inline void key_to_lattice( MortonKey k, int depth, uint64_t ijk[3] )
@@ -416,7 +410,6 @@ class TreeBuilder
     // Half-width of the root cell as built, domain units. Read this, never a
     // re-derivation from root_box(), which differs once quantized.
     double root_half_width() const { return _root_half_width; }
-    bool tree_valid() const { return _tree_valid; }
     int balance_max_level_delta() const { return _balance_max_level_delta; }
     bool complete_octants() const { return _complete_octants; }
     // What the balancing pass of the most recent build() did.

@@ -295,7 +295,6 @@ class P2P
     // Incoming ghost leaves, in the order they appear in the ghost buffer
     std::vector<MortonKey> _ghost_leaf_keys;
     std::vector<int> _ghost_leaf_owners;
-    std::unordered_map<MortonKey, int> _ghost_leaf_key_to_idx;
 
     // Outgoing sends: for each, (local cell index, destination rank)
     struct SendEntry
@@ -366,7 +365,6 @@ class P2P
     // ghost_cell: cell index of each ghost leaf (_ghost_leaf_keys order).
     void build_neighbor_lists_device(
         const CommunicationPlan<MemorySpace, ExecutionSpace>& comm_plan,
-        const std::unordered_map<MortonKey, int>& cell_key_to_idx,
         const std::vector<int>& ghost_cell );
 
     template <class PositionSlice, class ChargeSlice>
@@ -458,27 +456,23 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::setup(
     // Build exchange plan (ghost recv / send lists), resolving cell indices
     build_exchange_plan( comm_plan, key_to_idx );
 
-    // Cell index of each ghost leaf, -1 where its key is not in `cells`. An
-    // indexed plan and a complete-octant tree need every one resolved.
-    const bool indexed_plan = comm_plan.has_p2p_neighbor_csr();
+    // Cell index of each ghost leaf.
     std::vector<int> ghost_cell( _ghost_leaf_keys.size(), -1 );
     for ( std::size_t g = 0; g < _ghost_leaf_keys.size(); ++g )
     {
         auto it = key_to_idx.find( _ghost_leaf_keys[g] );
-        if ( it != key_to_idx.end() )
-            ghost_cell[g] = it->second;
-        else if ( indexed_plan || tree_builder.complete_octants() )
+        if ( it == key_to_idx.end() )
             throw std::logic_error(
                 "P2P::setup: a ghost leaf key is not in the cell list" );
+        ghost_cell[g] = it->second;
     }
 
     // Build neighbor lists on device (maps target leaf -> local + ghost
-    // neighbors): from the plan's CSR on an indexed plan, through key_to_idx
-    // and _ghost_leaf_key_to_idx otherwise.
+    // neighbors) from the plan's CSR.
     {
         CANOPY_SCOPED_TIMER_DETAILED(
             Canopy::Profiling::TIMER_P2P_SETUP_NBR_LISTS );
-        build_neighbor_lists_device( comm_plan, key_to_idx, ghost_cell );
+        build_neighbor_lists_device( comm_plan, ghost_cell );
     }
 
     // Build particle -> league mapping for the flat inter-leaf kernel.
@@ -674,11 +668,6 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::build_exchange_plan(
     _ghost_leaf_keys = p2p.ghost_leaf_keys;
     _ghost_leaf_owners = p2p.ghost_leaf_owners;
 
-    _ghost_leaf_key_to_idx.clear();
-    _ghost_leaf_key_to_idx.reserve( _ghost_leaf_keys.size() );
-    for ( int i = 0; i < static_cast<int>( _ghost_leaf_keys.size() ); i++ )
-        _ghost_leaf_key_to_idx[_ghost_leaf_keys[i]] = i;
-
     // Send list — resolve cell indices now
     _send_entries.clear();
     _send_entries.reserve( p2p.send_leaves.size() );
@@ -704,11 +693,9 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::build_exchange_plan(
 //   - ghost neighbors (owned by remote): reference indices into the
 //     ghost buffer
 //
-// An indexed plan is walked through its CSR in ascending target index, each
-// source classified by a per-cell ghost-buffer index; a hash-driven plan's
-// neighbor_lists through _ghost_leaf_key_to_idx and cell_key_to_idx. Each
-// target's neighbours keep key order either way, and each particle sums
-// only its own league's list, so target order does not reach the result.
+// The plan's CSR is walked in ascending target index, each source classified
+// by a per-cell ghost-buffer index. Each target's neighbours keep key order,
+// and each particle sums only its own league's list.
 //
 // Self is EXCLUDED from both neighbor lists. Intra-leaf pairs are
 // handled by Phase 1 of the kernel via _local_leaf_cells.
@@ -716,7 +703,6 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::build_exchange_plan(
 template <class MemorySpace, class ExecutionSpace, class KernelType>
 void P2P<MemorySpace, ExecutionSpace, KernelType>::build_neighbor_lists_device(
     const CommunicationPlan<MemorySpace, ExecutionSpace>& comm_plan,
-    const std::unordered_map<MortonKey, int>& cell_key_to_idx,
     const std::vector<int>& ghost_cell )
 {
     const auto& p2p = comm_plan.p2p_plan();
@@ -736,79 +722,44 @@ void P2P<MemorySpace, ExecutionSpace, KernelType>::build_neighbor_lists_device(
     local_offsets.push_back( 0 );
     ghost_offsets.push_back( 0 );
 
-    if ( comm_plan.has_p2p_neighbor_csr() )
+    // The CSR indexes the plan's `cells`, which must be the cells the
+    // leaf particle offsets describe (num_cells + 1 entries each).
+    const auto& csr = comm_plan.p2p_neighbor_csr();
+    const std::size_t n_offsets = _leaf_particle_offsets.extent( 0 );
+    if ( csr.offsets.size() != n_offsets &&
+         ( !csr.sources.empty() || !ghost_cell.empty() ) )
+        throw std::logic_error(
+            "P2P::build_neighbor_lists_device: the plan's P2P CSR has " +
+            std::to_string( csr.offsets.size() ) +
+            " offsets, the leaf particle offsets " +
+            std::to_string( n_offsets ) );
+    // Ghost-buffer index per cell, -1 for a cell that is not a ghost.
+    std::vector<int> cell_ghost( n_offsets, -1 );
+    for ( std::size_t g = 0; g < ghost_cell.size(); ++g )
+        cell_ghost[ghost_cell[g]] = static_cast<int>( g );
+
+    local_flat.reserve( csr.sources.size() );
+    const int n_targets = static_cast<int>( csr.offsets.size() ) - 1;
+    for ( int t = 0; t < n_targets; ++t )
     {
-        // The CSR indexes the plan's `cells`, which must be the cells the
-        // leaf particle offsets describe (num_cells + 1 entries each).
-        const auto& csr = comm_plan.p2p_neighbor_csr();
-        const std::size_t n_offsets = _leaf_particle_offsets.extent( 0 );
-        if ( csr.offsets.size() != n_offsets &&
-             ( !csr.sources.empty() || !ghost_cell.empty() ) )
-            throw std::logic_error(
-                "P2P::build_neighbor_lists_device: the plan's P2P CSR has " +
-                std::to_string( csr.offsets.size() ) +
-                " offsets, the leaf particle offsets " +
-                std::to_string( n_offsets ) );
-        // Ghost-buffer index per cell, -1 for a cell that is not a ghost.
-        std::vector<int> cell_ghost( n_offsets, -1 );
-        for ( std::size_t g = 0; g < ghost_cell.size(); ++g )
-            cell_ghost[ghost_cell[g]] = static_cast<int>( g );
-
-        local_flat.reserve( csr.sources.size() );
-        const int n_targets = static_cast<int>( csr.offsets.size() ) - 1;
-        for ( int t = 0; t < n_targets; ++t )
+        const int first = csr.offsets[t];
+        const int last = csr.offsets[t + 1];
+        if ( first == last )
+            continue;
+        target_cells.push_back( t );
+        for ( int n = first; n < last; ++n )
         {
-            const int first = csr.offsets[t];
-            const int last = csr.offsets[t + 1];
-            if ( first == last )
+            const int s = csr.sources[n];
+            if ( s == t )
                 continue;
-            target_cells.push_back( t );
-            for ( int n = first; n < last; ++n )
-            {
-                const int s = csr.sources[n];
-                if ( s == t )
-                    continue;
-                const int g = cell_ghost[s];
-                if ( g >= 0 )
-                    ghost_flat.push_back( g );
-                else
-                    local_flat.push_back( s );
-            }
-            local_offsets.push_back( static_cast<int>( local_flat.size() ) );
-            ghost_offsets.push_back( static_cast<int>( ghost_flat.size() ) );
+            const int g = cell_ghost[s];
+            if ( g >= 0 )
+                ghost_flat.push_back( g );
+            else
+                local_flat.push_back( s );
         }
-    }
-    else
-    {
-        for ( const auto& [target_key, neighbors] : p2p.neighbor_lists )
-        {
-            auto tit = cell_key_to_idx.find( target_key );
-            if ( tit == cell_key_to_idx.end() )
-                continue;
-            target_cells.push_back( tit->second );
-
-            for ( MortonKey nk : neighbors )
-            {
-                if ( nk == target_key )
-                    continue; // exclude self (handled by Phase 1)
-
-                // Is nk a local cell (owned by us) or a ghost?
-                auto g_it = _ghost_leaf_key_to_idx.find( nk );
-                if ( g_it != _ghost_leaf_key_to_idx.end() )
-                {
-                    ghost_flat.push_back( g_it->second );
-                }
-                else
-                {
-                    auto l_it = cell_key_to_idx.find( nk );
-                    if ( l_it != cell_key_to_idx.end() )
-                        local_flat.push_back( l_it->second );
-                }
-            }
-
-            local_offsets.push_back( static_cast<int>( local_flat.size() ) );
-            ghost_offsets.push_back( static_cast<int>( ghost_flat.size() ) );
-        }
+        local_offsets.push_back( static_cast<int>( local_flat.size() ) );
+        ghost_offsets.push_back( static_cast<int>( ghost_flat.size() ) );
     }
 
     const int ntargets = static_cast<int>( target_cells.size() );

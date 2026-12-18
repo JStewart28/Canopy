@@ -677,16 +677,11 @@ int main( int argc, char* argv[] )
             const int ilb = solver.downward().interaction_list_build_count();
             // M2L pairs, P2P pairs, fallback total, range guard, count cap.
             long long pairs[5] = {
-                0, 0, solver.downward().total_fallback_pair_count(),
+                static_cast<long long>(
+                    solver.comm_plan().m2l_emissions().size() ),
+                0, solver.downward().total_fallback_pair_count(),
                 solver.downward().m2l_n_fallback_pairs_range_guard(),
                 solver.downward().m2l_n_fallback_pairs_count_cap() };
-            if ( solver.comm_plan().indexed_build() )
-                pairs[0] = static_cast<long long>(
-                    solver.comm_plan().m2l_emissions().size() );
-            else
-                for ( const auto& kv :
-                      solver.comm_plan().m2l_interaction_lists() )
-                    pairs[0] += static_cast<long long>( kv.second.size() );
             for ( const auto& kv : solver.comm_plan().p2p_plan().neighbor_lists )
                 pairs[1] += static_cast<long long>( kv.second.size() );
             long long g_pairs[5] = { 0, 0, 0, 0, 0 };
