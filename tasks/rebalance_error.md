@@ -265,14 +265,12 @@ Not implemented — flagging for a decision.
 
 ## Reproducing
 
-The diagnostic lives in `tests/tstRebalanceDiag.hpp`. **It is an investigation
-aid, not a test — it has no assertions**, so it is deliberately *not* registered
-in `tests/CMakeLists.txt`; the test suite is unchanged by this investigation.
-Either delete the header, or rework it into the force-error assertion suggested
-above.
-
-To build and run it, temporarily add `RebalanceDiag` to `UNIT_MPI_TESTS` in
-`tests/CMakeLists.txt`, then:
+The diagnostic is `tests/tstRebalanceDiag.hpp` at commit `e68e84e`; it is not
+in the tree. **It is an investigation aid, not a test — it has no assertions.**
+To build and run it, restore it with
+`git show e68e84e:tests/tstRebalanceDiag.hpp > tests/tstRebalanceDiag.hpp`,
+temporarily add `RebalanceDiag` to `UNIT_MPI_TESTS` in `tests/CMakeLists.txt`,
+then:
 
 ```bash
 source /usr/workspace/stewartj/spack/share/spack/setup-env.sh
