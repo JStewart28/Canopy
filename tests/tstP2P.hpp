@@ -71,7 +71,7 @@ int run_setup( AoSoA_t& particles, int n_initial, int ncrit, int max_depth,
 
     partitioner.sort_particles_by_leaf( builder, particles );
 
-    comm_plan.build( builder.cells(), partitioner.ownership(),
+    comm_plan.build( builder.cells(),
                      partitioner.cell_owner_map(), replication_depth );
 
     p2p.setup( builder, partitioner, comm_plan );
@@ -720,7 +720,7 @@ void testP2PMultiComponentDirectSum( int num_particles )
     positions = Cabana::slice<P2PTest::Position>( particles );
     builder.build( positions, num_local );
     partitioner.sort_particles_by_leaf( builder, particles );
-    comm_plan.build( builder.cells(), partitioner.ownership(),
+    comm_plan.build( builder.cells(),
                      partitioner.cell_owner_map(), replication_depth );
     p2p.setup( builder, partitioner, comm_plan );
 

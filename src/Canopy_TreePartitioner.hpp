@@ -638,16 +638,6 @@ TreePartitioner<MemorySpace, ExecutionSpace>::partition_cells(
         int no_leaf = 0;
         for ( int r = 0; r < _comm_size; ++r )
             no_leaf += ( leaves_per_rank[r] == 0 );
-        { // H2 SCRATCH: granularity lower bound and greedy (LPT) bound
-            std::vector<double> lw; double tot = 0; // H2 SCRATCH
-            for ( int m = 0; m < n; ++m ) if ( cells[vtx[m]].is_leaf ) { lw.push_back( cells[vtx[m]].global_count ); tot += lw.back(); } // H2 SCRATCH
-            std::sort( lw.rbegin(), lw.rend() ); // H2 SCRATCH
-            std::vector<double> bins( _comm_size, 0.0 ); // H2 SCRATCH
-            for ( double w : lw ) *std::min_element( bins.begin(), bins.end() ) += w; // H2 SCRATCH
-            std::fprintf( stderr, "[H2SCR] np=%d nleaves=%zu lb=%.4f lpt=%.4f\n", _comm_size, lw.size(), // H2 SCRATCH
-                std::max( 1.0, lw.empty() ? 0.0 : lw[0] * _comm_size / tot ), // H2 SCRATCH
-                *std::max_element( bins.begin(), bins.end() ) * _comm_size / tot ); // H2 SCRATCH
-        } // H2 SCRATCH
         std::fprintf(
             stderr,
             "[Canopy diag] partition method=%s np=%d nverts=%d B=%d bands=%s "

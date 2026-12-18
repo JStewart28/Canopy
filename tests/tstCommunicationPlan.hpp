@@ -88,7 +88,7 @@ build_plan( TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE>& builder,
     partitioner.partition( builder, particles, num_particles_per_rank );
 
     CommunicationPlan<MemorySpace, ExecutionSpace> plan( MPI_COMM_WORLD );
-    plan.build( builder.cells(), partitioner.ownership(),
+    plan.build( builder.cells(),
                 partitioner.cell_owner_map(), partitioner.replication_depth() );
     return plan;
 }
@@ -192,7 +192,7 @@ void testBuildAndValid( int num_particles_per_rank, int ncrit, int max_depth,
     EXPECT_FALSE( plan.valid() );
 
     // Check 2: valid after build
-    plan.build( builder.cells(), partitioner.ownership(),
+    plan.build( builder.cells(),
                 partitioner.cell_owner_map(), partitioner.replication_depth() );
     EXPECT_TRUE( plan.valid() );
 
@@ -201,7 +201,7 @@ void testBuildAndValid( int num_particles_per_rank, int ncrit, int max_depth,
     EXPECT_FALSE( plan.valid() );
 
     // Check 4: rebuild restores it
-    plan.build( builder.cells(), partitioner.ownership(),
+    plan.build( builder.cells(),
                 partitioner.cell_owner_map(), partitioner.replication_depth() );
     EXPECT_TRUE( plan.valid() );
 }
@@ -680,7 +680,7 @@ void testRebuildMatchesFresh( int num_particles_per_rank, int ncrit,
     {
         Plan p( MPI_COMM_WORLD, mac_theta );
         p.set_near_softening( softening, 4.0 );
-        p.build( builder.cells(), partitioner.ownership(),
+        p.build( builder.cells(),
                  partitioner.cell_owner_map(),
                  partitioner.replication_depth() );
         return p;
@@ -704,7 +704,7 @@ void testRebuildMatchesFresh( int num_particles_per_rank, int ncrit,
         EXPECT_GT( global, 0 ) << "no cross-rank traffic to compare";
     }
 
-    rebuilt.build( builder.cells(), partitioner.ownership(),
+    rebuilt.build( builder.cells(),
                    partitioner.cell_owner_map(),
                    partitioner.replication_depth() );
     expectSamePlan( fresh, rebuilt );
@@ -738,7 +738,7 @@ void testP2PCsrMatchesNeighborLists( int num_particles_per_rank, int ncrit,
 
     const auto& cells = builder.cells();
     CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> plan( MPI_COMM_WORLD );
-    plan.build( cells, partitioner.ownership(), partitioner.cell_owner_map(),
+    plan.build( cells, partitioner.cell_owner_map(),
                 partitioner.replication_depth() );
 
     const auto& lists = plan.p2p_plan().neighbor_lists;
@@ -809,7 +809,7 @@ void testEmissionsOnlyKeepsTransfers( int num_particles_per_rank, int ncrit,
     {
         Plan p( MPI_COMM_WORLD );
         p.set_m2l_list_storage( storage );
-        p.build( cells, partitioner.ownership(), partitioner.cell_owner_map(),
+        p.build( cells, partitioner.cell_owner_map(),
                  partitioner.replication_depth() );
         return p;
     };
@@ -920,7 +920,7 @@ inline Plan make_plan( const Builder& builder, const Partitioner& partitioner,
 {
     Plan p( MPI_COMM_WORLD );
     p.set_empty_leaf_pairs( mode );
-    p.build( builder.cells(), partitioner.ownership(),
+    p.build( builder.cells(),
              partitioner.cell_owner_map(), partitioner.replication_depth() );
     return p;
 }
@@ -1217,7 +1217,7 @@ void testLiveSetRebuildMatchesFresh()
         EXPECT_GT( global, 0 ) << "no cross-rank traffic to compare";
     }
 
-    rebuilt.build( builder.cells(), partitioner.ownership(),
+    rebuilt.build( builder.cells(),
                    partitioner.cell_owner_map(),
                    partitioner.replication_depth() );
     EXPECT_EQ( fresh.live_cells(), rebuilt.live_cells() );

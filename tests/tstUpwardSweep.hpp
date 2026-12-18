@@ -196,7 +196,7 @@ void testRootMultipoleMatchesDirectP2M( int num_particles_per_rank, int ncrit,
     // Phase 3: Build communication plan
     CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
         MPI_COMM_WORLD );
-    comm_plan.build( builder.cells(), partitioner.ownership(),
+    comm_plan.build( builder.cells(),
                      partitioner.cell_owner_map(), replication_depth );
 
     // Phase 4: Setup and execute upward sweep
@@ -319,7 +319,7 @@ void testMultipolesNonzeroAfterSweep( int num_particles_per_rank, int ncrit,
 
     CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
         MPI_COMM_WORLD );
-    comm_plan.build( builder.cells(), partitioner.ownership(),
+    comm_plan.build( builder.cells(),
                      partitioner.cell_owner_map(), replication_depth );
 
     UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> sweep( MPI_COMM_WORLD );
@@ -395,7 +395,7 @@ void testIdempotentExecution( int num_particles_per_rank, int ncrit,
 
     CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
         MPI_COMM_WORLD );
-    comm_plan.build( builder.cells(), partitioner.ownership(),
+    comm_plan.build( builder.cells(),
                      partitioner.cell_owner_map(), replication_depth );
 
     UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> sweep( MPI_COMM_WORLD );
@@ -522,7 +522,7 @@ void testZeroChargesGiveZeroMultipoles( int num_particles_per_rank, int ncrit,
 
     CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
         MPI_COMM_WORLD );
-    comm_plan.build( builder.cells(), partitioner.ownership(),
+    comm_plan.build( builder.cells(),
                      partitioner.cell_owner_map(), replication_depth );
 
     UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> sweep( MPI_COMM_WORLD );
@@ -612,7 +612,7 @@ void testRootMultipoleMatchesDirectP2MMultiRank( int num_particles_per_rank,
     // Phase 3: Build communication plan
     CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
         MPI_COMM_WORLD );
-    comm_plan.build( builder.cells(), partitioner.ownership(),
+    comm_plan.build( builder.cells(),
                      partitioner.cell_owner_map(), replication_depth );
 
     // Phase 4: Setup and execute upward sweep

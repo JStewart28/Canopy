@@ -363,7 +363,7 @@ class TreeBuilder
         if ( _max_depth > 19 )
         {
             throw std::runtime_error(
-                "Canopy::TreeBuilder only supports depths up to 20!" );
+                "Canopy::TreeBuilder only supports depths up to 19!" );
         }
 
         // 0 would force every leaf to one depth: almost surely a typo.

@@ -162,7 +162,6 @@ class CommunicationPlan
     // replication_depth: internal cells with depth <= this are listed in the
     // vertical plans' shared_cells.
     void build( const std::vector<CellInfo>& cells,
-                const std::vector<CellOwnership>& ownership,
                 const std::unordered_map<MortonKey, int>& cell_owner_map,
                 int replication_depth );
 
@@ -961,7 +960,6 @@ void CommunicationPlan<MemorySpace, ExecutionSpace>::finalize_p2p_plan(
 template <class MemorySpace, class ExecutionSpace>
 void CommunicationPlan<MemorySpace, ExecutionSpace>::build(
     const std::vector<CellInfo>& cells,
-    const std::vector<CellOwnership>& ownership,
     const std::unordered_map<MortonKey, int>& cell_owner_map,
     int replication_depth )
 {

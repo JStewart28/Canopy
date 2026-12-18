@@ -867,7 +867,7 @@ class Solver
 
             {
                 CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_COMM_PLAN_BUILD );
-                _comm_plan.build( _builder.cells(), _partitioner.ownership(),
+                _comm_plan.build( _builder.cells(),
                                   _partitioner.cell_owner_map(),
                                   _replication_depth );
             }
@@ -905,7 +905,7 @@ class Solver
               _builder, particles ); }
 
         { CANOPY_SCOPED_TIMER( Canopy::Profiling::TIMER_COMM_PLAN_BUILD );
-          _comm_plan.build( _builder.cells(), _partitioner.ownership(),
+          _comm_plan.build( _builder.cells(),
                             _partitioner.cell_owner_map(), _replication_depth ); }
         _downward.invalidate_interaction_list();
 

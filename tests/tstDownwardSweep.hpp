@@ -161,7 +161,7 @@ void testZeroChargesGiveZeroLocalsAndPotential( int num_particles_per_rank,
 
     CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
         MPI_COMM_WORLD, get_test_mac_theta() );
-    comm_plan.build( builder.cells(), partitioner.ownership(),
+    comm_plan.build( builder.cells(),
                      partitioner.cell_owner_map(), replication_depth );
 
     UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> upward( MPI_COMM_WORLD );
@@ -253,7 +253,7 @@ void testLocalsAndPotentialNonzeroAfterExecute( int num_particles_per_rank,
 
     CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
         MPI_COMM_WORLD, get_test_mac_theta() );
-    comm_plan.build( builder.cells(), partitioner.ownership(),
+    comm_plan.build( builder.cells(),
                      partitioner.cell_owner_map(), replication_depth );
 
     UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> upward( MPI_COMM_WORLD );
@@ -354,7 +354,7 @@ void testIdempotentExecution( int num_particles_per_rank, int ncrit,
 
     CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
         MPI_COMM_WORLD, get_test_mac_theta() );
-    comm_plan.build( builder.cells(), partitioner.ownership(),
+    comm_plan.build( builder.cells(),
                      partitioner.cell_owner_map(), replication_depth );
 
     UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> upward( MPI_COMM_WORLD );
@@ -495,7 +495,7 @@ void testL2PApproximatesDirectSumSingleRank( int num_sources, int num_targets,
 
     CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
         MPI_COMM_WORLD, get_test_mac_theta() );
-    comm_plan.build( builder.cells(), partitioner.ownership(),
+    comm_plan.build( builder.cells(),
                      partitioner.cell_owner_map(), replication_depth );
 
     UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> upward( MPI_COMM_WORLD );
@@ -664,7 +664,7 @@ void testL2PApproximatesDirectSumMultiRank( int num_sources, int num_targets,
 
     CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
         MPI_COMM_WORLD, get_test_mac_theta() );
-    comm_plan.build( builder.cells(), partitioner.ownership(),
+    comm_plan.build( builder.cells(),
                      partitioner.cell_owner_map(), replication_depth );
 
     UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> upward( MPI_COMM_WORLD );
@@ -841,7 +841,7 @@ void testM2LListInvariants( int num_particles, int ncrit, int max_depth,
 
     CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
         MPI_COMM_WORLD, get_test_mac_theta() );
-    comm_plan.build( builder.cells(), partitioner.ownership(),
+    comm_plan.build( builder.cells(),
                      partitioner.cell_owner_map(), replication_depth );
 
     const auto& ilists = comm_plan.m2l_interaction_lists();
@@ -1016,7 +1016,7 @@ void testL2PApproximatesDirectSumAdaptive( int num_dense_sources,
 
     CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
         MPI_COMM_WORLD, get_test_mac_theta() );
-    comm_plan.build( builder.cells(), partitioner.ownership(),
+    comm_plan.build( builder.cells(),
                      partitioner.cell_owner_map(), replication_depth );
 
     UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> upward( MPI_COMM_WORLD );
@@ -1227,7 +1227,7 @@ struct CachingFixture
         positions = Cabana::slice<Position>( particles );
         builder.build( positions, num_local );
 
-        comm_plan.build( builder.cells(), partitioner.ownership(),
+        comm_plan.build( builder.cells(),
                          partitioner.cell_owner_map(), replication_depth );
 
         if ( softening > 0.0 )
@@ -1483,7 +1483,7 @@ void testOccupancyCompaction()
     const int num_local = partitioner.num_local_particles();
     positions = Cabana::slice<Position>( particles );
     builder.build( positions, num_local );
-    comm_plan.build( builder.cells(), partitioner.ownership(),
+    comm_plan.build( builder.cells(),
                      partitioner.cell_owner_map(), replication_depth );
     upward.setup( builder.cells(), partitioner.cell_owner_map(),
                   builder.particle_keys(), num_local );
@@ -2095,7 +2095,7 @@ void testEmissionsOnlyListMatches( double softening, const char* basis )
     CommunicationPlan<TEST_MS, TEST_ES> lean_plan( MPI_COMM_WORLD,
                                                    get_test_mac_theta() );
     lean_plan.set_m2l_list_storage( M2LListStorage::EmissionsOnly );
-    lean_plan.build( fix.builder.cells(), fix.partitioner.ownership(),
+    lean_plan.build( fix.builder.cells(),
                      fix.partitioner.cell_owner_map(), fix.replication_depth );
     ASSERT_EQ( lean_plan.built_m2l_list_storage(),
                M2LListStorage::EmissionsOnly );
@@ -2446,7 +2446,7 @@ struct TwoScaleFixture
         positions = Cabana::slice<Position>( particles );
         tree.build( positions, num_local );
 
-        comm_plan.build( tree.cells(), partitioner.ownership(),
+        comm_plan.build( tree.cells(),
                          partitioner.cell_owner_map(), replication_depth );
 
         // As Solver::_push_root_half_width: a key_needs_level basis builds

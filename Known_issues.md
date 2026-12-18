@@ -115,13 +115,3 @@ rc 139 after `### CANOPY_SCALING done` and leaves one `*.core` file per rank
 in the run directory, while its 1- and 4-rank configs exit cleanly. The
 suite's baseline job f3pyUehLtCaK (commit `5c0363b`) shows it, so it predates
 the opt-ilist-build work (`tasks/opt-ilist-build-progress-log.md`, T1).
-
-## `CANOPY_SCOPED_TIMER*` macros give every timer the same variable name
-
-`src/Canopy_Profiling.hpp` names each timer `_canopy_timer_##__LINE__` (and the
-`_d_` / `_v_` variants). `##` suppresses expansion of `__LINE__`, so every use
-declares a variable literally named `_canopy_timer___LINE__`. Two timer macros
-of one kind in the same scope therefore fail to compile with a redeclaration;
-every current use sits in its own block, so nothing breaks today. Fix with a
-two-level concatenation helper. Found by reading during the comment pass of
-`plans/sloc-src-simplify.md`; predates that work.

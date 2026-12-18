@@ -518,9 +518,12 @@ inline void print_timing_table( MPI_Comm comm, const char* section_name,
 #endif // CANOPY_ENABLE_PROFILING
 
 // Macros are defined in both modes so instrumentation always compiles.
+// Two-level concatenation so __LINE__ expands before pasting.
+#define CANOPY_PP_CAT_IMPL( a, b ) a##b
+#define CANOPY_PP_CAT( a, b ) CANOPY_PP_CAT_IMPL( a, b )
 #ifdef CANOPY_ENABLE_PROFILING
 #  define CANOPY_SCOPED_TIMER( key ) \
-       ::Canopy::Profiling::ScopedTimer _canopy_timer_##__LINE__( (key) )
+       ::Canopy::Profiling::ScopedTimer CANOPY_PP_CAT( _canopy_timer_, __LINE__ )( (key) )
 #  define CANOPY_RESET_TIMERS() \
        ::Canopy::Profiling::reset_timers()
 #  define CANOPY_WTIME() MPI_Wtime()
@@ -565,13 +568,13 @@ inline void print_timing_table( MPI_Comm comm, const char* section_name,
 // Level-2 and level-3 timers compile to no-ops below their level.
 #  if CANOPY_PROFILING_LEVEL >= 2
 #    define CANOPY_SCOPED_TIMER_DETAILED( key ) \
-         ::Canopy::Profiling::ScopedTimer _canopy_timer_d_##__LINE__( (key) )
+         ::Canopy::Profiling::ScopedTimer CANOPY_PP_CAT( _canopy_timer_d_, __LINE__ )( (key) )
 #  else
 #    define CANOPY_SCOPED_TIMER_DETAILED( key ) do {} while ( 0 )
 #  endif
 #  if CANOPY_PROFILING_LEVEL >= 3
 #    define CANOPY_SCOPED_TIMER_VERBOSE( key ) \
-         ::Canopy::Profiling::ScopedTimer _canopy_timer_v_##__LINE__( (key) )
+         ::Canopy::Profiling::ScopedTimer CANOPY_PP_CAT( _canopy_timer_v_, __LINE__ )( (key) )
 #  else
 #    define CANOPY_SCOPED_TIMER_VERBOSE( key ) do {} while ( 0 )
 #  endif
