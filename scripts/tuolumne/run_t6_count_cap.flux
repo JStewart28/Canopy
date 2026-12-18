@@ -18,7 +18,7 @@
 #   * m2lOpCountCapBounds shows 0 columns at a cap of 0, the byte budget
 #     still flooring the cap, and a negative cap RAISING rather than
 #     clamping;
-#   * m2lKeyDemandDefault shows the effective cap still 32768;
+#   * opTableByteBudget's default-budget arm shows the effective cap still 32768;
 #   * the two T1 demand cases' realized output (realized, fallback,
 #     realized_keys, cells_at_depth) is unchanged against T1's job
 #     f3bPfi66qz4X, which is the before-image for the byte-identity half of

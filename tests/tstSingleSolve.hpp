@@ -18,6 +18,8 @@
 #include "Canopy_TreePartitioner.hpp"
 #include "Canopy_UpwardSweep.hpp"
 
+#include "CanopyTest_Common.hpp"
+
 #include <Cabana_Core.hpp>
 #include <Kokkos_Core.hpp>
 
@@ -26,7 +28,6 @@
 #include <mpi.h>
 
 #include <cmath>
-#include <random>
 #include <vector>
 
 namespace Test
@@ -86,36 +87,19 @@ void testFullSolve( bool compute_gradient, int num_particles_per_rank,
     using Kernel = LaplaceKernel<double, P_ORDER, NComps>;
     using DataTypes = Cabana::MemberTypes<double[3], double[NComps]>;
     using AoSoA_t = Cabana::AoSoA<DataTypes, TEST_MEMSPACE>;
-    using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
     using UpSweep = UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel>;
     using DwnSweep = DownwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel>;
 
-    int rank, nprocs;
+    int rank;
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
 
     // -----------------------------------------------------------------------
     // Generate random particles
     // -----------------------------------------------------------------------
-    AoSoA_ht particles_h( "particles_h", num_particles_per_rank );
-    {
-        auto hp = Cabana::slice<Position>( particles_h );
-        auto hq = Cabana::slice<Charge>( particles_h );
-
-        std::mt19937 gen( 42 + rank * ( NComps + 1 ) );
-        std::uniform_real_distribution<double> pos_dist( 0.0, 1.0 );
-        std::uniform_real_distribution<double> q_dist( -1.0, 1.0 );
-        for ( int i = 0; i < num_particles_per_rank; i++ )
-        {
-            hp( i, 0 ) = pos_dist( gen );
-            hp( i, 1 ) = pos_dist( gen );
-            hp( i, 2 ) = pos_dist( gen );
-            for ( int c = 0; c < NComps; c++ )
-                hq( i, c ) = q_dist( gen );
-        }
-    }
     AoSoA_t particles( "particles", num_particles_per_rank );
-    Cabana::deep_copy( particles, particles_h );
+    CanopyTest::generate_uniform_charged<Position, Charge, NComps>(
+        particles, num_particles_per_rank, 42 + rank * ( NComps + 1 ), -1.0,
+        1.0 );
 
     // -----------------------------------------------------------------------
     // Pipeline setup
@@ -190,105 +174,33 @@ void testFullSolve( bool compute_gradient, int num_particles_per_rank,
 
     // -----------------------------------------------------------------------
     // Gather all particle data and results to rank 0 for comparison.
-    //
-    // Use the Canopy helper to copy Cabana slices to host Kokkos views,
-    // then pack into flat double buffers for MPI_Gatherv.
     // -----------------------------------------------------------------------
-
-    // Copy slices to host (must use Canopy helper; Kokkos::create_mirror_view
-    // does not support Cabana slice sources).
-    auto h_pos = Canopy::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                      positions, "h_pos" );
-    auto h_chg = Canopy::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                      charges, "h_chg" );
-
-    // Copy output Kokkos views to host
+    const int grad_stride = NComps * 3;
     auto h_pot =
         Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), potential );
     auto h_grad =
         Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), gradient );
-
-    // Pack into flat buffers (row-major: particle outermost)
-    const int chg_stride = NComps;
-    const int pot_stride = NComps;
-    const int grad_stride = NComps * 3;
-
-    std::vector<double> local_pos_buf( 3 * num_local );
-    std::vector<double> local_chg_buf( chg_stride * num_local );
-    std::vector<double> local_pot_buf( pot_stride * num_local );
+    std::vector<double> local_pot_buf( NComps * num_local );
     std::vector<double> local_grad_buf;
     if ( compute_gradient )
         local_grad_buf.resize( grad_stride * num_local );
-
     for ( int i = 0; i < num_local; i++ )
-    {
-        local_pos_buf[3 * i + 0] = h_pos( i, 0 );
-        local_pos_buf[3 * i + 1] = h_pos( i, 1 );
-        local_pos_buf[3 * i + 2] = h_pos( i, 2 );
         for ( int c = 0; c < NComps; c++ )
         {
-            local_chg_buf[i * NComps + c] = h_chg( i, c );
             local_pot_buf[i * NComps + c] = h_pot( i, c );
-        }
-        if ( compute_gradient )
-        {
-            for ( int c = 0; c < NComps; c++ )
+            if ( compute_gradient )
                 for ( int d = 0; d < 3; d++ )
                     local_grad_buf[i * grad_stride + c * 3 + d] =
                         h_grad( i, c, d );
         }
-    }
 
-    // Gather particle counts
-    std::vector<int> all_num_local( nprocs, 0 );
-    MPI_Gather( &num_local, 1, MPI_INT, all_num_local.data(), 1, MPI_INT, 0,
-                MPI_COMM_WORLD );
-
-    // Build displacements and receive buffers on rank 0
-    int total_particles = 0;
-    std::vector<int> pos_counts( nprocs, 0 ), pos_displs( nprocs, 0 );
-    std::vector<int> chg_counts( nprocs, 0 ), chg_displs( nprocs, 0 );
-    std::vector<int> pot_counts( nprocs, 0 ), pot_displs( nprocs, 0 );
-    std::vector<int> grad_counts( nprocs, 0 ), grad_displs( nprocs, 0 );
-    std::vector<double> gathered_pos, gathered_chg, gathered_pot, gathered_grad;
-
-    if ( rank == 0 )
-    {
-        for ( int r = 0; r < nprocs; r++ )
-        {
-            pos_counts[r] = 3 * all_num_local[r];
-            chg_counts[r] = chg_stride * all_num_local[r];
-            pot_counts[r] = pot_stride * all_num_local[r];
-            grad_counts[r] = grad_stride * all_num_local[r];
-            total_particles += all_num_local[r];
-        }
-        for ( int r = 1; r < nprocs; r++ )
-        {
-            pos_displs[r] = pos_displs[r - 1] + pos_counts[r - 1];
-            chg_displs[r] = chg_displs[r - 1] + chg_counts[r - 1];
-            pot_displs[r] = pot_displs[r - 1] + pot_counts[r - 1];
-            grad_displs[r] = grad_displs[r - 1] + grad_counts[r - 1];
-        }
-        gathered_pos.resize( 3 * total_particles );
-        gathered_chg.resize( chg_stride * total_particles );
-        gathered_pot.resize( pot_stride * total_particles );
-        if ( compute_gradient )
-            gathered_grad.resize( grad_stride * total_particles );
-    }
-
-    MPI_Gatherv( local_pos_buf.data(), 3 * num_local, MPI_DOUBLE,
-                 gathered_pos.data(), pos_counts.data(), pos_displs.data(),
-                 MPI_DOUBLE, 0, MPI_COMM_WORLD );
-    MPI_Gatherv( local_chg_buf.data(), chg_stride * num_local, MPI_DOUBLE,
-                 gathered_chg.data(), chg_counts.data(), chg_displs.data(),
-                 MPI_DOUBLE, 0, MPI_COMM_WORLD );
-    MPI_Gatherv( local_pot_buf.data(), pot_stride * num_local, MPI_DOUBLE,
-                 gathered_pot.data(), pot_counts.data(), pot_displs.data(),
-                 MPI_DOUBLE, 0, MPI_COMM_WORLD );
-    if ( compute_gradient )
-        MPI_Gatherv( local_grad_buf.data(), grad_stride * num_local, MPI_DOUBLE,
-                     gathered_grad.data(), grad_counts.data(),
-                     grad_displs.data(), MPI_DOUBLE, 0, MPI_COMM_WORLD );
+    const auto gathered_pos = CanopyTest::gatherv_to_root(
+        CanopyTest::to_host_vector( positions, num_local ) );
+    const auto gathered_chg = CanopyTest::gatherv_to_root(
+        CanopyTest::to_host_vector( charges, num_local ) );
+    const auto gathered_pot = CanopyTest::gatherv_to_root( local_pot_buf );
+    const auto gathered_grad = CanopyTest::gatherv_to_root( local_grad_buf );
+    const int total_particles = static_cast<int>( gathered_pos.size() ) / 3;
 
     // -----------------------------------------------------------------------
     // On rank 0: compute brute-force N-body sum and compare.
@@ -384,10 +296,10 @@ void testFullSolve( bool compute_gradient, int num_particles_per_rank,
 // Parameters: num_particles_per_rank, ncrit, max_depth, tree_tolerance,
 //             replication_depth, fmm_tolerance.
 //
-// num_particles_per_rank is kept modest (200) so the O(N²) brute-force
+// num_particles_per_rank is kept modest (500) so the O(N²) brute-force
 // reference on rank 0 remains fast.
 //
-// fmm_tolerance of 1e-3 is a conservative bound for P_ORDER=6 with a
+// fmm_tolerance of 1e-3 is a conservative bound for P_ORDER=8 with a
 // random uniform particle distribution.
 //---------------------------------------------------------------------------//
 

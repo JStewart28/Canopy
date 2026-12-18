@@ -15,6 +15,8 @@
 #include "Canopy_TreeBuilder.hpp"
 #include "Canopy_TreePartitioner.hpp"
 
+#include "CanopyTest_Common.hpp"
+
 #include <Cabana_Core.hpp>
 #include <Kokkos_Core.hpp>
 
@@ -22,6 +24,7 @@
 
 #include <mpi.h>
 
+#include <algorithm>
 #include <cmath>
 #include <random>
 #include <vector>
@@ -41,42 +44,63 @@ enum FieldIdx
     Charge = 1
 };
 
-// Default single-component fixture. P2P now requires multi-component charge
-// slices; with NComps=1 the slice has shape (n, 1).
 static constexpr int P_ORDER = 4;
-using Kernel = LaplaceKernel<double, P_ORDER>;
 
-using DataTypes = Cabana::MemberTypes<double[3], double[1]>;
-using AoSoA_t = Cabana::AoSoA<DataTypes, TEST_MEMSPACE>;
-using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
+// Charges are double[N]; with N = 1 the charge slice has shape (n, 1).
+template <int N>
+using AoSoA_t =
+    Cabana::AoSoA<Cabana::MemberTypes<double[3], double[N]>, TEST_MEMSPACE>;
 
-// Run the standard P2P setup pipeline. After this call the AoSoA has been
-// partitioned and sorted by leaf; callers must reslice positions/charges.
-// Returns num_local (post-migration particle count on this rank).
-int run_setup( AoSoA_t& particles, int n_initial, int ncrit, int max_depth,
-               double tolerance, int replication_depth,
-               TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE>& builder,
-               TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE>& partitioner,
-               CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE>& comm_plan,
-               P2P<TEST_MEMSPACE, TEST_EXECSPACE, Kernel>& p2p )
+// The P2P setup pipeline on `particles`: build, partition and migrate,
+// rebuild on the migrated particles, sort by leaf, build the communication
+// plan and set up P2P. execute() zeroes the outputs and runs P2P.
+template <int N>
+struct Pipeline
 {
-    auto positions = Cabana::slice<Position>( particles );
-    builder.build( positions, n_initial );
+    using P2P_t = P2P<TEST_MEMSPACE, TEST_EXECSPACE,
+                      LaplaceKernel<double, P_ORDER, N>>;
 
-    partitioner.partition( builder, particles, n_initial );
-    int num_local = partitioner.num_local_particles();
+    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder;
+    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner;
+    CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan;
+    P2P_t p2p;
+    AoSoA_t<N>& particles;
+    int num_local;
+    typename P2P_t::potential_view_type potential;
+    typename P2P_t::gradient_view_type gradient;
 
-    positions = Cabana::slice<Position>( particles );
-    builder.build( positions, num_local );
+    Pipeline( AoSoA_t<N>& particles_in, int n_initial, int ncrit,
+              int max_depth, double tolerance, int replication_depth )
+        : builder( MPI_COMM_WORLD, ncrit, max_depth,
+                   std::array<double, 6>{ tolerance, tolerance, tolerance,
+                                          tolerance, tolerance, tolerance },
+                   tolerance )
+        , partitioner( MPI_COMM_WORLD, replication_depth )
+        , comm_plan( MPI_COMM_WORLD )
+        , p2p( MPI_COMM_WORLD )
+        , particles( particles_in )
+    {
+        builder.build( Cabana::slice<Position>( particles ), n_initial );
+        partitioner.partition( builder, particles, n_initial );
+        num_local = partitioner.num_local_particles();
+        builder.build( Cabana::slice<Position>( particles ), num_local );
+        partitioner.sort_particles_by_leaf( builder, particles );
+        comm_plan.build( builder.cells(), partitioner.cell_owner_map(),
+                         replication_depth );
+        p2p.setup( builder, partitioner, comm_plan );
+        potential = typename P2P_t::potential_view_type( "pot", num_local );
+        gradient = typename P2P_t::gradient_view_type( "grad", num_local );
+    }
 
-    partitioner.sort_particles_by_leaf( builder, particles );
-
-    comm_plan.build( builder.cells(),
-                     partitioner.cell_owner_map(), replication_depth );
-
-    p2p.setup( builder, partitioner, comm_plan );
-    return num_local;
-}
+    void execute( bool compute_gradient )
+    {
+        Kokkos::deep_copy( potential, 0.0 );
+        Kokkos::deep_copy( gradient, 0.0 );
+        p2p.execute( Cabana::slice<Position>( particles ),
+                     Cabana::slice<Charge>( particles ), potential, gradient,
+                     compute_gradient );
+    }
+};
 
 } // namespace P2PTest
 
@@ -94,53 +118,28 @@ void testP2PZeroChargesGiveZeroPotential( int num_particles_per_rank, int ncrit,
     int rank;
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
 
-    AoSoA_ht particles_h( "particles_h", num_particles_per_rank );
-    {
-        auto hp = Cabana::slice<Position>( particles_h );
-        auto hq = Cabana::slice<Charge>( particles_h );
+    std::mt19937 gen( 42 + rank );
+    std::uniform_real_distribution<double> pos_dist( 0.0, 1.0 );
+    AoSoA_t<1> particles( "particles", num_particles_per_rank );
+    CanopyTest::fill_particles( particles, num_particles_per_rank,
+                                [&]( auto& h, int i )
+                                {
+                                    auto hp = Cabana::slice<Position>( h );
+                                    for ( int d = 0; d < 3; ++d )
+                                        hp( i, d ) = pos_dist( gen );
+                                    Cabana::slice<Charge>( h )( i, 0 ) = 0.0;
+                                } );
 
-        std::mt19937 gen( 42 + rank );
-        std::uniform_real_distribution<double> pos_dist( 0.0, 1.0 );
-        for ( int i = 0; i < num_particles_per_rank; i++ )
-        {
-            hp( i, 0 ) = pos_dist( gen );
-            hp( i, 1 ) = pos_dist( gen );
-            hp( i, 2 ) = pos_dist( gen );
-            hq( i, 0 ) = 0.0;
-        }
-    }
+    Pipeline<1> pipe( particles, num_particles_per_rank, ncrit, max_depth,
+                      tolerance, replication_depth );
+    pipe.execute( true );
 
-    AoSoA_t particles( "particles", num_particles_per_rank );
-    Cabana::deep_copy( particles, particles_h );
+    auto h_pot = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                      pipe.potential );
+    auto h_grad = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                       pipe.gradient );
 
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
-        MPI_COMM_WORLD, ncrit, max_depth, std::array<double, 6>{tolerance, tolerance, tolerance, tolerance, tolerance, tolerance}, tolerance );
-    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
-        MPI_COMM_WORLD, replication_depth );
-    CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
-        MPI_COMM_WORLD );
-    P2P<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> p2p( MPI_COMM_WORLD );
-
-    int num_local = run_setup( particles, num_particles_per_rank, ncrit,
-                               max_depth, tolerance, replication_depth, builder,
-                               partitioner, comm_plan, p2p );
-
-    auto positions = Cabana::slice<Position>( particles );
-    auto charges = Cabana::slice<Charge>( particles );
-
-    Kokkos::View<double* [1], TEST_MEMSPACE> potential( "pot", num_local );
-    Kokkos::View<double* [1][3], TEST_MEMSPACE> gradient( "grad", num_local );
-    Kokkos::deep_copy( potential, 0.0 );
-    Kokkos::deep_copy( gradient, 0.0 );
-
-    p2p.execute( positions, charges, potential, gradient, true );
-
-    auto h_pot =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), potential );
-    auto h_grad =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), gradient );
-
-    for ( int i = 0; i < num_local; i++ )
+    for ( int i = 0; i < pipe.num_local; i++ )
     {
         EXPECT_EQ( h_pot( i, 0 ), 0.0 ) << "Non-zero potential at particle "
                                         << i << " with all-zero charges";
@@ -168,53 +167,19 @@ void testP2PPotentialNonzeroAfterExecution( int num_particles_per_rank,
     int rank;
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
 
-    AoSoA_ht particles_h( "particles_h", num_particles_per_rank );
-    {
-        auto hp = Cabana::slice<Position>( particles_h );
-        auto hq = Cabana::slice<Charge>( particles_h );
+    AoSoA_t<1> particles( "particles", num_particles_per_rank );
+    CanopyTest::generate_uniform_charged<Position, Charge, 1>(
+        particles, num_particles_per_rank, 7 + rank, 0.1, 1.0 );
 
-        std::mt19937 gen( 7 + rank );
-        std::uniform_real_distribution<double> pos_dist( 0.0, 1.0 );
-        std::uniform_real_distribution<double> q_dist( 0.1, 1.0 );
-        for ( int i = 0; i < num_particles_per_rank; i++ )
-        {
-            hp( i, 0 ) = pos_dist( gen );
-            hp( i, 1 ) = pos_dist( gen );
-            hp( i, 2 ) = pos_dist( gen );
-            hq( i, 0 ) = q_dist( gen );
-        }
-    }
+    Pipeline<1> pipe( particles, num_particles_per_rank, ncrit, max_depth,
+                      tolerance, replication_depth );
+    pipe.execute( false );
 
-    AoSoA_t particles( "particles", num_particles_per_rank );
-    Cabana::deep_copy( particles, particles_h );
-
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
-        MPI_COMM_WORLD, ncrit, max_depth, std::array<double, 6>{tolerance, tolerance, tolerance, tolerance, tolerance, tolerance}, tolerance );
-    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
-        MPI_COMM_WORLD, replication_depth );
-    CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
-        MPI_COMM_WORLD );
-    P2P<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> p2p( MPI_COMM_WORLD );
-
-    int num_local = run_setup( particles, num_particles_per_rank, ncrit,
-                               max_depth, tolerance, replication_depth, builder,
-                               partitioner, comm_plan, p2p );
-
-    auto positions = Cabana::slice<Position>( particles );
-    auto charges = Cabana::slice<Charge>( particles );
-
-    Kokkos::View<double* [1], TEST_MEMSPACE> potential( "pot", num_local );
-    Kokkos::deep_copy( potential, 0.0 );
-    Kokkos::View<double* [1][3], TEST_MEMSPACE> gradient( "grad", num_local );
-    Kokkos::deep_copy( gradient, 0.0 );
-
-    p2p.execute( positions, charges, potential, gradient, false );
-
-    auto h_pot =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), potential );
+    auto h_pot = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                      pipe.potential );
 
     double max_abs = 0.0;
-    for ( int i = 0; i < num_local; i++ )
+    for ( int i = 0; i < pipe.num_local; i++ )
         if ( std::abs( h_pot( i, 0 ) ) > max_abs )
             max_abs = std::abs( h_pot( i, 0 ) );
 
@@ -240,61 +205,31 @@ void testP2PIdempotentExecution( int num_particles_per_rank, int ncrit,
     int rank;
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
 
-    AoSoA_ht particles_h( "particles_h", num_particles_per_rank );
-    {
-        auto hp = Cabana::slice<Position>( particles_h );
-        auto hq = Cabana::slice<Charge>( particles_h );
+    AoSoA_t<1> particles( "particles", num_particles_per_rank );
+    CanopyTest::generate_uniform_charged<Position, Charge, 1>(
+        particles, num_particles_per_rank, 13 + rank, -1.0, 1.0 );
 
-        std::mt19937 gen( 13 + rank );
-        std::uniform_real_distribution<double> pos_dist( 0.0, 1.0 );
-        std::uniform_real_distribution<double> q_dist( -1.0, 1.0 );
-        for ( int i = 0; i < num_particles_per_rank; i++ )
-        {
-            hp( i, 0 ) = pos_dist( gen );
-            hp( i, 1 ) = pos_dist( gen );
-            hp( i, 2 ) = pos_dist( gen );
-            hq( i, 0 ) = q_dist( gen );
-        }
-    }
+    Pipeline<1> pipe( particles, num_particles_per_rank, ncrit, max_depth,
+                      tolerance, replication_depth );
 
-    AoSoA_t particles( "particles", num_particles_per_rank );
-    Cabana::deep_copy( particles, particles_h );
-
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
-        MPI_COMM_WORLD, ncrit, max_depth, std::array<double, 6>{tolerance, tolerance, tolerance, tolerance, tolerance, tolerance}, tolerance );
-    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
-        MPI_COMM_WORLD, replication_depth );
-    CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
-        MPI_COMM_WORLD );
-    P2P<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> p2p( MPI_COMM_WORLD );
-
-    int num_local = run_setup( particles, num_particles_per_rank, ncrit,
-                               max_depth, tolerance, replication_depth, builder,
-                               partitioner, comm_plan, p2p );
-
-    auto positions = Cabana::slice<Position>( particles );
-    auto charges = Cabana::slice<Charge>( particles );
-
-    Kokkos::View<double* [1], TEST_MEMSPACE> potential( "pot", num_local );
-    Kokkos::View<double* [1][3], TEST_MEMSPACE> gradient( "grad", num_local );
-
-    Kokkos::deep_copy( potential, 0.0 );
-    Kokkos::deep_copy( gradient, 0.0 );
-    p2p.execute( positions, charges, potential, gradient, true );
+    // create_mirror always allocates; create_mirror_view would alias the
+    // outputs on a host memory space, and the comparison would be against
+    // itself.
+    pipe.execute( true );
     auto h_pot_first =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), potential );
+        Kokkos::create_mirror( Kokkos::HostSpace(), pipe.potential );
     auto h_grad_first =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), gradient );
+        Kokkos::create_mirror( Kokkos::HostSpace(), pipe.gradient );
+    Kokkos::deep_copy( h_pot_first, pipe.potential );
+    Kokkos::deep_copy( h_grad_first, pipe.gradient );
 
-    Kokkos::deep_copy( potential, 0.0 );
-    Kokkos::deep_copy( gradient, 0.0 );
-    p2p.execute( positions, charges, potential, gradient, true );
-    auto h_pot_second =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), potential );
-    auto h_grad_second =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), gradient );
+    pipe.execute( true );
+    auto h_pot_second = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace(), pipe.potential );
+    auto h_grad_second = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace(), pipe.gradient );
 
-    for ( int i = 0; i < num_local; i++ )
+    for ( int i = 0; i < pipe.num_local; i++ )
     {
         EXPECT_EQ( h_pot_first( i, 0 ), h_pot_second( i, 0 ) )
             << "Potential mismatch at particle " << i
@@ -308,118 +243,13 @@ void testP2PIdempotentExecution( int num_particles_per_rank, int ncrit,
 
 //---------------------------------------------------------------------------//
 /**
- * Verify that P2P potentials match a brute-force O(N²) direct sum when all
- * particles reside in a single leaf cell.
- */
-void testP2PDirectSumSingleLeaf( int num_particles, int ncrit, int max_depth,
-                                 double tolerance, int replication_depth )
-{
-    using namespace P2PTest;
-
-    int rank, nprocs;
-    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
-
-    if ( nprocs != 1 )
-        return;
-
-    AoSoA_ht particles_h( "particles_h", num_particles );
-    {
-        auto hp = Cabana::slice<Position>( particles_h );
-        auto hq = Cabana::slice<Charge>( particles_h );
-
-        std::mt19937 gen( 55 );
-        std::uniform_real_distribution<double> pos_dist( 0.45, 0.55 );
-        std::uniform_real_distribution<double> q_dist( -1.0, 1.0 );
-        for ( int i = 0; i < num_particles; i++ )
-        {
-            hp( i, 0 ) = pos_dist( gen );
-            hp( i, 1 ) = pos_dist( gen );
-            hp( i, 2 ) = pos_dist( gen );
-            hq( i, 0 ) = q_dist( gen );
-        }
-    }
-
-    AoSoA_t particles( "particles", num_particles );
-    Cabana::deep_copy( particles, particles_h );
-
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
-        MPI_COMM_WORLD, ncrit, max_depth, std::array<double, 6>{tolerance, tolerance, tolerance, tolerance, tolerance, tolerance}, tolerance );
-    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
-        MPI_COMM_WORLD, replication_depth );
-    CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
-        MPI_COMM_WORLD );
-    P2P<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> p2p( MPI_COMM_WORLD );
-
-    int num_local =
-        run_setup( particles, num_particles, ncrit, max_depth, tolerance,
-                   replication_depth, builder, partitioner, comm_plan, p2p );
-
-    auto positions = Cabana::slice<Position>( particles );
-    auto charges = Cabana::slice<Charge>( particles );
-
-    Kokkos::View<double* [1], TEST_MEMSPACE> potential( "pot", num_local );
-    Kokkos::View<double* [1][3], TEST_MEMSPACE> gradient( "grad", num_local );
-    Kokkos::deep_copy( potential, 0.0 );
-    Kokkos::deep_copy( gradient, 0.0 );
-
-    p2p.execute( positions, charges, potential, gradient, false );
-
-    auto h_pot =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), potential );
-
-    Kokkos::View<double* [3], TEST_MEMSPACE> d_pos( "d_pos", num_local );
-    Kokkos::View<double*, TEST_MEMSPACE> d_chg( "d_chg", num_local );
-    Kokkos::parallel_for(
-        "CopySlices", Kokkos::RangePolicy<TEST_EXECSPACE>( 0, num_local ),
-        KOKKOS_LAMBDA( int i ) {
-            d_pos( i, 0 ) = positions( i, 0 );
-            d_pos( i, 1 ) = positions( i, 1 );
-            d_pos( i, 2 ) = positions( i, 2 );
-            d_chg( i ) = charges( i, 0 );
-        } );
-    Kokkos::fence();
-
-    auto h_pos =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), d_pos );
-    auto h_chg =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), d_chg );
-
-    double max_err = 0.0;
-    for ( int i = 0; i < num_local; i++ )
-    {
-        double phi_ref = 0.0;
-        for ( int j = 0; j < num_local; j++ )
-        {
-            if ( j == i )
-                continue;
-            const double dx = h_pos( i, 0 ) - h_pos( j, 0 );
-            const double dy = h_pos( i, 1 ) - h_pos( j, 1 );
-            const double dz = h_pos( i, 2 ) - h_pos( j, 2 );
-            const double r = std::sqrt( dx * dx + dy * dy + dz * dz );
-            phi_ref += h_chg( j ) / r;
-        }
-        const double err = std::abs( h_pot( i, 0 ) - phi_ref );
-        if ( err > max_err )
-            max_err = err;
-    }
-
-    EXPECT_LT( max_err, 1.0e-12 )
-        << "P2P potential deviates from brute-force direct sum; "
-           "max absolute error = "
-        << max_err;
-}
-
-//---------------------------------------------------------------------------//
-/**
  * Verify exact potential and gradient values for a two-particle system.
  */
 void testP2PTwoParticleExact()
 {
     using namespace P2PTest;
 
-    int rank, nprocs;
-    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    int nprocs;
     MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
 
     if ( nprocs != 1 )
@@ -429,71 +259,39 @@ void testP2PTwoParticleExact()
     const double q0 = 2.0;
     const double q1 = -0.5;
 
-    AoSoA_ht particles_h( "particles_h", 2 );
-    {
-        auto hp = Cabana::slice<Position>( particles_h );
-        auto hq = Cabana::slice<Charge>( particles_h );
-        hp( 0, 0 ) = 0.0;
-        hp( 0, 1 ) = 0.0;
-        hp( 0, 2 ) = 0.0;
-        hp( 1, 0 ) = d;
-        hp( 1, 1 ) = 0.0;
-        hp( 1, 2 ) = 0.0;
-        hq( 0, 0 ) = q0;
-        hq( 1, 0 ) = q1;
-    }
+    AoSoA_t<1> particles( "particles", 2 );
+    CanopyTest::fill_particles( particles, 2,
+                                [&]( auto& h, int i )
+                                {
+                                    auto hp = Cabana::slice<Position>( h );
+                                    hp( i, 0 ) = i == 0 ? 0.0 : d;
+                                    hp( i, 1 ) = 0.0;
+                                    hp( i, 2 ) = 0.0;
+                                    Cabana::slice<Charge>( h )( i, 0 ) =
+                                        i == 0 ? q0 : q1;
+                                } );
 
-    AoSoA_t particles( "particles", 2 );
-    Cabana::deep_copy( particles, particles_h );
+    Pipeline<1> pipe( particles, 2, 100, 6, 0.1, 2 );
 
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder( MPI_COMM_WORLD, 100, 6,
-                                                        std::array<double, 6>{0.1, 0.1, 0.1, 0.1, 0.1, 0.1}, 0.1 );
-    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner( MPI_COMM_WORLD,
-                                                                2 );
-    CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
-        MPI_COMM_WORLD );
-    P2P<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> p2p( MPI_COMM_WORLD );
+    ASSERT_EQ( pipe.num_local, 2 )
+        << "Expected 2 local particles on single rank";
 
-    int num_local = run_setup( particles, 2, 100, 6, 0.1, 2, builder,
-                               partitioner, comm_plan, p2p );
+    pipe.execute( true );
 
-    ASSERT_EQ( num_local, 2 ) << "Expected 2 local particles on single rank";
-
-    auto positions = Cabana::slice<Position>( particles );
-    auto charges = Cabana::slice<Charge>( particles );
-
-    Kokkos::View<double* [1], TEST_MEMSPACE> potential( "pot", 2 );
-    Kokkos::View<double* [1][3], TEST_MEMSPACE> gradient( "grad", 2 );
-    Kokkos::deep_copy( potential, 0.0 );
-    Kokkos::deep_copy( gradient, 0.0 );
-
-    p2p.execute( positions, charges, potential, gradient, true );
-
-    auto h_pot =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), potential );
-    auto h_grad =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), gradient );
+    auto h_pot = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                      pipe.potential );
+    auto h_grad = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                       pipe.gradient );
 
     int idx0 = -1, idx1 = -1;
+    const auto hp =
+        CanopyTest::to_host_vector( Cabana::slice<Position>( particles ), 2 );
+    for ( int i = 0; i < 2; i++ )
     {
-        Kokkos::View<double* [3], TEST_MEMSPACE> d_pos( "d_pos", 2 );
-        Kokkos::parallel_for(
-            "CopyPos", Kokkos::RangePolicy<TEST_EXECSPACE>( 0, 2 ),
-            KOKKOS_LAMBDA( int i ) {
-                d_pos( i, 0 ) = positions( i, 0 );
-                d_pos( i, 1 ) = positions( i, 1 );
-                d_pos( i, 2 ) = positions( i, 2 );
-            } );
-        Kokkos::fence();
-        auto hp =
-            Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), d_pos );
-        for ( int i = 0; i < 2; i++ )
-        {
-            if ( hp( i, 0 ) < d * 0.5 )
-                idx0 = i;
-            else
-                idx1 = i;
-        }
+        if ( hp[3 * i] < d * 0.5 )
+            idx0 = i;
+        else
+            idx1 = i;
     }
 
     ASSERT_GE( idx0, 0 ) << "Could not locate particle 0 by position";
@@ -526,237 +324,60 @@ void testP2PTwoParticleExact()
 
 //---------------------------------------------------------------------------//
 /**
- * Verify that the gradient is consistent with the potential via a finite-
- * difference check for a random particle distribution on a single rank.
- */
-void testP2PGradientSignConsistency( int num_particles, int ncrit,
-                                     int max_depth, double tolerance,
-                                     int replication_depth )
-{
-    using namespace P2PTest;
-
-    int rank, nprocs;
-    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
-
-    if ( nprocs != 1 )
-        return;
-
-    AoSoA_ht particles_h( "particles_h", num_particles );
-    {
-        auto hp = Cabana::slice<Position>( particles_h );
-        auto hq = Cabana::slice<Charge>( particles_h );
-
-        std::mt19937 gen( 33 );
-        std::uniform_real_distribution<double> pos_dist( 0.45, 0.55 );
-        std::uniform_real_distribution<double> q_dist( 0.1, 1.0 );
-        for ( int i = 0; i < num_particles; i++ )
-        {
-            hp( i, 0 ) = pos_dist( gen );
-            hp( i, 1 ) = pos_dist( gen );
-            hp( i, 2 ) = pos_dist( gen );
-            hq( i, 0 ) = q_dist( gen );
-        }
-    }
-
-    AoSoA_t particles( "particles", num_particles );
-    Cabana::deep_copy( particles, particles_h );
-
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
-        MPI_COMM_WORLD, ncrit, max_depth, std::array<double, 6>{tolerance, tolerance, tolerance, tolerance, tolerance, tolerance}, tolerance );
-    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
-        MPI_COMM_WORLD, replication_depth );
-    CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
-        MPI_COMM_WORLD );
-    P2P<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> p2p( MPI_COMM_WORLD );
-
-    int num_local =
-        run_setup( particles, num_particles, ncrit, max_depth, tolerance,
-                   replication_depth, builder, partitioner, comm_plan, p2p );
-
-    auto positions = Cabana::slice<Position>( particles );
-    auto charges = Cabana::slice<Charge>( particles );
-
-    Kokkos::View<double* [1], TEST_MEMSPACE> potential( "pot", num_local );
-    Kokkos::View<double* [1][3], TEST_MEMSPACE> gradient( "grad", num_local );
-    Kokkos::deep_copy( potential, 0.0 );
-    Kokkos::deep_copy( gradient, 0.0 );
-
-    p2p.execute( positions, charges, potential, gradient, true );
-
-    auto h_pot =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), potential );
-    auto h_grad =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), gradient );
-
-    double grad_norm_sq = 0.0;
-    for ( int i = 0; i < num_local; i++ )
-        for ( int d = 0; d < 3; d++ )
-            grad_norm_sq += h_grad( i, 0, d ) * h_grad( i, 0, d );
-
-    EXPECT_GT( grad_norm_sq, 0.0 )
-        << "Gradient is identically zero with non-zero charges";
-
-    int best = 0;
-    double best_abs = std::abs( h_pot( 0, 0 ) );
-    for ( int i = 1; i < num_local; i++ )
-        if ( std::abs( h_pot( i, 0 ) ) > best_abs )
-        {
-            best_abs = std::abs( h_pot( i, 0 ) );
-            best = i;
-        }
-
-    Kokkos::View<double* [3], TEST_MEMSPACE> d_pos( "d_pos", num_local );
-    Kokkos::View<double*, TEST_MEMSPACE> d_chg( "d_chg", num_local );
-    Kokkos::parallel_for(
-        "CopySlices", Kokkos::RangePolicy<TEST_EXECSPACE>( 0, num_local ),
-        KOKKOS_LAMBDA( int i ) {
-            d_pos( i, 0 ) = positions( i, 0 );
-            d_pos( i, 1 ) = positions( i, 1 );
-            d_pos( i, 2 ) = positions( i, 2 );
-            d_chg( i ) = charges( i, 0 );
-        } );
-    Kokkos::fence();
-    auto hp = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), d_pos );
-    auto hq = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), d_chg );
-
-    const double eps = 1.0e-6;
-    double phi_plus = 0.0;
-    double phi_minus = 0.0;
-    for ( int j = 0; j < num_local; j++ )
-    {
-        if ( j == best )
-            continue;
-        const double dy = hp( best, 1 ) - hp( j, 1 );
-        const double dz = hp( best, 2 ) - hp( j, 2 );
-        {
-            const double dx = ( hp( best, 0 ) + eps ) - hp( j, 0 );
-            phi_plus += hq( j ) / std::sqrt( dx * dx + dy * dy + dz * dz );
-        }
-        {
-            const double dx = ( hp( best, 0 ) - eps ) - hp( j, 0 );
-            phi_minus += hq( j ) / std::sqrt( dx * dx + dy * dy + dz * dz );
-        }
-    }
-    const double fd_gx = ( phi_plus - phi_minus ) / ( 2.0 * eps );
-
-    EXPECT_GT( fd_gx * h_grad( best, 0, 0 ), 0.0 )
-        << "Gradient x sign at particle " << best
-        << " inconsistent with finite-difference reference";
-}
-
-//---------------------------------------------------------------------------//
-/**
- * Verify that a single execute() call with NComps=3 produces, for each
- * component independently, the same brute-force direct sum a single-component
- * P2P would. Three independent random charge fields are placed in the same
- * cluster (single leaf), so the intra-leaf kernel handles all pairs and
- * each component must match its own reference sum.
- *
- * This is the load-bearing test that the new multi-component path:
+ * Verify that one execute() call with N charge components produces, for
+ * each component independently, the brute-force O(N^2) potential and
+ * gradient. Particles are drawn in [0.45, 0.55)^3 with charges in [-1, 1)
+ * and the tree is a single leaf (ncrit 200, max depth 1), so the intra-leaf
+ * kernel handles every pair. For N > 1 this checks that P2P
  *   - reads charges(p, c) with the correct c for each component,
  *   - writes to potential(p, c) and gradient(p, c, d) without crosstalk,
- *   - shares one halo / one kernel launch across NComps.
+ *   - shares one halo / one kernel launch across the components.
  *
  * Restricted to one MPI rank to avoid partitioning complexity in the
  * brute-force reference.
  */
-void testP2PMultiComponentDirectSum( int num_particles )
+template <int N>
+void testP2PDirectSum( int num_particles, unsigned seed )
 {
-    int rank, nprocs;
-    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    using namespace P2PTest;
+
+    int nprocs;
     MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
 
     if ( nprocs != 1 )
         return;
 
-    constexpr int N = 3;
-    using Kernel3 = LaplaceKernel<double, P2PTest::P_ORDER, N>;
-    using DataTypes3 = Cabana::MemberTypes<double[3], double[N]>;
-    using AoSoA3_t = Cabana::AoSoA<DataTypes3, TEST_MEMSPACE>;
-    using AoSoA3_ht = Cabana::AoSoA<DataTypes3, Kokkos::HostSpace>;
+    std::mt19937 gen( seed );
+    std::uniform_real_distribution<double> pos_dist( 0.45, 0.55 );
+    std::uniform_real_distribution<double> q_dist( -1.0, 1.0 );
+    AoSoA_t<N> particles( "particles", num_particles );
+    CanopyTest::fill_particles( particles, num_particles,
+                                [&]( auto& h, int i )
+                                {
+                                    auto hp = Cabana::slice<Position>( h );
+                                    auto hq = Cabana::slice<Charge>( h );
+                                    for ( int d = 0; d < 3; ++d )
+                                        hp( i, d ) = pos_dist( gen );
+                                    for ( int c = 0; c < N; c++ )
+                                        hq( i, c ) = q_dist( gen );
+                                } );
 
-    AoSoA3_ht particles_h( "particles_h", num_particles );
-    {
-        auto hp = Cabana::slice<P2PTest::Position>( particles_h );
-        auto hq = Cabana::slice<P2PTest::Charge>( particles_h );
+    Pipeline<N> pipe( particles, num_particles, 200, 1, 0.1, 1 );
+    const int num_local = pipe.num_local;
 
-        std::mt19937 gen( 91 );
-        std::uniform_real_distribution<double> pos_dist( 0.45, 0.55 );
-        std::uniform_real_distribution<double> q_dist( -1.0, 1.0 );
-        for ( int i = 0; i < num_particles; i++ )
-        {
-            hp( i, 0 ) = pos_dist( gen );
-            hp( i, 1 ) = pos_dist( gen );
-            hp( i, 2 ) = pos_dist( gen );
-            for ( int c = 0; c < N; c++ )
-                hq( i, c ) = q_dist( gen );
-        }
-    }
+    // Single execute() call covers all components.
+    pipe.execute( true );
 
-    AoSoA3_t particles( "particles", num_particles );
-    Cabana::deep_copy( particles, particles_h );
+    auto h_pot = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                      pipe.potential );
+    auto h_grad = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                       pipe.gradient );
 
-    // Single-leaf parameters: large ncrit, shallow tree.
-    const int ncrit = 200;
-    const int max_depth = 1;
-    const double tolerance = 0.1;
-    const int replication_depth = 1;
-
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
-        MPI_COMM_WORLD, ncrit, max_depth, std::array<double, 6>{tolerance, tolerance, tolerance, tolerance, tolerance, tolerance}, tolerance );
-    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
-        MPI_COMM_WORLD, replication_depth );
-    CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
-        MPI_COMM_WORLD );
-    P2P<TEST_MEMSPACE, TEST_EXECSPACE, Kernel3> p2p( MPI_COMM_WORLD );
-
-    // Run setup pipeline (same shape as run_setup but for the 3-component
-    // AoSoA).
-    auto positions = Cabana::slice<P2PTest::Position>( particles );
-    builder.build( positions, num_particles );
-    partitioner.partition( builder, particles, num_particles );
-    int num_local = partitioner.num_local_particles();
-    positions = Cabana::slice<P2PTest::Position>( particles );
-    builder.build( positions, num_local );
-    partitioner.sort_particles_by_leaf( builder, particles );
-    comm_plan.build( builder.cells(),
-                     partitioner.cell_owner_map(), replication_depth );
-    p2p.setup( builder, partitioner, comm_plan );
-
-    positions = Cabana::slice<P2PTest::Position>( particles );
-    auto charges = Cabana::slice<P2PTest::Charge>( particles );
-
-    Kokkos::View<double* [N], TEST_MEMSPACE> potential( "pot", num_local );
-    Kokkos::View<double* [N][3], TEST_MEMSPACE> gradient( "grad", num_local );
-    Kokkos::deep_copy( potential, 0.0 );
-    Kokkos::deep_copy( gradient, 0.0 );
-
-    // Single execute() call covers all NComps.
-    p2p.execute( positions, charges, potential, gradient, true );
-
-    auto h_pot =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), potential );
-    auto h_grad =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), gradient );
-
-    // Copy sorted positions and per-component charges to host for reference.
-    Kokkos::View<double* [3], TEST_MEMSPACE> d_pos( "d_pos", num_local );
-    Kokkos::View<double* [N], TEST_MEMSPACE> d_chg( "d_chg", num_local );
-    Kokkos::parallel_for(
-        "CopySlices", Kokkos::RangePolicy<TEST_EXECSPACE>( 0, num_local ),
-        KOKKOS_LAMBDA( int i ) {
-            d_pos( i, 0 ) = positions( i, 0 );
-            d_pos( i, 1 ) = positions( i, 1 );
-            d_pos( i, 2 ) = positions( i, 2 );
-            for ( int c = 0; c < N; c++ )
-                d_chg( i, c ) = charges( i, c );
-        } );
-    Kokkos::fence();
-    auto h_pos =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), d_pos );
-    auto h_chg =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), d_chg );
+    // Sorted positions and per-component charges for the reference.
+    const auto h_pos = CanopyTest::to_host_vector(
+        Cabana::slice<Position>( particles ), num_local );
+    const auto h_chg = CanopyTest::to_host_vector(
+        Cabana::slice<Charge>( particles ), num_local );
 
     double max_pot_err = 0.0;
     double max_grad_err = 0.0;
@@ -770,13 +391,13 @@ void testP2PMultiComponentDirectSum( int num_particles )
             {
                 if ( j == i )
                     continue;
-                const double dx = h_pos( i, 0 ) - h_pos( j, 0 );
-                const double dy = h_pos( i, 1 ) - h_pos( j, 1 );
-                const double dz = h_pos( i, 2 ) - h_pos( j, 2 );
+                const double dx = h_pos[3 * i + 0] - h_pos[3 * j + 0];
+                const double dy = h_pos[3 * i + 1] - h_pos[3 * j + 1];
+                const double dz = h_pos[3 * i + 2] - h_pos[3 * j + 2];
                 const double r2 = dx * dx + dy * dy + dz * dz;
                 const double inv_r = 1.0 / std::sqrt( r2 );
                 const double inv_r3 = inv_r * inv_r * inv_r;
-                const double qjc = h_chg( j, c );
+                const double qjc = h_chg[N * j + c];
                 phi_ref += qjc * inv_r;
                 gx_ref -= qjc * dx * inv_r3;
                 gy_ref -= qjc * dy * inv_r3;
@@ -796,12 +417,12 @@ void testP2PMultiComponentDirectSum( int num_particles )
     }
 
     EXPECT_LT( max_pot_err, 1.0e-12 )
-        << "Multi-component P2P potential deviates from per-component "
-           "brute-force direct sum; max absolute error = "
+        << "P2P potential (" << N << " components) deviates from "
+           "per-component brute-force direct sum; max absolute error = "
         << max_pot_err;
     EXPECT_LT( max_grad_err, 1.0e-12 )
-        << "Multi-component P2P gradient deviates from per-component "
-           "brute-force direct sum; max absolute error = "
+        << "P2P gradient (" << N << " components) deviates from "
+           "per-component brute-force direct sum; max absolute error = "
         << max_grad_err;
 }
 
@@ -839,22 +460,11 @@ TEST( P2P, testIdempotentExecutionSmall )
     testP2PIdempotentExecution( 200, 16, 4, 0.1, 1 );
 }
 
-TEST( P2P, testDirectSumSingleLeaf )
-{
-    testP2PDirectSumSingleLeaf( 8, 200, 1, 0.1, 1 );
-}
+TEST( P2P, testDirectSumSingleLeaf ) { testP2PDirectSum<1>( 8, 55 ); }
 
 TEST( P2P, testTwoParticleExact ) { testP2PTwoParticleExact(); }
 
-TEST( P2P, testGradientSignConsistencyBasic )
-{
-    testP2PGradientSignConsistency( 12, 200, 1, 0.1, 1 );
-}
-
-TEST( P2P, testMultiComponentDirectSum )
-{
-    testP2PMultiComponentDirectSum( 12 );
-}
+TEST( P2P, testMultiComponentDirectSum ) { testP2PDirectSum<3>( 12, 91 ); }
 
 //---------------------------------------------------------------------------//
 

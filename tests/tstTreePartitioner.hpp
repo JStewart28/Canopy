@@ -9,6 +9,9 @@
  * SPDX-License-Identifier: BSD-3-Clause                                    *
  ****************************************************************************/
 
+
+#include "CanopyTest_Common.hpp"
+
 #include <Canopy_TreeBuilder.hpp>
 #include <Canopy_TreePartitioner.hpp>
 
@@ -20,7 +23,6 @@
 #include <mpi.h>
 
 #include <cstdint>
-#include <cstdio>
 #include <random>
 #include <set>
 #include <unordered_map>
@@ -34,87 +36,55 @@ using namespace Canopy;
 namespace TreePartitionerTest
 {
 
+// Payload is only in the coalesced-migration particle type; position drives
+// the partition in both.
 enum FieldIdx
 {
-    Position = 0
+    Position = 0,
+    Payload = 1
 };
 
 using DataTypes = Cabana::MemberTypes<double[3]>;
 using AoSoA_t = Cabana::AoSoA<DataTypes, TEST_MEMSPACE>;
 using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
 
-void generate_test_particles( AoSoA_t& particles, int num_particles, int rank )
+int global_sum( int v )
 {
-    AoSoA_ht particles_h( "particles_h", num_particles );
-    auto h_positions = Cabana::slice<Position>( particles_h );
-
-    std::mt19937 gen( 42 + rank );
-    std::uniform_real_distribution<double> uniform( 0.0, 1.0 );
-    std::normal_distribution<double> clustered( 0.1, 0.02 );
-
-    for ( int i = 0; i < num_particles; ++i )
-    {
-        if ( uniform( gen ) < 0.3 )
-        {
-            h_positions( i, 0 ) = std::clamp( clustered( gen ), 0.0, 1.0 );
-            h_positions( i, 1 ) = std::clamp( clustered( gen ), 0.0, 1.0 );
-            h_positions( i, 2 ) = std::clamp( clustered( gen ), 0.0, 1.0 );
-        }
-        else
-        {
-            h_positions( i, 0 ) = uniform( gen );
-            h_positions( i, 1 ) = uniform( gen );
-            h_positions( i, 2 ) = uniform( gen );
-        }
-    }
-
-    particles.resize( num_particles );
-    Cabana::deep_copy( particles, particles_h );
+    MPI_Allreduce( MPI_IN_PLACE, &v, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD );
+    return v;
 }
 
-// Regenerate particles with a fresh distribution shifted to a different
-// spatial region. Used to simulate a scenario where particles have moved
-// enough that the tree topology should change significantly.
-void regenerate_shifted_particles( AoSoA_t& particles, int num_particles,
-                                   int seed )
+// A tree built over the first n particles, partitioned across the ranks.
+struct Partitioned
 {
-    AoSoA_ht particles_h( "particles_h", num_particles );
-    auto h_positions = Cabana::slice<Position>( particles_h );
+    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder;
+    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner;
 
-    std::mt19937 gen( seed );
-    std::uniform_real_distribution<double> uniform( 0.0, 1.0 );
-    // New cluster centered at the OPPOSITE corner from generate_test_particles.
-    std::normal_distribution<double> new_cluster( 0.85, 0.02 );
-
-    for ( int i = 0; i < num_particles; ++i )
+    template <class AoSoA>
+    Partitioned( AoSoA& particles, int n, int ncrit, int max_depth,
+                 double tolerance, int replication_depth,
+                 double imbalance_tolerance = 0.05 )
+        : builder( MPI_COMM_WORLD, ncrit, max_depth,
+                   std::array<double, 6>{ tolerance, tolerance, tolerance,
+                                          tolerance, tolerance, tolerance },
+                   tolerance )
+        , partitioner( MPI_COMM_WORLD, replication_depth,
+                       imbalance_tolerance )
     {
-        if ( uniform( gen ) < 0.3 )
-        {
-            h_positions( i, 0 ) = std::clamp( new_cluster( gen ), 0.0, 1.0 );
-            h_positions( i, 1 ) = std::clamp( new_cluster( gen ), 0.0, 1.0 );
-            h_positions( i, 2 ) = std::clamp( new_cluster( gen ), 0.0, 1.0 );
-        }
-        else
-        {
-            h_positions( i, 0 ) = uniform( gen );
-            h_positions( i, 1 ) = uniform( gen );
-            h_positions( i, 2 ) = uniform( gen );
-        }
+        builder.build( Cabana::slice<Position>( particles ), n );
+        partitioner.partition( builder, particles, n );
     }
-
-    particles.resize( num_particles );
-    Cabana::deep_copy( particles, particles_h );
-}
+};
 
 // Check that every local particle's leaf key is owned by this rank (or is
 // OWNER_SHARED). Rebuilds the tree on migrated particles to get fresh keys.
+template <class AoSoA>
 int count_particles_in_nonowned_leaves(
     TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE>& builder,
     const TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE>& partitioner,
-    AoSoA_t& particles, int num_local, int rank )
+    AoSoA& particles, int num_local, int rank )
 {
-    auto positions = Cabana::slice<Position>( particles );
-    builder.build( positions, num_local );
+    builder.build( Cabana::slice<Position>( particles ), num_local );
 
     auto h_keys = Kokkos::create_mirror_view_and_copy(
         Kokkos::HostSpace(), builder.particle_keys() );
@@ -129,18 +99,43 @@ int count_particles_in_nonowned_leaves(
     return bad;
 }
 
+// The ownership vector has one entry per cell; cells at depth <=
+// replication_depth may be OWNER_SHARED and every other owner is a rank.
+void expect_valid_ownership(
+    const TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE>& builder,
+    const TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE>& partitioner,
+    int replication_depth, int nprocs )
+{
+    ASSERT_EQ( partitioner.ownership().size(), builder.cells().size() )
+        << "Ownership vector size does not match cells vector";
+    for ( std::size_t i = 0; i < builder.cells().size(); ++i )
+    {
+        const auto& c = builder.cells()[i];
+        int owner = partitioner.ownership()[i].owner_rank;
+
+        if ( owner == OWNER_SHARED )
+        {
+            // Only coarse layers may be replicated
+            EXPECT_LE( c.depth, replication_depth )
+                << "Cell at depth " << c.depth
+                << " is OWNER_SHARED but exceeds replication_depth "
+                << replication_depth;
+        }
+        else
+        {
+            EXPECT_GE( owner, 0 ) << "Cell " << i << " has negative owner rank";
+            EXPECT_LT( owner, nprocs ) << "Cell " << i << " owner " << owner
+                                       << " >= nprocs " << nprocs;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Payload-carrying particle type for the coalesced-migration integrity test.
-// Position drives the partition; the payload travels with each particle so we
-// can verify the generic tuple pack/unpack neither loses, duplicates, nor
-// corrupts data (and does not swap fields within a tuple).
+// The payload travels with each particle so we can verify the generic tuple
+// pack/unpack neither loses, duplicates, nor corrupts data (and does not swap
+// fields within a tuple).
 // ---------------------------------------------------------------------------
-enum FieldIdxP
-{
-    PositionP = 0,
-    PayloadP = 1
-};
-
 using DataTypesP = Cabana::MemberTypes<double[3], double[2]>;
 using AoSoAP_t = Cabana::AoSoA<DataTypesP, TEST_MEMSPACE>;
 using AoSoAP_ht = Cabana::AoSoA<DataTypesP, Kokkos::HostSpace>;
@@ -153,41 +148,37 @@ inline double payload_check( double gid ) { return gid * 3.0 + 1.0; }
 void generate_payload_particles( AoSoAP_t& particles, int num_particles,
                                  int rank, int global_base )
 {
-    AoSoAP_ht particles_h( "particles_h", num_particles );
-    auto h_pos = Cabana::slice<PositionP>( particles_h );
-    auto h_pay = Cabana::slice<PayloadP>( particles_h );
-
     // Uniform over the whole domain so that, after an RCB partition into
     // nprocs parts, each rank scatters particles to many peers (exercises the
     // multi-peer coalesced exchange).
     std::mt19937 gen( 1234 + rank );
     std::uniform_real_distribution<double> uniform( 0.0, 1.0 );
-    for ( int i = 0; i < num_particles; ++i )
-    {
-        h_pos( i, 0 ) = uniform( gen );
-        h_pos( i, 1 ) = uniform( gen );
-        h_pos( i, 2 ) = uniform( gen );
-        const double gid = static_cast<double>( global_base + i );
-        h_pay( i, 0 ) = gid;
-        h_pay( i, 1 ) = payload_check( gid );
-    }
-
-    particles.resize( num_particles );
-    Cabana::deep_copy( particles, particles_h );
+    CanopyTest::fill_particles( particles, num_particles,
+                                [&]( auto& h, int i )
+                                {
+                                    auto h_pos = Cabana::slice<Position>( h );
+                                    auto h_pay = Cabana::slice<Payload>( h );
+                                    for ( int d = 0; d < 3; ++d )
+                                        h_pos( i, d ) = uniform( gen );
+                                    const double gid =
+                                        static_cast<double>( global_base + i );
+                                    h_pay( i, 0 ) = gid;
+                                    h_pay( i, 1 ) = payload_check( gid );
+                                } );
 }
 
 void generate_uniform_particles( AoSoA_t& particles, int num_particles,
                                  int rank )
 {
-    AoSoA_ht particles_h( "particles_h", num_particles );
-    auto h_positions = Cabana::slice<Position>( particles_h );
     std::mt19937 gen( 7 + 31 * rank );
     std::uniform_real_distribution<double> uniform( 0.0, 1.0 );
-    for ( int i = 0; i < num_particles; ++i )
-        for ( int d = 0; d < 3; ++d )
-            h_positions( i, d ) = uniform( gen );
-    particles.resize( num_particles );
-    Cabana::deep_copy( particles, particles_h );
+    CanopyTest::fill_particles( particles, num_particles,
+                                [&]( auto& h, int i )
+                                {
+                                    for ( int d = 0; d < 3; ++d )
+                                        Cabana::slice<Position>( h )( i, d ) =
+                                            uniform( gen );
+                                } );
 }
 
 bool owner_map_agrees_across_ranks(
@@ -262,34 +253,20 @@ void testCoalescedMigrateIntegrity( int num_particles_per_rank, int ncrit,
     generate_payload_particles( particles, num_particles_per_rank, rank,
                                 global_base );
 
-    auto positions = Cabana::slice<PositionP>( particles );
-
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
-        MPI_COMM_WORLD, ncrit, max_depth,
-        std::array<double, 6>{ tolerance, tolerance, tolerance, tolerance,
-                               tolerance, tolerance },
-        tolerance );
-    builder.build( positions, num_particles_per_rank );
-
-    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
-        MPI_COMM_WORLD, replication_depth );
-
     // Runs the coalesced migrate_particles().
-    partitioner.partition( builder, particles, num_particles_per_rank );
+    Partitioned s( particles, num_particles_per_rank, ncrit, max_depth,
+                   tolerance, replication_depth );
 
-    const int new_local = partitioner.num_local_particles();
+    const int new_local = s.partitioner.num_local_particles();
 
     // Check 1: total count conserved.
-    int total_after = 0;
-    MPI_Allreduce( &new_local, &total_after, 1, MPI_INT, MPI_SUM,
-                   MPI_COMM_WORLD );
-    EXPECT_EQ( total_after, global_n )
+    EXPECT_EQ( global_sum( new_local ), global_n )
         << "Total particle count changed during coalesced migration";
 
     // Pull the migrated particles to host for payload inspection.
     AoSoAP_ht particles_h( "particles_h", new_local );
     Cabana::deep_copy( particles_h, particles );
-    auto h_pay = Cabana::slice<PayloadP>( particles_h );
+    auto h_pay = Cabana::slice<Payload>( particles_h );
 
     // Checks 2 & 3: build a local id histogram and verify payload pairing.
     std::vector<int> local_hist( global_n > 0 ? global_n : 1, 0 );
@@ -336,17 +313,8 @@ void testCoalescedMigrateIntegrity( int num_particles_per_rank, int ncrit,
     }
 
     // Check 4: every local particle sits in a leaf owned by this rank.
-    positions = Cabana::slice<PositionP>( particles );
-    builder.build( positions, new_local );
-    auto h_keys = Kokkos::create_mirror_view_and_copy(
-        Kokkos::HostSpace(), builder.particle_keys() );
-    int bad_count = 0;
-    for ( int i = 0; i < new_local; ++i )
-    {
-        int owner = partitioner.cell_owner( h_keys( i ) );
-        if ( owner != rank && owner != OWNER_SHARED )
-            bad_count++;
-    }
+    const int bad_count = count_particles_in_nonowned_leaves(
+        s.builder, s.partitioner, particles, new_local, rank );
     EXPECT_EQ( bad_count, 0 )
         << "Rank " << rank << ": " << bad_count
         << " particles reside in a leaf not owned by this rank after migration";
@@ -374,87 +342,29 @@ void testPartitioner( int num_particles_per_rank, int ncrit, int max_depth,
     MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
 
     AoSoA_t particles( "particles", num_particles_per_rank );
-    generate_test_particles( particles, num_particles_per_rank, rank );
+    CanopyTest::generate_clustered_positions<Position>(
+        particles, num_particles_per_rank, 42 + rank );
 
-    auto positions = Cabana::slice<Position>( particles );
+    Partitioned s( particles, num_particles_per_rank, ncrit, max_depth,
+                   tolerance, replication_depth );
 
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
-        MPI_COMM_WORLD, ncrit, max_depth, std::array<double, 6>{tolerance, tolerance, tolerance, tolerance, tolerance, tolerance}, tolerance );
-
-    builder.build( positions, num_particles_per_rank );
-
-    ASSERT_GT( builder.cells().size(), 0u )
+    ASSERT_GT( s.builder.cells().size(), 0u )
         << "Tree has no cells after initial build";
 
-    // -----------------------------------------------------------------------
-    // Partition
-    // -----------------------------------------------------------------------
-    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
-        MPI_COMM_WORLD, replication_depth );
+    // Checks 1 and 2
+    expect_valid_ownership( s.builder, s.partitioner, replication_depth,
+                            nprocs );
 
-    partitioner.partition( builder, particles, num_particles_per_rank );
-
-    // -----------------------------------------------------------------------
-    // Check 1: ownership vector aligns with cells vector
-    // -----------------------------------------------------------------------
-    ASSERT_EQ( partitioner.ownership().size(), builder.cells().size() )
-        << "Ownership vector size does not match cells vector";
-
-    // -----------------------------------------------------------------------
-    // Check 2: every cell has a valid ownership assignment
-    // -----------------------------------------------------------------------
-    for ( std::size_t i = 0; i < builder.cells().size(); ++i )
-    {
-        const auto& c = builder.cells()[i];
-        int owner = partitioner.ownership()[i].owner_rank;
-
-        if ( owner == OWNER_SHARED )
-        {
-            // Only coarse layers may be replicated
-            EXPECT_LE( c.depth, replication_depth )
-                << "Cell at depth " << c.depth
-                << " is OWNER_SHARED but exceeds replication_depth "
-                << replication_depth;
-        }
-        else
-        {
-            EXPECT_GE( owner, 0 ) << "Cell " << i << " has negative owner rank";
-            EXPECT_LT( owner, nprocs ) << "Cell " << i << " owner " << owner
-                                       << " >= nprocs " << nprocs;
-        }
-    }
-
-    // -----------------------------------------------------------------------
     // Check 3: total particle count is conserved after migration
-    // -----------------------------------------------------------------------
-    int new_local_count = partitioner.num_local_particles();
+    int new_local_count = s.partitioner.num_local_particles();
     EXPECT_GE( new_local_count, 0 );
-
-    int total_after = 0;
-    MPI_Allreduce( &new_local_count, &total_after, 1, MPI_INT, MPI_SUM,
-                   MPI_COMM_WORLD );
-    EXPECT_EQ( total_after, num_particles_per_rank * nprocs )
+    EXPECT_EQ( global_sum( new_local_count ), num_particles_per_rank * nprocs )
         << "Total particle count changed during migration";
 
-    // -----------------------------------------------------------------------
     // Check 4: rebuild tree on migrated particles and confirm every local
     //          particle's leaf is owned by this rank (or is shared)
-    // -----------------------------------------------------------------------
-    positions = Cabana::slice<Position>( particles );
-    builder.build( positions, new_local_count );
-
-    auto h_keys = Kokkos::create_mirror_view_and_copy(
-        Kokkos::HostSpace(), builder.particle_keys() );
-
-    int bad_count = 0;
-    for ( int i = 0; i < new_local_count; ++i )
-    {
-        MortonKey key = h_keys( i );
-        int owner = partitioner.cell_owner( key );
-        if ( owner != rank && owner != OWNER_SHARED )
-            bad_count++;
-    }
-
+    int bad_count = count_particles_in_nonowned_leaves(
+        s.builder, s.partitioner, particles, new_local_count, rank );
     EXPECT_EQ( bad_count, 0 )
         << "Rank " << rank << ": " << bad_count
         << " particles reside in a leaf not owned by this rank";
@@ -489,51 +399,36 @@ void testRedistributeNoOp( int num_particles_per_rank, int ncrit, int max_depth,
     MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
 
     AoSoA_t particles( "particles", num_particles_per_rank );
-    generate_test_particles( particles, num_particles_per_rank, rank );
-
-    auto positions = Cabana::slice<Position>( particles );
-
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
-        MPI_COMM_WORLD, ncrit, max_depth, std::array<double, 6>{tolerance, tolerance, tolerance, tolerance, tolerance, tolerance}, tolerance );
-    builder.build( positions, num_particles_per_rank );
+    CanopyTest::generate_clustered_positions<Position>(
+        particles, num_particles_per_rank, 42 + rank );
 
     // Initial partition. This migrates particles onto their owning ranks and
     // establishes the ownership map used by redistribute().
-    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
-        MPI_COMM_WORLD, replication_depth );
-    partitioner.partition( builder, particles, num_particles_per_rank );
+    Partitioned s( particles, num_particles_per_rank, ncrit, max_depth,
+                   tolerance, replication_depth );
 
-    int num_after_partition = partitioner.num_local_particles();
+    int num_after_partition = s.partitioner.num_local_particles();
 
     // Rebuild the tree on the migrated local particle set so
     // builder.particle_keys() correctly describes the current particles.
     // The global tree topology is unchanged because the global particle set
     // is unchanged (just redistributed).
-    positions = Cabana::slice<Position>( particles );
-    builder.build( positions, num_after_partition );
+    s.builder.build( Cabana::slice<Position>( particles ), num_after_partition );
 
-    // -----------------------------------------------------------------------
     // Call redistribute() with NO particle motion. Every particle's leaf
     // key already maps to this rank, so nothing should be sent.
-    // -----------------------------------------------------------------------
     auto result =
-        partitioner.redistribute( builder, particles, num_after_partition );
+        s.partitioner.redistribute( s.builder, particles, num_after_partition );
 
-    int new_local = partitioner.num_local_particles();
+    int new_local = s.partitioner.num_local_particles();
 
     // Check 1: total count conserved.
-    int total_after = 0;
-    MPI_Allreduce( &new_local, &total_after, 1, MPI_INT, MPI_SUM,
-                   MPI_COMM_WORLD );
-    EXPECT_EQ( total_after, num_particles_per_rank * nprocs )
+    EXPECT_EQ( global_sum( new_local ), num_particles_per_rank * nprocs )
         << "Total particle count changed during redistribute";
 
     // Check 2: no particles sent or received globally.
-    int global_sent = 0, global_recv = 0;
-    MPI_Allreduce( &result.particles_sent, &global_sent, 1, MPI_INT, MPI_SUM,
-                   MPI_COMM_WORLD );
-    MPI_Allreduce( &result.particles_received, &global_recv, 1, MPI_INT,
-                   MPI_SUM, MPI_COMM_WORLD );
+    const int global_sent = global_sum( result.particles_sent );
+    const int global_recv = global_sum( result.particles_received );
     EXPECT_EQ( global_sent, 0 ) << "redistribute() sent " << global_sent
                                 << " particles despite no motion";
     EXPECT_EQ( global_recv, 0 ) << "redistribute() received " << global_recv
@@ -546,7 +441,7 @@ void testRedistributeNoOp( int num_particles_per_rank, int ncrit, int max_depth,
 
     // Check 4: every particle in a leaf owned by this rank (or shared).
     int bad_count = count_particles_in_nonowned_leaves(
-        builder, partitioner, particles, new_local, rank );
+        s.builder, s.partitioner, particles, new_local, rank );
     EXPECT_EQ( bad_count, 0 )
         << "Rank " << rank << ": " << bad_count
         << " particles reside in a non-owned leaf after redistribute";
@@ -562,11 +457,11 @@ void testRedistributeNoOp( int num_particles_per_rank, int ncrit, int max_depth,
  * Setup per rank:
  *   - Build tree and partition — each rank now holds only particles in its
  *     owned leaves.
- *   - Rebuild tree on the local particle set so particle_keys matches.
  *   - Use MPI to swap a block of particles between rank r and rank (r+1)%n.
  *     The swapped particles keep their positions (so their keys still map
  *     to the ORIGINAL owner), but they now reside on the "wrong" rank.
- *   - redistribute() should detect this and migrate them back.
+ *   - Rebuild the tree on the post-swap particle set so particle_keys
+ *     matches, then redistribute() should migrate them back.
  *
  * Verifies:
  *   1. Before redistribute(), the misplaced particles' keys do NOT match
@@ -590,22 +485,16 @@ void testRedistributeWithMotion( int num_particles_per_rank, int ncrit,
         return;
 
     AoSoA_t particles( "particles", num_particles_per_rank );
-    generate_test_particles( particles, num_particles_per_rank, rank );
+    CanopyTest::generate_clustered_positions<Position>(
+        particles, num_particles_per_rank, 42 + rank );
 
-    auto positions = Cabana::slice<Position>( particles );
+    Partitioned s( particles, num_particles_per_rank, ncrit, max_depth,
+                   tolerance, replication_depth );
+    auto& builder = s.builder;
 
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
-        MPI_COMM_WORLD, ncrit, max_depth, std::array<double, 6>{tolerance, tolerance, tolerance, tolerance, tolerance, tolerance}, tolerance );
-    builder.build( positions, num_particles_per_rank );
+    int num_after_partition = s.partitioner.num_local_particles();
 
-    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
-        MPI_COMM_WORLD, replication_depth );
-    partitioner.partition( builder, particles, num_particles_per_rank );
-
-    int num_after_partition = partitioner.num_local_particles();
-
-    positions = Cabana::slice<Position>( particles );
-    builder.build( positions, num_after_partition );
+    builder.build( Cabana::slice<Position>( particles ), num_after_partition );
 
     // -----------------------------------------------------------------------
     // Swap num_to_swap particles between rank r and rank (r+1) % nprocs.
@@ -650,44 +539,27 @@ void testRedistributeWithMotion( int num_particles_per_rank, int ncrit,
     }
     Cabana::deep_copy( particles, particles_h );
 
-    // Rebuild the tree on the post-swap particle set. The global particle
-    // set is unchanged (swaps conserve it), so the tree topology is the
-    // same, and the existing ownership map is valid.
+    // Rebuild the tree on the post-swap particle set (inside
+    // count_particles_in_nonowned_leaves). The global particle set is
+    // unchanged (swaps conserve it), so the tree topology is the same, and
+    // the existing ownership map is valid. Before redistribute, some
+    // particles should be in non-owned leaves (the swapped ones).
     std::size_t cells_size_before_swap = builder.cells().size();
-    positions = Cabana::slice<Position>( particles );
-    builder.build( positions, num_after_partition );
+    int bad_before = count_particles_in_nonowned_leaves(
+        builder, s.partitioner, particles, num_after_partition, rank );
     ASSERT_EQ( builder.cells().size(), cells_size_before_swap )
         << "Tree topology changed after particle swap — test precondition "
            "broken";
-
-    // Sanity: before redistribute, some particles should be in non-owned
-    // leaves (the swapped ones).
-    int bad_before = count_particles_in_nonowned_leaves(
-        builder, partitioner, particles, num_after_partition, rank );
-    int global_bad_before = 0;
-    MPI_Allreduce( &bad_before, &global_bad_before, 1, MPI_INT, MPI_SUM,
-                   MPI_COMM_WORLD );
-    EXPECT_GT( global_bad_before, 0 )
+    EXPECT_GT( global_sum( bad_before ), 0 )
         << "Swap did not produce misplaced particles — test setup broken";
 
-    // Rebuild the tree again because count_particles_in_nonowned_leaves
-    // called build() internally; nothing changed but be explicit.
-    positions = Cabana::slice<Position>( particles );
-    builder.build( positions, num_after_partition );
-
-    // -----------------------------------------------------------------------
-    // Run redistribute.
-    // -----------------------------------------------------------------------
     auto result =
-        partitioner.redistribute( builder, particles, num_after_partition );
+        s.partitioner.redistribute( builder, particles, num_after_partition );
 
-    int new_local = partitioner.num_local_particles();
+    int new_local = s.partitioner.num_local_particles();
 
     // Check 1: total count conserved.
-    int total_after = 0;
-    MPI_Allreduce( &new_local, &total_after, 1, MPI_INT, MPI_SUM,
-                   MPI_COMM_WORLD );
-    EXPECT_EQ( total_after, num_particles_per_rank * nprocs )
+    EXPECT_EQ( global_sum( new_local ), num_particles_per_rank * nprocs )
         << "Total particle count changed during redistribute";
 
     // Check 2: result fields self-consistent.
@@ -698,18 +570,14 @@ void testRedistributeWithMotion( int num_particles_per_rank, int ncrit,
         << "RedistributeResult counts are inconsistent";
 
     // Check 3: global sent == global received.
-    int global_sent = 0, global_recv = 0;
-    MPI_Allreduce( &result.particles_sent, &global_sent, 1, MPI_INT, MPI_SUM,
-                   MPI_COMM_WORLD );
-    MPI_Allreduce( &result.particles_received, &global_recv, 1, MPI_INT,
-                   MPI_SUM, MPI_COMM_WORLD );
-    EXPECT_EQ( global_sent, global_recv );
+    const int global_sent = global_sum( result.particles_sent );
+    EXPECT_EQ( global_sent, global_sum( result.particles_received ) );
     EXPECT_GT( global_sent, 0 )
         << "redistribute() reported no sends despite misplaced particles";
 
     // Check 4: every local particle now lives in a locally-owned leaf.
     int bad_after = count_particles_in_nonowned_leaves(
-        builder, partitioner, particles, new_local, rank );
+        builder, s.partitioner, particles, new_local, rank );
     EXPECT_EQ( bad_after, 0 )
         << "Rank " << rank << ": " << bad_after
         << " particles reside in a non-owned leaf after redistribute";
@@ -735,6 +603,8 @@ void testRedistributeWithMotion( int num_particles_per_rank, int ncrit,
  *   3. Total particle count is conserved.
  *   4. Every local particle resides in a leaf owned by this rank (or
  *      shared).
+ *   5. cell_owner_map() is identical on every rank after partition() and
+ *      after repartition().
  */
 void testRepartition( int num_particles_per_rank, int ncrit, int max_depth,
                       double tolerance, int replication_depth )
@@ -746,20 +616,16 @@ void testRepartition( int num_particles_per_rank, int ncrit, int max_depth,
     MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
 
     AoSoA_t particles( "particles", num_particles_per_rank );
-    generate_test_particles( particles, num_particles_per_rank, rank );
-
-    auto positions = Cabana::slice<Position>( particles );
-
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
-        MPI_COMM_WORLD, ncrit, max_depth, std::array<double, 6>{tolerance, tolerance, tolerance, tolerance, tolerance, tolerance}, tolerance );
-    builder.build( positions, num_particles_per_rank );
+    CanopyTest::generate_clustered_positions<Position>(
+        particles, num_particles_per_rank, 42 + rank );
 
     // Initial partition.
-    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
-        MPI_COMM_WORLD, replication_depth );
-    partitioner.partition( builder, particles, num_particles_per_rank );
-
-    int num_after_partition = partitioner.num_local_particles();
+    Partitioned s( particles, num_particles_per_rank, ncrit, max_depth,
+                   tolerance, replication_depth );
+    auto& builder = s.builder;
+    auto& partitioner = s.partitioner;
+    EXPECT_TRUE( owner_map_agrees_across_ranks( partitioner.cell_owner_map() ) )
+        << "cell_owner_map() differs across ranks after partition()";
 
     // Record the initial cell set so we can verify the new tree differs.
     std::set<MortonKey> initial_keys;
@@ -767,16 +633,16 @@ void testRepartition( int num_particles_per_rank, int ncrit, int max_depth,
         initial_keys.insert( c.key );
 
     // -----------------------------------------------------------------------
-    // Replace local particles with a completely new distribution shifted to
-    // a different cluster location. Each rank gets num_particles_per_rank
-    // particles (so the global total stays the same).
+    // Replace local particles with a completely new distribution, its cluster
+    // at the opposite corner. Each rank gets num_particles_per_rank particles
+    // (so the global total stays the same).
     // -----------------------------------------------------------------------
-    regenerate_shifted_particles( particles, num_particles_per_rank,
-                                  500 + rank );
+    CanopyTest::generate_clustered_positions<Position>(
+        particles, num_particles_per_rank, 500 + rank, 0.85 );
 
     // Build a fresh tree globally from the new particles.
-    positions = Cabana::slice<Position>( particles );
-    builder.build( positions, num_particles_per_rank );
+    builder.build( Cabana::slice<Position>( particles ),
+                   num_particles_per_rank );
 
     // Sanity: tree should differ from the initial one (either different
     // cells or different counts). Check the key set.
@@ -791,44 +657,19 @@ void testRepartition( int num_particles_per_rank, int ncrit, int max_depth,
         << "New particle distribution produced the same tree as the "
            "original — test parameters need tuning to exercise repartition()";
 
-    std::size_t cells_size_after = builder.cells().size();
-
     // -----------------------------------------------------------------------
     // Repartition on the new tree.
     // -----------------------------------------------------------------------
     partitioner.repartition( builder, particles, num_particles_per_rank );
+    EXPECT_TRUE( owner_map_agrees_across_ranks( partitioner.cell_owner_map() ) )
+        << "cell_owner_map() differs across ranks after repartition()";
 
-    // Check 1: ownership vector sized to the (new) cell count.
-    EXPECT_EQ( partitioner.ownership().size(), cells_size_after )
-        << "Ownership vector size does not match new cells vector";
-
-    // Check 2: every cell has a valid ownership assignment for the NEW tree.
-    for ( std::size_t i = 0; i < cells_size_after; ++i )
-    {
-        const auto& c = builder.cells()[i];
-        int owner = partitioner.ownership()[i].owner_rank;
-
-        if ( owner == OWNER_SHARED )
-        {
-            EXPECT_LE( c.depth, replication_depth )
-                << "Cell at depth " << c.depth
-                << " is OWNER_SHARED but exceeds replication_depth "
-                << replication_depth;
-        }
-        else
-        {
-            EXPECT_GE( owner, 0 ) << "Cell " << i << " has negative owner rank";
-            EXPECT_LT( owner, nprocs ) << "Cell " << i << " owner " << owner
-                                       << " >= nprocs " << nprocs;
-        }
-    }
+    // Checks 1 and 2: ownership sized to and valid for the NEW tree.
+    expect_valid_ownership( builder, partitioner, replication_depth, nprocs );
 
     // Check 3: total particle count conserved.
     int new_local = partitioner.num_local_particles();
-    int total_after = 0;
-    MPI_Allreduce( &new_local, &total_after, 1, MPI_INT, MPI_SUM,
-                   MPI_COMM_WORLD );
-    EXPECT_EQ( total_after, num_particles_per_rank * nprocs )
+    EXPECT_EQ( global_sum( new_local ), num_particles_per_rank * nprocs )
         << "Total particle count changed during repartition";
 
     // Check 4: every local particle resides in a leaf owned by this rank.
@@ -837,49 +678,6 @@ void testRepartition( int num_particles_per_rank, int ncrit, int max_depth,
     EXPECT_EQ( bad_count, 0 )
         << "Rank " << rank << ": " << bad_count
         << " particles reside in a non-owned leaf after repartition";
-
-    (void)num_after_partition;
-}
-
-
-//---------------------------------------------------------------------------//
-/**
- * H2 (a): cell_owner_map() is identical on every rank, after partition() and
- * after repartition() of a changed tree.
- */
-void testOwnerMapAgreement( int num_particles_per_rank, int ncrit,
-                            int max_depth, double tolerance,
-                            int replication_depth )
-{
-    using namespace TreePartitionerTest;
-
-    int rank;
-    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-
-    AoSoA_t particles( "particles", num_particles_per_rank );
-    generate_test_particles( particles, num_particles_per_rank, rank );
-    auto positions = Cabana::slice<Position>( particles );
-
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
-        MPI_COMM_WORLD, ncrit, max_depth,
-        std::array<double, 6>{ tolerance, tolerance, tolerance, tolerance,
-                               tolerance, tolerance },
-        tolerance );
-    builder.build( positions, num_particles_per_rank );
-
-    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
-        MPI_COMM_WORLD, replication_depth );
-    partitioner.partition( builder, particles, num_particles_per_rank );
-    EXPECT_TRUE( owner_map_agrees_across_ranks( partitioner.cell_owner_map() ) )
-        << "cell_owner_map() differs across ranks after partition()";
-
-    regenerate_shifted_particles( particles, num_particles_per_rank,
-                                  500 + rank );
-    positions = Cabana::slice<Position>( particles );
-    builder.build( positions, num_particles_per_rank );
-    partitioner.repartition( builder, particles, num_particles_per_rank );
-    EXPECT_TRUE( owner_map_agrees_across_ranks( partitioner.cell_owner_map() ) )
-        << "cell_owner_map() differs across ranks after repartition()";
 }
 
 //---------------------------------------------------------------------------//
@@ -904,22 +702,13 @@ void testPartitionBalance( int num_global_particles, int ncrit, int max_depth,
 
     AoSoA_t particles( "particles", num_local );
     generate_uniform_particles( particles, num_local, rank );
-    auto positions = Cabana::slice<Position>( particles );
 
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
-        MPI_COMM_WORLD, ncrit, max_depth,
-        std::array<double, 6>{ tolerance, tolerance, tolerance, tolerance,
-                               tolerance, tolerance },
-        tolerance );
-    builder.build( positions, num_local );
+    Partitioned s( particles, num_local, ncrit, max_depth, tolerance,
+                   replication_depth, imbalance_tolerance );
 
-    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
-        MPI_COMM_WORLD, replication_depth, imbalance_tolerance );
-    partitioner.partition( builder, particles, num_local );
-
-    const auto& cells = builder.cells();
-    const auto& owners = partitioner.cell_owner_map();
-    const auto& bands = partitioner.bands();
+    const auto& cells = s.builder.cells();
+    const auto& owners = s.partitioner.cell_owner_map();
+    const auto& bands = s.partitioner.bands();
     const int ncon = 1 + static_cast<int>( bands.size() );
     ASSERT_EQ( bands.size(), 3u ) << "fixture must span three bands";
 
@@ -952,9 +741,6 @@ void testPartitionBalance( int num_global_particles, int ncrit, int max_depth,
             sum += load[k * nprocs + r];
         }
         const double imbalance = mx * nprocs / sum;
-        if ( rank == 0 )
-            std::printf( "[tree-partitioner] np %d constraint %d max/mean %.4f\n",
-                         nprocs, k, imbalance );
         EXPECT_LE( imbalance, 1.0 + imbalance_tolerance )
             << "constraint " << k << " is imbalanced";
     }
@@ -974,28 +760,20 @@ void testParentChildCut( int num_particles_per_rank, int ncrit, int max_depth,
 {
     using namespace TreePartitionerTest;
 
-    int rank, nprocs;
+    int rank;
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
 
     AoSoA_t particles( "particles", num_particles_per_rank );
-    generate_test_particles( particles, num_particles_per_rank, rank );
-    auto positions = Cabana::slice<Position>( particles );
+    CanopyTest::generate_clustered_positions<Position>(
+        particles, num_particles_per_rank, 42 + rank );
 
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
-        MPI_COMM_WORLD, ncrit, max_depth,
-        std::array<double, 6>{ tolerance, tolerance, tolerance, tolerance,
-                               tolerance, tolerance },
-        tolerance );
-    builder.build( positions, num_particles_per_rank );
+    Partitioned s( particles, num_particles_per_rank, ncrit, max_depth,
+                   tolerance, replication_depth );
 
-    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
-        MPI_COMM_WORLD, replication_depth );
-    partitioner.partition( builder, particles, num_particles_per_rank );
-
-    const auto& cells = builder.cells();
-    const auto& owners = partitioner.cell_owner_map();
-    const auto vote_internal = partitioner.vote_internal_owners( cells, owners );
+    const auto& cells = s.builder.cells();
+    const auto& owners = s.partitioner.cell_owner_map();
+    const auto vote_internal =
+        s.partitioner.vote_internal_owners( cells, owners );
     std::unordered_map<MortonKey, int> vote_owners;
     for ( const auto& c : cells )
     {
@@ -1008,10 +786,6 @@ void testParentChildCut( int num_particles_per_rank, int ncrit, int max_depth,
         parent_child_cut_fraction( cells, owners, replication_depth );
     const double cut_vote =
         parent_child_cut_fraction( cells, vote_owners, replication_depth );
-    if ( rank == 0 )
-        std::printf( "[tree-partitioner] np %d parent-child cut %.4f vote "
-                     "rule %.4f\n",
-                     nprocs, cut, cut_vote );
     EXPECT_LE( cut, cut_vote )
         << "the partition cuts more parent-child pairs than the vote rule";
 }
@@ -1021,8 +795,7 @@ void testParentChildCut( int num_particles_per_rank, int ncrit, int max_depth,
  * H2 (d): after refresh_ownership_for_current_tree(), every internal cell of
  * the current tree that the partition assigned keeps its partitioned owner.
  * Run on the post-migration tree (the same topology) and on a tree built from
- * a subset of the particles (a coarser topology with new leaves). Prints the
- * fraction of non-shared cells that fell back to a vote.
+ * a subset of the particles (a coarser topology with new leaves).
  */
 void testRefreshKeepsPartition( int num_particles_per_rank, int ncrit,
                                 int max_depth, double tolerance,
@@ -1030,59 +803,40 @@ void testRefreshKeepsPartition( int num_particles_per_rank, int ncrit,
 {
     using namespace TreePartitionerTest;
 
-    int rank, nprocs;
+    int rank;
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
 
     AoSoA_t particles( "particles", num_particles_per_rank );
-    generate_test_particles( particles, num_particles_per_rank, rank );
-    auto positions = Cabana::slice<Position>( particles );
+    CanopyTest::generate_clustered_positions<Position>(
+        particles, num_particles_per_rank, 42 + rank );
 
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
-        MPI_COMM_WORLD, ncrit, max_depth,
-        std::array<double, 6>{ tolerance, tolerance, tolerance, tolerance,
-                               tolerance, tolerance },
-        tolerance );
-    builder.build( positions, num_particles_per_rank );
-
-    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
-        MPI_COMM_WORLD, replication_depth );
-    partitioner.partition( builder, particles, num_particles_per_rank );
-    const auto partitioned = partitioner.cell_owner_map();
-    const int num_local = partitioner.num_local_particles();
+    Partitioned s( particles, num_particles_per_rank, ncrit, max_depth,
+                   tolerance, replication_depth );
+    const auto partitioned = s.partitioner.cell_owner_map();
+    const int num_local = s.partitioner.num_local_particles();
 
     for ( const char* phase : { "post-migration", "subset" } )
     {
         const int n = ( phase[0] == 'p' ) ? num_local : num_local * 3 / 5;
-        positions = Cabana::slice<Position>( particles );
-        builder.build( positions, n );
-        partitioner.refresh_ownership_for_current_tree( builder, particles );
+        s.builder.build( Cabana::slice<Position>( particles ), n );
+        s.partitioner.refresh_ownership_for_current_tree( s.builder,
+                                                          particles );
 
-        const auto& owners = partitioner.cell_owner_map();
-        int non_shared = 0, fallback = 0, changed = 0;
-        for ( const auto& c : builder.cells() )
+        const auto& owners = s.partitioner.cell_owner_map();
+        int changed = 0;
+        for ( const auto& c : s.builder.cells() )
         {
-            if ( !c.is_leaf && c.depth <= replication_depth )
+            if ( c.is_leaf || c.depth <= replication_depth )
                 continue;
-            non_shared++;
             auto it = partitioned.find( c.key );
-            if ( it == partitioned.end() || it->second == OWNER_SHARED )
-            {
-                fallback++;
-                continue;
-            }
-            if ( !c.is_leaf && owners.at( c.key ) != it->second )
+            if ( it != partitioned.end() && it->second != OWNER_SHARED &&
+                 owners.at( c.key ) != it->second )
                 changed++;
         }
         EXPECT_EQ( changed, 0 )
             << phase << ": " << changed
             << " internal cells lost their partitioned owner";
         EXPECT_TRUE( owner_map_agrees_across_ranks( owners ) ) << phase;
-        if ( rank == 0 )
-            std::printf( "[tree-partitioner] np %d refresh %s fallback "
-                         "%d/%d = %.4f\n",
-                         nprocs, phase, fallback, non_shared,
-                         non_shared ? double( fallback ) / non_shared : 0.0 );
     }
 }
 
@@ -1138,11 +892,6 @@ TEST( TreePartitioner, testCoalescedMigrateIntegrityBasic )
 TEST( TreePartitioner, testCoalescedMigrateIntegritySmall )
 {
     testCoalescedMigrateIntegrity( 500, 32, 10, 0.1, 2 );
-}
-
-TEST( TreePartitioner, testOwnerMapAgreement )
-{
-    testOwnerMapAgreement( 10000, 128, 15, 0.1, 3 );
 }
 
 TEST( TreePartitioner, testPartitionBalance )

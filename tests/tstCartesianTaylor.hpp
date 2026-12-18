@@ -372,10 +372,6 @@ void testIndexMapBijection()
                 << "inverse_slot(" << s << ") = (" << k[0] << "," << k[1]
                 << "," << k[2] << ") has degree above p = " << p;
         }
-
-        std::printf( "[cartesian-taylor] index map bijective at p = %d over "
-                     "%d slots\n",
-                     p, n_slots );
     }
 }
 
@@ -391,11 +387,10 @@ void testIndexMapBijection()
 // rather than against the value itself, because individual components vanish
 // identically at the sampled r (any r_a = 0 kills the odd terms) and a
 // relative test would divide by zero there. closed_form_tol is a few hundred
-// ulp of that scale; the achieved maximum is printed below for the record.
+// ulp of that scale.
 //
-// Measured over the 76-sample set (T6; the three interior scales added there
-// took it from 40): worst 5.465e-15 at k = (3,0,0), a 183x margin against the
-// 1e-12 below. The 40-sample figure this replaces was 2.911e-15.
+// Measured over the 76-sample set (T6): worst 5.465e-15 at k = (3,0,0), a
+// 183x margin against the 1e-12 below.
 //---------------------------------------------------------------------------//
 constexpr double closed_form_tol = 1.0e-12;
 
@@ -403,9 +398,6 @@ void testClosedForms()
 {
     const auto samples = buildSamples();
     std::vector<double> bk( CT::num_slots( max_k ) );
-
-    double worst = 0.0;
-    int worst_k[3] = { 0, 0, 0 };
 
     for ( const auto& smp : samples )
     {
@@ -428,14 +420,6 @@ void testClosedForms()
                     const double want = referenceClosedForm( k, smp.r, smp.b );
                     const double err = std::abs( got - want ) / scale;
 
-                    if ( err > worst )
-                    {
-                        worst = err;
-                        worst_k[0] = kx;
-                        worst_k[1] = ky;
-                        worst_k[2] = kz;
-                    }
-
                     ASSERT_LE( err, closed_form_tol )
                         << "canopy-questions.md §3 recurrence disagrees with "
                         << "the §2 closed form at multi-index (" << kx << ","
@@ -448,11 +432,6 @@ void testClosedForms()
                 }
         }
     }
-
-    std::printf( "[cartesian-taylor] closed forms |k| <= 3: %d samples, worst "
-                 "|diff|/(phi/L^|k|) = %.3e at k = (%d,%d,%d), tol = %.1e\n",
-                 static_cast<int>( samples.size() ), worst, worst_k[0],
-                 worst_k[1], worst_k[2], closed_form_tol );
 }
 
 //---------------------------------------------------------------------------//
@@ -504,8 +483,7 @@ void testClosedForms()
 // conditioning. If p is ever raised above 3, re-measure at the (r, b) scales
 // actually in use -- do not assume them, and do not widen one to accommodate
 // a failure: this check's sharpness is what bounds how small an index-map or
-// recurrence error has to be to slip through (R2). The achieved maximum at
-// each degree is printed below.
+// recurrence error has to be to slip through (R2).
 //---------------------------------------------------------------------------//
 constexpr int fd_max_k = 6;
 
@@ -518,11 +496,6 @@ void testFiniteDifference()
     const auto samples = buildSamples();
     std::vector<double> bk( CT::num_slots( fd_max_k ) );
 
-    double worst[3] = { 0.0, 0.0, 0.0 };
-    int worst_k[3][3] = { { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 } };
-    double worst_b[3] = { 0.0, 0.0, 0.0 };
-    double worst_rscale[3] = { 0.0, 0.0, 0.0 };
-
     for ( const auto& smp : samples )
     {
         CT::derivative_ladder( smp.r, smp.b, fd_max_k, bk.data() );
@@ -530,7 +503,6 @@ void testFiniteDifference()
         const double w = wOf( smp.r, smp.b );
         const double L = std::sqrt( w );
         const double phi0 = 1.0 / L;
-        const double rscale = std::sqrt( w - smp.b ) / std::sqrt( smp.b );
 
         for ( int n = 4; n <= fd_max_k; ++n )
         {
@@ -547,16 +519,6 @@ void testFiniteDifference()
                     const double want = fdRichardson( smp.r, smp.b, k, h );
                     const double err = std::abs( got - want ) / scale;
 
-                    if ( err > worst[d] )
-                    {
-                        worst[d] = err;
-                        worst_k[d][0] = kx;
-                        worst_k[d][1] = ky;
-                        worst_k[d][2] = kz;
-                        worst_b[d] = smp.b;
-                        worst_rscale[d] = rscale;
-                    }
-
                     ASSERT_LE( err, fd_tol[d] )
                         << "canopy-questions.md §3 recurrence disagrees with "
                         << "the Richardson-extrapolated central difference of "
@@ -572,14 +534,6 @@ void testFiniteDifference()
                 }
         }
     }
-
-    for ( int d = 0; d < 3; ++d )
-        std::printf( "[cartesian-taylor] finite difference |k| = %d: worst "
-                     "|diff|/(phi/L^|k|) = %.3e at k = (%d,%d,%d), b = %.3e, "
-                     "|r|/sqrt(b) = %.4g, h = L/%.0f, tol = %.1e\n",
-                     d + 4, worst[d], worst_k[d][0], worst_k[d][1],
-                     worst_k[d][2], worst_b[d], worst_rscale[d],
-                     fd_h_divisor[d], fd_tol[d] );
 }
 
 //===========================================================================//
@@ -735,45 +689,29 @@ void runP2M( const CoeffView& M, int cell,
 }
 
 //---------------------------------------------------------------------------//
-// One team, one M2M: shift cell `src`'s moments by (dx,dy,dz) into cell
-// `dst`. The sweep runs one team per parent; a league of one reproduces that
-// without a tree.
+// One team, one M2M (Local = false) or L2L (Local = true): shift cell `src`'s
+// coefficients by (dx,dy,dz) into cell `dst`. The sweep runs one team per
+// parent; a league of one reproduces that without a tree.
 //---------------------------------------------------------------------------//
-template <class Basis>
-void runM2M( const CoeffView& M, int src, int dst, const double sh[3] )
+template <class Basis, bool Local>
+void runShift( const CoeffView& C, int src, int dst, const double sh[3] )
 {
     using policy = Kokkos::TeamPolicy<TEST_EXECSPACE>;
     typename Basis::template aux_tables_type<TEST_MEMSPACE> aux;
     const double dx = sh[0], dy = sh[1], dz = sh[2];
 
     Kokkos::parallel_for(
-        "m2m", policy( 1, 1 ),
+        "shift", policy( 1, 1 ),
         KOKKOS_LAMBDA( const typename policy::member_type& team ) {
-            auto M_par = Kokkos::subview( M, dst, Kokkos::ALL, Kokkos::ALL );
-            // Widths are ignored by this basis; 1.0 is passed so a future
-            // read of one would be visible rather than silently zero.
-            Basis::m2m_translate( team, M, src, dx, dy, dz, 1.0, 2.0, aux,
-                                  M_par );
-        } );
-    Kokkos::fence();
-}
-
-//---------------------------------------------------------------------------//
-// One team, one L2L: shift cell `src`'s locals by (dx,dy,dz) into cell `dst`.
-//---------------------------------------------------------------------------//
-template <class Basis>
-void runL2L( const CoeffView& L, int src, int dst, const double sh[3] )
-{
-    using policy = Kokkos::TeamPolicy<TEST_EXECSPACE>;
-    typename Basis::template aux_tables_type<TEST_MEMSPACE> aux;
-    const double dx = sh[0], dy = sh[1], dz = sh[2];
-
-    Kokkos::parallel_for(
-        "l2l", policy( 1, 1 ),
-        KOKKOS_LAMBDA( const typename policy::member_type& team ) {
-            auto L_ch = Kokkos::subview( L, dst, Kokkos::ALL, Kokkos::ALL );
-            Basis::l2l_translate( team, L, src, dx, dy, dz, 1.0, 2.0, aux,
-                                  L_ch );
+            auto out = Kokkos::subview( C, dst, Kokkos::ALL, Kokkos::ALL );
+            // Widths are ignored by this basis; distinct non-unit values are
+            // passed so a future read of one would be visible.
+            if constexpr ( Local )
+                Basis::l2l_translate( team, C, src, dx, dy, dz, 1.0, 2.0, aux,
+                                      out );
+            else
+                Basis::m2m_translate( team, C, src, dx, dy, dz, 1.0, 2.0, aux,
+                                      out );
         } );
     Kokkos::fence();
 }
@@ -852,6 +790,50 @@ struct M2LProbeKey
     int jj;
     int kk;
 };
+
+// The half-width at each of four depths, w_root / 2^d with a root half-width
+// of 1.0 -- a power of two, so every unit_w and every integer multiple of one
+// is exact in binary64.
+inline std::vector<double> dyadicUnitW()
+{
+    std::vector<double> unit_w( 4 );
+    for ( int d = 0; d < 4; ++d )
+        unit_w[d] = 1.0 / static_cast<double>( 1 << d );
+    return unit_w;
+}
+
+// The key's RAW offset (ii,jj,kk) * unit_w[max_d], source minus target.
+inline void keyOffset( const M2LProbeKey& k, const std::vector<double>& unit_w,
+                       double out[3] )
+{
+    const double w = unit_w[k.max_d];
+    out[0] = static_cast<double>( k.ii ) * w;
+    out[1] = static_cast<double>( k.jj ) * w;
+    out[2] = static_cast<double>( k.kk ) * w;
+}
+
+// build_m2l_operators over `keys` into a host table, with the softening
+// `eps` as a LENGTH. WithoutInitializing, as the sweep allocates it
+// (src/Canopy_DownwardSweep.hpp) -- so an unwritten entry is garbage and not
+// a zero that could pass by accident.
+template <class Basis>
+typename Basis::template m2l_operators_type<Kokkos::HostSpace>
+buildHostOps( const std::vector<M2LProbeKey>& keys,
+              const std::vector<double>& unit_w, double eps )
+{
+    Canopy::M2LKernelParams kp;
+    kp.softening = eps;
+    auto aux = Basis::template build_aux_tables<Kokkos::HostSpace>(
+        Basis::max_order, kp );
+    const int nk = static_cast<int>( keys.size() );
+    typename Basis::template m2l_operators_type<Kokkos::HostSpace> ops(
+        Kokkos::view_alloc( Kokkos::WithoutInitializing, "m2l_ops_h" ),
+        Basis::num_coeffs_per_cell, Basis::m2l_num_src_coeffs, nk );
+    Basis::build_m2l_operators( keys.data(), nk, unit_w.data(),
+                                static_cast<int>( unit_w.size() ), kp, aux,
+                                ops );
+    return ops;
+}
 
 //---------------------------------------------------------------------------//
 // The multi-indexed moments of buildParticles(),
@@ -950,30 +932,24 @@ inline TensorMoments buildTensorMoments( const std::vector<Particle>& ps )
 //---------------------------------------------------------------------------//
 inline double refKa( const double r[3], double bb, int a )
 {
-    return r[a] * P( 1, wOf( r, bb ) );
+    return -ref1( r, bb, a );
 }
 
 inline double refdKab( const double r[3], double bb, int a, int b )
 {
-    const double w = wOf( r, bb );
-    return static_cast<double>( delta( a, b ) ) * P( 1, w ) -
-           3.0 * r[a] * r[b] * P( 2, w );
+    return -ref2( r, bb, a, b );
 }
 
 inline double refddKabc( const double r[3], double bb, int a, int b, int c )
 {
-    const double w = wOf( r, bb );
-    const double t = static_cast<double>( delta( a, b ) ) * r[c] +
-                     static_cast<double>( delta( a, c ) ) * r[b] +
-                     static_cast<double>( delta( b, c ) ) * r[a];
-    return -3.0 * t * P( 2, w ) + 15.0 * r[a] * r[b] * r[c] * P( 3, w );
+    return -ref3( r, bb, a, b, c );
 }
 
 //---------------------------------------------------------------------------//
 // The (R, b) the two convention checks run over. R = c_target - c_source, and
 // |R| sits well outside the source particles' own extent (|d| <= 0.48) so the
 // expansion is in its convergent regime; neither convention check depends on
-// that, but a divergent configuration would make the printed scales
+// that, but a divergent configuration would make their scales
 // uninterpretable. b is SOFTENING SQUARED: 6.25e-4 is the downstream solver's
 // eps = 0.025 squared.
 //---------------------------------------------------------------------------//
@@ -1197,8 +1173,8 @@ void testM2MShift()
 
     CT2::runP2M<Basis>( M, 0, particles, zero, 1.0 );
     CT2::runP2M<Basis>( M, 2, particles, minus_s, 2.0 );
-    CT2::runM2M<Basis>( M, 0, 1, CT2::s_shift );
-    CT2::runM2M<Basis>( M, 1, 3, minus_s );
+    CT2::runShift<Basis, false>( M, 0, 1, CT2::s_shift );
+    CT2::runShift<Basis, false>( M, 1, 3, minus_s );
 
     auto h_M = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), M );
 
@@ -1214,7 +1190,6 @@ void testM2MShift()
 
     // The P2M itself, against the brute-force monomial. This is what makes
     // (a) a test of M2M rather than of P2M and M2M jointly.
-    double worst_p2m = 0.0;
     for ( int s = 0; s < Nco; ++s )
     {
         int k[3];
@@ -1224,8 +1199,6 @@ void testM2MShift()
             double want = 0.0;
             for ( const auto& pt : particles )
                 want += CT2::monoOverFact( pt.d, k ) * pt.q[c];
-            worst_p2m =
-                std::max( worst_p2m, std::abs( h_M( 0, s, c ) - want ) );
             ASSERT_NEAR( h_M( 0, s, c ), want, 1.0e-13 * scale )
                 << "p = " << P << ": p2m_contribution disagrees with the "
                 << "brute-force sum_j d_j^q/q! s_jc at q = (" << k[0] << ","
@@ -1233,16 +1206,12 @@ void testM2MShift()
         }
     }
 
-    double worst_direct = 0.0;
-    double worst_trip = 0.0;
     for ( int s = 0; s < Nco; ++s )
     {
         int k[3];
         CT::inverse_slot( s, k );
         for ( int c = 0; c < CT2::NC; ++c )
         {
-            const double d1 = std::abs( h_M( 1, s, c ) - h_M( 2, s, c ) );
-            worst_direct = std::max( worst_direct, d1 );
             ASSERT_NEAR( h_M( 1, s, c ), h_M( 2, s, c ), 1.0e-12 * scale )
                 << "p = " << P << ": M2M by s = c_child - c_parent disagrees "
                 << "with a direct P2M about the parent center at q = (" << k[0]
@@ -1250,20 +1219,12 @@ void testM2MShift()
                 << "; M2M " << h_M( 1, s, c ) << ", direct "
                 << h_M( 2, s, c );
 
-            const double d2 = std::abs( h_M( 3, s, c ) - h_M( 0, s, c ) );
-            worst_trip = std::max( worst_trip, d2 );
             ASSERT_NEAR( h_M( 3, s, c ), h_M( 0, s, c ), 1.0e-12 * scale )
                 << "p = " << P << ": M2M by s then by -s did not return the "
                 << "child moments at q = (" << k[0] << "," << k[1] << ","
                 << k[2] << "), component " << c;
         }
     }
-
-    std::printf( "[cartesian-taylor] m2m p = %d: worst |diff| / max|M| -- "
-                 "p2m vs brute force %.3e, M2M vs direct-about-parent %.3e, "
-                 "round trip by -s %.3e\n",
-                 P, worst_p2m / scale, worst_direct / scale,
-                 worst_trip / scale );
 }
 
 //---------------------------------------------------------------------------//
@@ -1311,12 +1272,11 @@ void testL2LShift()
         }
     Kokkos::deep_copy( L, h_L );
 
-    CT2::runL2L<Basis>( L, 0, 1, CT2::s_shift );
-    CT2::runL2L<Basis>( L, 1, 2, minus_s );
+    CT2::runShift<Basis, true>( L, 0, 1, CT2::s_shift );
+    CT2::runShift<Basis, true>( L, 1, 2, minus_s );
 
     Kokkos::deep_copy( h_L, L );
 
-    double worst_trip = 0.0;
     for ( int s = 0; s < Nco; ++s )
     {
         int k[3];
@@ -1324,8 +1284,6 @@ void testL2LShift()
         for ( int c = 0; c < CT2::NC; ++c )
         {
             const int cs = Basis::comp_set_slot( c, 0 );
-            worst_trip = std::max(
-                worst_trip, std::abs( h_L( 2, s, cs ) - h_L( 0, s, cs ) ) );
             ASSERT_NEAR( h_L( 2, s, cs ), h_L( 0, s, cs ), 1.0e-12 * scale )
                 << "p = " << P << ": L2L by s then by -s did not return the "
                 << "parent locals at p = (" << k[0] << "," << k[1] << ","
@@ -1338,7 +1296,6 @@ void testL2LShift()
     const double probes[3][3] = { { 0.13, -0.27, 0.06 },
                                   { -0.44, 0.19, 0.33 },
                                   { 0.05, 0.05, -0.41 } };
-    double worst_poly = 0.0;
     for ( const auto& a : probes )
     {
         const double a_par[3] = { a[0] + CT2::s_shift[0],
@@ -1353,8 +1310,6 @@ void testL2LShift()
         {
             const double u_scale =
                 std::max( std::abs( phi_par[c] ), std::abs( phi_ch[c] ) );
-            worst_poly =
-                std::max( worst_poly, std::abs( phi_ch[c] - phi_par[c] ) );
             ASSERT_NEAR( phi_ch[c], phi_par[c], 1.0e-12 * ( u_scale + scale ) )
                 << "p = " << P << ": the L2L-shifted child expansion and the "
                 << "parent expansion disagree at the same physical point, "
@@ -1362,10 +1317,6 @@ void testL2LShift()
                 << "," << a[2] << ")";
         }
     }
-
-    std::printf( "[cartesian-taylor] l2l p = %d: worst |diff| -- round trip "
-                 "by -s %.3e, same-point polynomial %.3e (max|l| = %.3e)\n",
-                 P, worst_trip, worst_poly, scale );
 }
 
 //---------------------------------------------------------------------------//
@@ -1413,9 +1364,6 @@ void testL2PEvaluation()
     // probes sit at (order 0.5, a leaf half-width), not fixed absolutely.
     const double h = 0.5 / 8.0;
 
-    double worst_phi = 0.0;
-    double worst_grad = 0.0;
-
     for ( const auto& a : probes )
     {
         double phi[CT2::NC];
@@ -1432,7 +1380,6 @@ void testL2PEvaluation()
                 CT::inverse_slot( s, k );
                 want += CT2::monoOverFact( a, k ) * CT2::syntheticLocal( s, c );
             }
-            worst_phi = std::max( worst_phi, std::abs( phi[c] - want ) );
             ASSERT_NEAR( phi[c], want, 1.0e-12 * ( std::abs( want ) + 1.0 ) )
                 << "p = " << P << ": l2p_evaluate disagrees with the "
                 << "brute-force sum_p a^p/p! l_p at component " << c
@@ -1479,8 +1426,6 @@ void testL2PEvaluation()
                 // eps |u| / h, with a 1e3 safety factor over machine eps.
                 const double tol = 1.0e3 * 2.22e-16 * u_mag / ( 0.5 * h ) +
                                    1.0e-13 * std::abs( want );
-                worst_grad =
-                    std::max( worst_grad, std::abs( grad[c][dim] - want ) );
                 ASSERT_NEAR( grad[c][dim], want, tol )
                     << "p = " << P << ": l2p_evaluate's ANALYTIC gradient "
                     << "disagrees with a Richardson-extrapolated central "
@@ -1490,11 +1435,6 @@ void testL2PEvaluation()
             }
         }
     }
-
-    std::printf( "[cartesian-taylor] l2p p = %d: worst |diff| -- potential "
-                 "vs brute force %.3e, analytic gradient vs Richardson FD "
-                 "%.3e\n",
-                 P, worst_phi, worst_grad );
 }
 
 //===========================================================================//
@@ -1539,7 +1479,7 @@ void testL2PEvaluation()
 // sum_q |b_q(R) M_q|, not against |l_0|: terms of opposite sign cancel and a
 // relative test against the result would be a test of the cancellation. Both
 // sides are the same sum in a different order, so the achieved deviation
-// should sit at the roundoff floor of that scale, and it is printed.
+// should sit at the roundoff floor of that scale.
 //---------------------------------------------------------------------------//
 template <int P>
 void testM2LEll0ClosedForms()
@@ -1557,8 +1497,6 @@ void testM2LEll0ClosedForms()
 
     // slot of the zero multi-index -- l_0's row of the operator.
     const int p0 = CT::slot( 0, 0, 0 );
-
-    double worst_rel = 0.0;
 
     for ( const auto& g : geoms )
     {
@@ -1589,7 +1527,6 @@ void testM2LEll0ClosedForms()
             }
 
             const double tol = 1.0e-13 * scale;
-            worst_rel = std::max( worst_rel, std::abs( got - want ) / scale );
 
             ASSERT_NEAR( got, want, tol )
                 << "p = " << P << ": l_0 = sum_q (-1)^{|q|} b_q(R) M_q "
@@ -1603,10 +1540,6 @@ void testM2LEll0ClosedForms()
                 << ", component " << c;
         }
     }
-
-    std::printf( "[cartesian-taylor] m2l l_0 vs §2 closed forms, p = %d: "
-                 "worst |got-want| / sum|b_q M_q| = %.3e over %d geometries\n",
-                 P, worst_rel, static_cast<int>( geoms.size() ) );
 }
 
 //---------------------------------------------------------------------------//
@@ -1658,8 +1591,6 @@ void testM2LP1Contraction()
     const auto T = CT2::buildTensorMoments( particles );
     const auto geoms = CT2::buildM2LGeometries();
 
-    double worst_rel = 0.0;
-
     for ( const auto& g : geoms )
     {
         double op[Basis::m2l_op_entries];
@@ -1703,8 +1634,6 @@ void testM2LP1Contraction()
                     }
 
                 const double tol = 1.0e-13 * scale;
-                worst_rel =
-                    std::max( worst_rel, std::abs( -ell - v ) / scale );
 
                 ASSERT_NEAR( -ell, v, tol )
                     << "p = 2: the |p| = 1 local coefficient disagrees with "
@@ -1722,11 +1651,6 @@ void testM2LP1Contraction()
             }
         }
     }
-
-    std::printf( "[cartesian-taylor] m2l |p|=1 vs reference K/dK/ddK "
-                 "contraction, p = 2: worst |got-want| / sum|terms| = %.3e "
-                 "over %d geometries\n",
-                 worst_rel, static_cast<int>( geoms.size() ) );
 }
 
 //---------------------------------------------------------------------------//
@@ -1765,20 +1689,13 @@ void testM2LParityIdentity()
     const auto particles = CT2::buildParticles();
     const auto M = CT2::buildMoments( particles, Nco );
 
-    // The half-width at each depth, w_root / 2^d, with a root half-width of
-    // 1.0 -- a power of two, so every unit_w and every product below is exact
-    // in binary64 and the identity is tested on the numbers, not on the
-    // rounding.
-    const int n_levels = 4;
-    std::vector<double> unit_w( n_levels );
-    for ( int d = 0; d < n_levels; ++d )
-        unit_w[d] = 1.0 / static_cast<double>( 1 << d );
+    // Dyadic, so every product below is exact and the identity is tested on
+    // the numbers, not on the rounding.
+    const auto unit_w = CT2::dyadicUnitW();
 
     // The softening as a LENGTH; the kernel's b is its square.
     const double eps = 0.025;
     const double bb = eps * eps;
-    Canopy::M2LKernelParams kp;
-    kp.softening = eps;
 
     // Keys spanning both signs on every axis, several depths, and one pair
     // differing only in dd.
@@ -1788,30 +1705,16 @@ void testM2LParityIdentity()
         { 2, 1, -2, -3, -4 } };
     const int nk = static_cast<int>( keys.size() );
 
-    auto aux =
-        Basis::template build_aux_tables<Kokkos::HostSpace>( P, kp );
-
-    // WithoutInitializing, as the sweep allocates it
-    // (src/Canopy_DownwardSweep.hpp) -- so an unwritten entry is garbage and
-    // not a zero that could pass by accident.
-    typename Basis::template m2l_operators_type<Kokkos::HostSpace> ops(
-        Kokkos::view_alloc( Kokkos::WithoutInitializing, "m2l_ops" ), Nco, Ns,
-        nk );
-
-    Basis::build_m2l_operators( keys.data(), nk, unit_w.data(), n_levels, kp,
-                                aux, ops );
+    const auto ops = CT2::buildHostOps<Basis>( keys, unit_w, eps );
 
     std::vector<double> bk( CT::num_slots( 2 * P ) );
-    double worst_rel = 0.0;
 
     for ( int j = 0; j < nk; ++j )
     {
         // S -- the key's RAW offset, source minus target. NOT obtained by
         // negating anything the operator used.
-        const double S[3] = {
-            static_cast<double>( keys[j].ii ) * unit_w[keys[j].max_d],
-            static_cast<double>( keys[j].jj ) * unit_w[keys[j].max_d],
-            static_cast<double>( keys[j].kk ) * unit_w[keys[j].max_d] };
+        double S[3];
+        CT2::keyOffset( keys[j], unit_w, S );
 
         CT::derivative_ladder( S, bb, 2 * P, bk.data() );
 
@@ -1845,8 +1748,6 @@ void testM2LParityIdentity()
                 }
 
                 const double tol = 1.0e-13 * scale;
-                worst_rel = std::max( worst_rel,
-                                      std::abs( lhs - rhs ) / scale );
 
                 ASSERT_NEAR( lhs, rhs, tol )
                     << "the parity identity fails at |p| = " << np
@@ -1874,10 +1775,6 @@ void testM2LParityIdentity()
                 << "is a function of the physical (R, b) alone, so their "
                 << "columns must be bit-identical. A difference means "
                 << "something key-dependent leaked into the operator.";
-
-    std::printf( "[cartesian-taylor] m2l parity identity, p = 2: worst "
-                 "|lhs-rhs| / sum|b_{p+q} M_q| = %.3e over %d keys\n",
-                 worst_rel, nk );
 }
 
 //---------------------------------------------------------------------------//
@@ -1910,16 +1807,10 @@ void testM2LFusedVsFallback()
     constexpr int Ns = Basis::m2l_num_src_coeffs;
     constexpr int NCS = Basis::num_comp_slots;
 
-    const int n_levels = 4;
-    std::vector<double> unit_w( n_levels );
-    for ( int d = 0; d < n_levels; ++d )
-        unit_w[d] = 1.0 / static_cast<double>( 1 << d );
-
+    const auto unit_w = CT2::dyadicUnitW();
     const double eps = 0.025;
-    Canopy::M2LKernelParams kp;
-    kp.softening = eps;
 
-    // Every component an exact multiple of unit_w[n_levels-1] = 0.125.
+    // Every component an exact multiple of unit_w[3] = 0.125.
     const double c_t[3] = { 0.25, -0.5, 0.75 };
 
     const std::vector<CT2::M2LProbeKey> keys = {
@@ -1927,13 +1818,7 @@ void testM2LFusedVsFallback()
         { 0, 0, 2, -2, 1 },  { 3, 2, -6, 5, -2 } };
     const int nk = static_cast<int>( keys.size() );
 
-    auto aux = Basis::template build_aux_tables<Kokkos::HostSpace>( P, kp );
-
-    typename Basis::template m2l_operators_type<Kokkos::HostSpace> ops_h(
-        Kokkos::view_alloc( Kokkos::WithoutInitializing, "m2l_ops_h" ), Nco,
-        Ns, nk );
-    Basis::build_m2l_operators( keys.data(), nk, unit_w.data(), n_levels, kp,
-                                aux, ops_h );
+    const auto ops_h = CT2::buildHostOps<Basis>( keys, unit_w, eps );
 
     // Host cache -> device table, the shape DownwardSweep uses
     // (src/Canopy_DownwardSweep.hpp:621 and :630).
@@ -1952,17 +1837,12 @@ void testM2LFusedVsFallback()
     for ( int j = 0; j < nk; ++j )
         CT2::loadMoments<Basis>( M, j, M_ref, Nco );
 
-    double worst_pair = 0.0;
-
     for ( int j = 0; j < nk; ++j )
     {
-        const double w = unit_w[keys[j].max_d];
         // c_source = c_target + (ii,jj,kk) * unit_w[max_d]. Exact: every
         // term is a dyadic multiple of 0.125.
-        const double d_src_minus_tgt[3] = {
-            static_cast<double>( keys[j].ii ) * w,
-            static_cast<double>( keys[j].jj ) * w,
-            static_cast<double>( keys[j].kk ) * w };
+        double d_src_minus_tgt[3];
+        CT2::keyOffset( keys[j], unit_w, d_src_minus_tgt );
         const double c_s[3] = { c_t[0] + d_src_minus_tgt[0],
                                 c_t[1] + d_src_minus_tgt[1],
                                 c_t[2] + d_src_minus_tgt[2] };
@@ -1992,9 +1872,6 @@ void testM2LFusedVsFallback()
         for ( int s = 0; s < Nco; ++s )
             for ( int cs = 0; cs < NCS; ++cs )
             {
-                worst_pair = std::max(
-                    worst_pair, std::abs( h_fused( 0, s, cs ) -
-                                          h_fb( 0, s, cs ) ) );
                 ASSERT_EQ( h_fused( 0, s, cs ), h_fb( 0, s, cs ) )
                     << "the fused (table) M2L path and the per-pair "
                     << "m2l_translate fallback disagree for ONE pair, and "
@@ -2021,10 +1898,8 @@ void testM2LFusedVsFallback()
         CT2::CoeffView L_fb( "L_fb_multi", 1, Nco, NCS );
         for ( int j = 0; j < n_pairs; ++j )
         {
-            const double w = unit_w[keys[j].max_d];
-            const double dd[3] = { static_cast<double>( keys[j].ii ) * w,
-                                   static_cast<double>( keys[j].jj ) * w,
-                                   static_cast<double>( keys[j].kk ) * w };
+            double dd[3];
+            CT2::keyOffset( keys[j], unit_w, dd );
             CT2::runM2LTranslate<Basis>( M, j, dd, eps, L_fb, 0 );
         }
 
@@ -2045,11 +1920,6 @@ void testM2LFusedVsFallback()
                     << "per-pair atomic add in the same order. slot " << s
                     << ", comp_set_slot " << cs;
     }
-
-    std::printf( "[cartesian-taylor] m2l fused vs fallback, p = 2: worst "
-                 "|fused - fallback| = %.3e over %d keys (exact equality "
-                 "asserted) + a 3-pair accumulation\n",
-                 worst_pair, nk );
 }
 
 //---------------------------------------------------------------------------//
@@ -2069,9 +1939,6 @@ void testM2LFusedVsFallback()
 // probes inside |a| <= 0.48 of a half-width 0.5 box, so the configuration is
 // a nearly worst-case one for its W rather than a comfortable interior
 // sample.
-//
-// The achieved c is PRINTED at every separation, which is the number T4 needs
-// to know how much margin the 1e-3 accuracy bar has at p = 2.
 //---------------------------------------------------------------------------//
 void testM2LEndToEnd()
 {
@@ -2098,7 +1965,7 @@ void testM2LEndToEnd()
     const double seps[] = { 4.0, 8.0, 16.0 };
 
     // The pinned constant of the bound. MEASURED, not guessed: the achieved
-    // c printed below is 1.062, 0.987 and 0.939 at R/W = 8, 16 and 32
+    // c is 1.062, 0.987 and 0.939 at R/W = 8, 16 and 32
     // (flux f3YeTspuFk3q), so 1.25 sits about 18% above the worst of them and
     // leaves a factor 1.6 to 2.4 of margin on the error itself. Tight enough
     // that a field wrong by a factor of two fails it; loose enough that it is
@@ -2157,11 +2024,6 @@ void testM2LEndToEnd()
         const double bound = std::pow( c_bound * ratio, P + 1 );
         const double achieved_c =
             std::pow( rel, 1.0 / static_cast<double>( P + 1 ) ) / ratio;
-
-        std::printf( "[cartesian-taylor] m2l end-to-end p = 2: R/W = %4.1f "
-                     "(W = HALF-WIDTH %.3f, R = %.3f, eps = %.3f) rel err "
-                     "%.4e, bound (%.2f W/R)^3 = %.4e, achieved c = %.3f\n",
-                     sep / Wh, Wh, sep, eps, rel, c_bound, bound, achieved_c );
 
         ASSERT_LT( rel, bound )
             << "P2M -> M2L -> L2P misses the direct softened sum by more "

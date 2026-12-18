@@ -52,11 +52,10 @@ echo "=================="
 
 cd ${CANOPY_BUILD}
 
-# -V so the per-rank "[far-field-contract] ..." and "[laplace-solve] ..."
-# measurement lines reach this log even when every rank count passes. The
-# far-field lines carry the checked-slot count, the bit-identity count and the
-# fallback count; the Laplace ones carry n_unique_ops, the fallback count and
-# the cross-rank and direct-sum deviations the tolerances are pinned from.
+# -V so the per-rank "[laplace-solve] ..." measurement lines reach this log
+# even when every rank count passes. They carry n_unique_ops, the fallback
+# count and the cross-rank and direct-sum deviations the tolerances are pinned
+# from.
 echo "### FarFieldContract ###"
 ctest -V -R Canopy_Test_FarFieldContract_MPI_SERIAL
 rc_ffc=$?

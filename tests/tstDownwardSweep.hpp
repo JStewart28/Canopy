@@ -9,6 +9,8 @@
  * SPDX-License-Identifier: BSD-3-Clause                                    *
  ****************************************************************************/
 
+#include "CanopyTest_Common.hpp"
+
 #include "Canopy_CartesianTaylorBasis.hpp"
 #include "Canopy_CommunicationPlan.hpp"
 #include "Canopy_DownwardSweep.hpp"
@@ -27,7 +29,6 @@
 
 #include <algorithm>
 #include <array>
-#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
@@ -49,14 +50,7 @@ using namespace Canopy;
 namespace DownwardSweepTest
 {
 
-// Read CANOPY_MAC_THETA env var to allow rerunning tests at different MAC
-// values without rebuilding. Defaults to 0.5 (Canopy default).
-inline double get_test_mac_theta()
-{
-    if ( const char* s = std::getenv( "CANOPY_MAC_THETA" ) )
-        return std::atof( s );
-    return 0.5;
-}
+using CanopyTest::get_test_mac_theta;
 
 enum FieldIdx
 {
@@ -70,30 +64,253 @@ using Kernel = LaplaceKernel<double, P_ORDER>;
 using DataTypes =
     Cabana::MemberTypes<double[3], double[Kernel::num_components]>;
 using AoSoA_t = Cabana::AoSoA<DataTypes, TEST_MEMSPACE>;
-using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
 
-// Generate particles with random positions in [0, 1)^3 and strictly positive
-// charges in [0.1, 1.0] so the monopole moment is guaranteed non-zero.
-void generate_test_particles( AoSoA_t& particles, int num_particles, int rank )
+static_assert( std::is_same<typename DownwardSweep<TEST_MEMSPACE, TEST_EXECSPACE,
+                                                   Kernel>::coeff_view_type::
+                                array_layout,
+                            Kokkos::LayoutRight>::value,
+               "DownwardSweep::coeff_view_type must be LayoutRight" );
+static_assert( std::is_same<typename UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE,
+                                                 Kernel>::coeff_view_type::
+                                array_layout,
+                            Kokkos::LayoutRight>::value,
+               "UpwardSweep::coeff_view_type must be LayoutRight" );
+
+// Positions in [0, 1)^3 and strictly positive charges in [0.1, 1.0], so the
+// monopole moment is non-zero; seeded 42 + rank.
+inline void generate_uniform( AoSoA_t& particles, int num_particles )
 {
-    AoSoA_ht particles_h( "particles_h", num_particles );
-    auto h_pos = Cabana::slice<Position>( particles_h );
-    auto h_q = Cabana::slice<Charge>( particles_h );
+    int rank;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    CanopyTest::generate_uniform_charged<Position, Charge,
+                                         Kernel::num_components>(
+        particles, num_particles, 42 + rank, 0.1, 1.0 );
+}
 
-    std::mt19937 gen( 42 + rank );
-    std::uniform_real_distribution<double> pos_dist( 0.0, 1.0 );
-    std::uniform_real_distribution<double> q_dist( 0.1, 1.0 );
+// Sources uniform in [src_lo, src_hi)^3 with charges in [0.5, 1.5], then
+// zero-charge targets uniform in [tgt_lo, tgt_hi)^3, from one stream.
+inline void generate_two_clusters( AoSoA_t& particles, int num_sources,
+                                   int num_targets, unsigned seed,
+                                   double src_lo, double src_hi,
+                                   double tgt_lo, double tgt_hi )
+{
+    std::mt19937 gen( seed );
+    std::uniform_real_distribution<double> src_dist( src_lo, src_hi );
+    std::uniform_real_distribution<double> tgt_dist( tgt_lo, tgt_hi );
+    std::uniform_real_distribution<double> q_dist( 0.5, 1.5 );
+    CanopyTest::fill_particles(
+        particles, num_sources + num_targets,
+        [&]( auto& h, int i )
+        {
+            auto x = Cabana::slice<Position>( h );
+            const bool source = i < num_sources;
+            auto& dist = source ? src_dist : tgt_dist;
+            for ( int d = 0; d < 3; d++ )
+                x( i, d ) = dist( gen );
+            Cabana::slice<Charge>( h )( i, 0 ) = source ? q_dist( gen ) : 0.0;
+        } );
+}
 
-    for ( int i = 0; i < num_particles; i++ )
+// Tolerance for two solves of one problem: bit for bit on Kokkos::Serial,
+// 1e-12 relative elsewhere.
+template <class TEST_ES>
+constexpr double repeat_rel_tol()
+{
+#ifdef KOKKOS_ENABLE_SERIAL
+    if ( std::is_same<TEST_ES, Kokkos::Serial>::value )
+        return 0.0;
+#endif
+    return 1e-12;
+}
+
+// Largest |a - b| / max(1, |a|) over the first n potentials; a NaN counts
+// as HUGE_VAL.
+template <class HostPotential>
+double max_rel_diff( const HostPotential& ref, const HostPotential& got,
+                     int n )
+{
+    double m = 0.0;
+    for ( int p = 0; p < n; p++ )
     {
-        h_pos( i, 0 ) = pos_dist( gen );
-        h_pos( i, 1 ) = pos_dist( gen );
-        h_pos( i, 2 ) = pos_dist( gen );
-        h_q( i, 0 ) = q_dist( gen );
+        const double a = ref( p, 0 );
+        const double b = got( p, 0 );
+        const double r = std::abs( a - b ) / std::max( 1.0, std::abs( a ) );
+        m = std::isnan( r ) ? HUGE_VAL : std::max( m, r );
+    }
+    return m;
+}
+
+// Tree and plan parameters of a SweepFixture.
+struct TreeParams
+{
+    int ncrit = 32;
+    int max_depth = 6;
+    double tolerance = 0.1; // bounding-box padding and ncrit tolerance factor
+    int replication_depth = 2;
+    double mac_theta = get_test_mac_theta();
+    bool quantize_root_half_width = false;
+    int tree_balance_max_level_delta = TREE_BALANCE_OFF;
+    bool complete_octants = false;
+};
+
+// The pipeline the sweep tests run on: tree, partition, rebuild on the local
+// particles, communication plan, upward sweep, and the downward sweep set up
+// and ready to execute. Draw `particles`, then call setup(), or build_plan()
+// for the plan alone.
+template <class TEST_MS, class TEST_ES, class KernelT = Kernel>
+struct SweepFixture
+{
+    using kernel = KernelT;
+    // The particle AoSoA is fixed to Kernel's component count, so another
+    // far-field type would silently mis-size the charge slice.
+    static_assert( KernelT::num_components == Kernel::num_components,
+                   "SweepFixture: the far-field type's component count must "
+                   "match the particle AoSoA's charge extent" );
+
+    TreeParams p;
+    AoSoA_t particles{ "particles", 0 };
+    TreeBuilder<TEST_MS, TEST_ES> builder;
+    TreePartitioner<TEST_MS, TEST_ES> partitioner;
+    CommunicationPlan<TEST_MS, TEST_ES> comm_plan;
+    UpwardSweep<TEST_MS, TEST_ES, kernel> upward;
+    DownwardSweep<TEST_MS, TEST_ES, kernel> downward;
+    int num_local = 0;
+
+    explicit SweepFixture( const TreeParams& params = {} )
+        : p( params )
+        , builder( MPI_COMM_WORLD, p.ncrit, p.max_depth,
+                   std::array<double, 6>{ p.tolerance, p.tolerance,
+                                          p.tolerance, p.tolerance,
+                                          p.tolerance, p.tolerance },
+                   p.tolerance, p.quantize_root_half_width,
+                   p.tree_balance_max_level_delta, p.complete_octants )
+        , partitioner( MPI_COMM_WORLD, p.replication_depth )
+        , comm_plan( MPI_COMM_WORLD, p.mac_theta )
+        , upward( MPI_COMM_WORLD )
+        , downward( MPI_COMM_WORLD )
+    {
     }
 
-    particles.resize( num_particles );
-    Cabana::deep_copy( particles, particles_h );
+    void build_plan()
+    {
+        num_local = static_cast<int>( particles.size() );
+        plan_with( builder );
+    }
+
+    // softening > 0 hands both sweeps that Plummer length before setup(), as
+    // a basis whose operators need it (CartesianTaylorBasis) requires; 0
+    // leaves the sweeps' unsoftened default.
+    void setup( double softening = 0.0 )
+    {
+        if ( softening > 0.0 )
+        {
+            M2LKernelParams kernel_params;
+            kernel_params.softening = softening;
+            upward.set_m2l_kernel_params( kernel_params );
+            downward.set_m2l_kernel_params( kernel_params );
+        }
+        build_plan();
+        setup_sweeps( builder );
+    }
+
+    // Build the tree over the current particles with `tree`, partition, and
+    // set both sweeps up on it, keeping the downward sweep and its operator
+    // cache as Solver keeps its own across a rebuild.
+    void rebuild_with( TreeBuilder<TEST_MS, TEST_ES>& tree )
+    {
+        plan_with( tree );
+        setup_sweeps( tree );
+    }
+
+    void plan_with( TreeBuilder<TEST_MS, TEST_ES>& tree )
+    {
+        tree.build( Cabana::slice<Position>( particles ), num_local );
+        partitioner.partition( tree, particles, num_local );
+        num_local = partitioner.num_local_particles();
+        tree.build( Cabana::slice<Position>( particles ), num_local );
+        comm_plan.build( tree.cells(), partitioner.cell_owner_map(),
+                         p.replication_depth );
+    }
+
+    void setup_sweeps( TreeBuilder<TEST_MS, TEST_ES>& tree )
+    {
+        // As Solver::_push_root_half_width: a key_needs_level basis builds
+        // its operators from the per-depth widths this sets.
+        downward.set_root_half_width( tree.root_half_width() );
+        upward.setup( tree.cells(), partitioner.cell_owner_map(),
+                      tree.particle_keys(), num_local );
+        upward.execute( Cabana::slice<Charge>( particles ),
+                        Cabana::slice<Position>( particles ), comm_plan );
+        downward.invalidate_interaction_list();
+        downward.setup( upward, num_local, TopologyChange::Changed );
+    }
+
+    // One execute() into a zeroed potential; returns its host copy. The
+    // per-reason fallback tallies are set by build_interaction_list_device(),
+    // which execute() drives.
+    auto solve()
+    {
+        auto pot = downward.allocate_potential( num_local );
+        auto grad = downward.allocate_gradient( num_local );
+        Kokkos::deep_copy( pot, 0.0 );
+        downward.execute( upward.multipoles(),
+                          Cabana::slice<Position>( particles ), pot, grad,
+                          false, comm_plan );
+        return Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), pot );
+    }
+};
+
+// The potential `h_phi` at the zero-charge particles (targets) against the
+// direct Coulomb sum over the charged ones (sources), with every rank's
+// particles gathered on rank 0 and checked there:
+//   phi_ref(j) = sum_{i = sources} q_i / |r_j - r_i|
+template <class Fixture, class HostPotential>
+void expectMatchesDirectSum( const Fixture& fix, const HostPotential& h_phi,
+                             double error_tol, const char* what )
+{
+    std::vector<double> phi_local( fix.num_local );
+    for ( int i = 0; i < fix.num_local; i++ )
+        phi_local[i] = h_phi( i, 0 );
+    const auto pos = CanopyTest::gatherv_to_root( CanopyTest::to_host_vector(
+        Cabana::slice<Position>( fix.particles ), fix.num_local ) );
+    const auto q = CanopyTest::gatherv_to_root( CanopyTest::to_host_vector(
+        Cabana::slice<Charge>( fix.particles ), fix.num_local ) );
+    const auto phi = CanopyTest::gatherv_to_root( phi_local );
+
+    int rank;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    if ( rank != 0 )
+        return;
+
+    double max_rel_err = 0.0;
+    int n_checked = 0;
+    for ( std::size_t t = 0; t < q.size(); t++ )
+    {
+        if ( q[t] != 0.0 )
+            continue;
+        double ref = 0.0;
+        for ( std::size_t s = 0; s < q.size(); s++ )
+        {
+            if ( q[s] == 0.0 )
+                continue;
+            const double dx = pos[3 * t + 0] - pos[3 * s + 0];
+            const double dy = pos[3 * t + 1] - pos[3 * s + 1];
+            const double dz = pos[3 * t + 2] - pos[3 * s + 2];
+            const double dist = std::sqrt( dx * dx + dy * dy + dz * dz );
+            if ( dist > 0.0 )
+                ref += q[s] / dist;
+        }
+        const double rel_err = ( std::abs( ref ) > 1e-14 )
+                                   ? std::abs( phi[t] - ref ) / std::abs( ref )
+                                   : std::abs( phi[t] - ref );
+        max_rel_err = std::max( max_rel_err, rel_err );
+        n_checked++;
+    }
+
+    EXPECT_GT( n_checked, 0 ) << what << ": no target particles";
+    EXPECT_LT( max_rel_err, error_tol )
+        << what << ": FMM L2P deviates from the direct Coulomb sum; "
+        << "max relative error = " << max_rel_err;
 }
 
 } // namespace DownwardSweepTest
@@ -123,67 +340,24 @@ void testZeroChargesGiveZeroLocalsAndPotential( int num_particles_per_rank,
     int rank;
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
 
-    AoSoA_ht particles_h( "particles_h", num_particles_per_rank );
-    {
-        auto h_pos = Cabana::slice<Position>( particles_h );
-        auto h_q = Cabana::slice<Charge>( particles_h );
-
-        std::mt19937 gen( 42 + rank );
-        std::uniform_real_distribution<double> pos_dist( 0.0, 1.0 );
-
-        for ( int i = 0; i < num_particles_per_rank; i++ )
-        {
-            h_pos( i, 0 ) = pos_dist( gen );
-            h_pos( i, 1 ) = pos_dist( gen );
-            h_pos( i, 2 ) = pos_dist( gen );
-            h_q( i, 0 ) = 0.0;
-        }
-    }
-
-    AoSoA_t particles( "particles", num_particles_per_rank );
-    Cabana::deep_copy( particles, particles_h );
-
-    auto positions = Cabana::slice<Position>( particles );
-    auto charges = Cabana::slice<Charge>( particles );
-
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
-        MPI_COMM_WORLD, ncrit, max_depth, std::array<double, 6>{tolerance, tolerance, tolerance, tolerance, tolerance, tolerance}, tolerance );
-    builder.build( positions, num_particles_per_rank );
-
-    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
-        MPI_COMM_WORLD, replication_depth );
-    partitioner.partition( builder, particles, num_particles_per_rank );
-    int num_local = partitioner.num_local_particles();
-
-    positions = Cabana::slice<Position>( particles );
-    charges = Cabana::slice<Charge>( particles );
-    builder.build( positions, num_local );
-
-    CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
-        MPI_COMM_WORLD, get_test_mac_theta() );
-    comm_plan.build( builder.cells(),
-                     partitioner.cell_owner_map(), replication_depth );
-
-    UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> upward( MPI_COMM_WORLD );
-    upward.setup( builder.cells(), partitioner.cell_owner_map(),
-                  builder.particle_keys(), num_local );
-    upward.execute( charges, positions, comm_plan );
-
-    DownwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> downward(
-        MPI_COMM_WORLD );
-    downward.setup( upward, num_local,
-        TopologyChange::Changed );
-
-    auto potential = downward.allocate_potential( num_local );
-    auto gradient = downward.allocate_gradient( num_local );
-    Kokkos::deep_copy( potential, 0.0 );
-
-    downward.execute( upward.multipoles(), positions, potential, gradient,
-                      false, comm_plan );
+    SweepFixture<TEST_MEMSPACE, TEST_EXECSPACE> fix(
+        { ncrit, max_depth, tolerance, replication_depth } );
+    std::mt19937 gen( 42 + rank );
+    std::uniform_real_distribution<double> pos_dist( 0.0, 1.0 );
+    CanopyTest::fill_particles( fix.particles, num_particles_per_rank,
+                                [&]( auto& h, int i )
+                                {
+                                    auto x = Cabana::slice<Position>( h );
+                                    for ( int d = 0; d < 3; d++ )
+                                        x( i, d ) = pos_dist( gen );
+                                    Cabana::slice<Charge>( h )( i, 0 ) = 0.0;
+                                } );
+    fix.setup();
+    const auto h_phi = fix.solve();
 
     // All local coefficients must be zero
     auto h_L = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                    downward.locals() );
+                                                    fix.downward.locals() );
     const int num_cells = static_cast<int>( h_L.extent( 0 ) );
     for ( int c = 0; c < num_cells; c++ )
         for ( int idx = 0; idx < Kernel::num_coeffs_per_cell; idx++ )
@@ -195,118 +369,9 @@ void testZeroChargesGiveZeroLocalsAndPotential( int num_particles_per_rank,
         }
 
     // All particle potentials must be zero
-    auto h_phi =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), potential );
-    for ( int p = 0; p < num_local; p++ )
+    for ( int p = 0; p < fix.num_local; p++ )
         EXPECT_EQ( h_phi( p, 0 ), 0.0 )
             << "Non-zero potential at particle " << p << " with zero charges";
-}
-
-//---------------------------------------------------------------------------//
-/**
- * Verify that non-zero particle charges produce at least one non-zero local
- * coefficient and at least one non-zero particle potential.
- *
- * With strictly positive charges the upward sweep produces non-zero
- * multipoles. The M2L step must propagate these into non-zero local
- * contributions at cells with non-empty interaction lists. L2P must then
- * produce a non-zero potential at those cells' particles. An all-zero result
- * indicates the sweep is not processing any interaction-list entries or the
- * storage is not being read correctly.
- *
- * The check is global (MPI_Allreduce over ranks) so the test passes even
- * when a single rank happens to own no cells with non-trivial interaction
- * lists.
- *
- * Checks:
- *   1. The global maximum absolute local coefficient is > 0.
- *   2. The global maximum absolute particle potential is > 0.
- */
-void testLocalsAndPotentialNonzeroAfterExecute( int num_particles_per_rank,
-                                                int ncrit, int max_depth,
-                                                double tolerance,
-                                                int replication_depth )
-{
-    using namespace DownwardSweepTest;
-
-    int rank;
-    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-
-    AoSoA_t particles( "particles", num_particles_per_rank );
-    generate_test_particles( particles, num_particles_per_rank, rank );
-
-    auto positions = Cabana::slice<Position>( particles );
-    auto charges = Cabana::slice<Charge>( particles );
-
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
-        MPI_COMM_WORLD, ncrit, max_depth, std::array<double, 6>{tolerance, tolerance, tolerance, tolerance, tolerance, tolerance}, tolerance );
-    builder.build( positions, num_particles_per_rank );
-
-    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
-        MPI_COMM_WORLD, replication_depth );
-    partitioner.partition( builder, particles, num_particles_per_rank );
-    int num_local = partitioner.num_local_particles();
-
-    positions = Cabana::slice<Position>( particles );
-    charges = Cabana::slice<Charge>( particles );
-    builder.build( positions, num_local );
-
-    CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
-        MPI_COMM_WORLD, get_test_mac_theta() );
-    comm_plan.build( builder.cells(),
-                     partitioner.cell_owner_map(), replication_depth );
-
-    UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> upward( MPI_COMM_WORLD );
-    upward.setup( builder.cells(), partitioner.cell_owner_map(),
-                  builder.particle_keys(), num_local );
-    upward.execute( charges, positions, comm_plan );
-
-    DownwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> downward(
-        MPI_COMM_WORLD );
-    downward.setup( upward, num_local,
-        TopologyChange::Changed );
-
-    auto potential = downward.allocate_potential( num_local );
-    auto gradient = downward.allocate_gradient( num_local );
-    Kokkos::deep_copy( potential, 0.0 );
-
-    downward.execute( upward.multipoles(), positions, potential, gradient,
-                      false, comm_plan );
-
-    // Reduce max |local| across all ranks
-    auto h_L = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                    downward.locals() );
-    const int num_cells = static_cast<int>( h_L.extent( 0 ) );
-    double local_max_abs = 0.0;
-    for ( int c = 0; c < num_cells; c++ )
-        for ( int idx = 0; idx < Kernel::num_coeffs_per_cell; idx++ )
-        {
-            const auto v = h_L( c, idx, 0 );
-            const double m =
-                std::sqrt( v.real() * v.real() + v.imag() * v.imag() );
-            if ( m > local_max_abs )
-                local_max_abs = m;
-        }
-
-    double global_max_local = 0.0;
-    MPI_Allreduce( &local_max_abs, &global_max_local, 1, MPI_DOUBLE, MPI_MAX,
-                   MPI_COMM_WORLD );
-    EXPECT_GT( global_max_local, 0.0 )
-        << "All local coefficients are zero after sweep with non-zero charges";
-
-    // Reduce max |potential| across all ranks
-    auto h_phi =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), potential );
-    double local_phi_max = 0.0;
-    for ( int p = 0; p < num_local; p++ )
-        if ( std::abs( h_phi( p, 0 ) ) > local_phi_max )
-            local_phi_max = std::abs( h_phi( p, 0 ) );
-
-    double global_phi_max = 0.0;
-    MPI_Allreduce( &local_phi_max, &global_phi_max, 1, MPI_DOUBLE, MPI_MAX,
-                   MPI_COMM_WORLD );
-    EXPECT_GT( global_phi_max, 0.0 )
-        << "All potentials are zero after sweep with non-zero charges";
 }
 
 //---------------------------------------------------------------------------//
@@ -330,66 +395,23 @@ void testIdempotentExecution( int num_particles_per_rank, int ncrit,
 {
     using namespace DownwardSweepTest;
 
-    int rank;
-    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    SweepFixture<TEST_MEMSPACE, TEST_EXECSPACE> fix(
+        { ncrit, max_depth, tolerance, replication_depth } );
+    generate_uniform( fix.particles, num_particles_per_rank );
+    fix.setup();
 
-    AoSoA_t particles( "particles", num_particles_per_rank );
-    generate_test_particles( particles, num_particles_per_rank, rank );
-
-    auto positions = Cabana::slice<Position>( particles );
-    auto charges = Cabana::slice<Charge>( particles );
-
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
-        MPI_COMM_WORLD, ncrit, max_depth, std::array<double, 6>{tolerance, tolerance, tolerance, tolerance, tolerance, tolerance}, tolerance );
-    builder.build( positions, num_particles_per_rank );
-
-    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
-        MPI_COMM_WORLD, replication_depth );
-    partitioner.partition( builder, particles, num_particles_per_rank );
-    int num_local = partitioner.num_local_particles();
-
-    positions = Cabana::slice<Position>( particles );
-    charges = Cabana::slice<Charge>( particles );
-    builder.build( positions, num_local );
-
-    CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
-        MPI_COMM_WORLD, get_test_mac_theta() );
-    comm_plan.build( builder.cells(),
-                     partitioner.cell_owner_map(), replication_depth );
-
-    UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> upward( MPI_COMM_WORLD );
-    upward.setup( builder.cells(), partitioner.cell_owner_map(),
-                  builder.particle_keys(), num_local );
-    upward.execute( charges, positions, comm_plan );
-
-    DownwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> downward(
-        MPI_COMM_WORLD );
-    downward.setup( upward, num_local,
-        TopologyChange::Changed );
-
-    // First execute — snapshot locals and potential
-    auto potential1 = downward.allocate_potential( num_local );
-    auto gradient1 = downward.allocate_gradient( num_local );
-    Kokkos::deep_copy( potential1, 0.0 );
-    downward.execute( upward.multipoles(), positions, potential1, gradient1,
-                      false, comm_plan );
-
-    auto h_L1 = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                     downward.locals() );
-    auto h_phi1 =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), potential1 );
+    // First execute — snapshot locals and potential. create_mirror always
+    // allocates; create_mirror_view would alias downward.locals() on a host
+    // memory space, and the comparison would be against itself.
+    const auto h_phi1 = fix.solve();
+    auto h_L1 =
+        Kokkos::create_mirror( Kokkos::HostSpace(), fix.downward.locals() );
+    Kokkos::deep_copy( h_L1, fix.downward.locals() );
 
     // Second execute — must give bit-identical results
-    auto potential2 = downward.allocate_potential( num_local );
-    auto gradient2 = downward.allocate_gradient( num_local );
-    Kokkos::deep_copy( potential2, 0.0 );
-    downward.execute( upward.multipoles(), positions, potential2, gradient2,
-                      false, comm_plan );
-
+    const auto h_phi2 = fix.solve();
     auto h_L2 = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                     downward.locals() );
-    auto h_phi2 =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), potential2 );
+                                                     fix.downward.locals() );
 
     const int num_cells = static_cast<int>( h_L1.extent( 0 ) );
     for ( int c = 0; c < num_cells; c++ )
@@ -401,7 +423,7 @@ void testIdempotentExecution( int num_particles_per_rank, int ncrit,
                 << "Local imag mismatch at cell " << c << " coeff " << idx;
         }
 
-    for ( int p = 0; p < num_local; p++ )
+    for ( int p = 0; p < fix.num_local; p++ )
         EXPECT_EQ( h_phi1( p, 0 ), h_phi2( p, 0 ) )
             << "Potential mismatch at particle " << p
             << " between first and second execute()";
@@ -410,9 +432,10 @@ void testIdempotentExecution( int num_particles_per_rank, int ncrit,
 //---------------------------------------------------------------------------//
 /**
  * Verify that the FMM far-field potential at target particles approximates
- * the direct Coulomb sum from a well-separated source cluster (single rank).
+ * the direct Coulomb sum from a well-separated source cluster, at any rank
+ * count.
  *
- * Setup:
+ * Setup, per rank (seed 777 + rank, so the populations scale with nprocs):
  *   Sources: particles in [0.0, 0.2]^3, charges in [0.5, 1.5].
  *   Targets: particles in [0.8, 1.0]^3, charges = 0 (no P2M contribution).
  *
@@ -422,365 +445,28 @@ void testIdempotentExecution( int num_particles_per_rank, int ncrit,
  * cell; these two cells are in each other's interaction list (their depth-1
  * parents are adjacent). M2L translates the source multipole to the target
  * cell local; L2L propagates the local to the target leaves; L2P evaluates
- * it at each target particle.
+ * it at each target particle. On several ranks, exchange_multipoles_for_m2l
+ * communicates source cell multipoles to the ranks that own target cells.
  *
- * The direct reference for target particle j is:
- *   phi_ref(j) = sum_{i = sources} q_i / |r_j - r_i|
- *
- * Checks (single-rank runs only):
- *   1. At least one target particle exists in the post-partition data.
+ * Checks (on rank 0, over every rank's particles):
+ *   1. At least one target particle exists.
  *   2. Max relative error over all target particles is below error_tol.
  */
-void testL2PApproximatesDirectSumSingleRank( int num_sources, int num_targets,
-                                             int ncrit, int max_depth,
-                                             double tolerance,
-                                             int replication_depth,
-                                             double error_tol )
+void testL2PApproximatesDirectSum( int num_sources, int num_targets,
+                                   int ncrit, int max_depth, double tolerance,
+                                   int replication_depth, double error_tol )
 {
     using namespace DownwardSweepTest;
 
-    int rank, nprocs;
+    int rank;
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
 
-    if ( nprocs != 1 )
-        return;
-
-    const int N = num_sources + num_targets;
-
-    AoSoA_ht particles_h( "particles_h", N );
-    {
-        auto h_pos = Cabana::slice<Position>( particles_h );
-        auto h_q = Cabana::slice<Charge>( particles_h );
-
-        std::mt19937 gen( 777 );
-        std::uniform_real_distribution<double> src_dist( 0.0, 0.2 );
-        std::uniform_real_distribution<double> tgt_dist( 0.8, 1.0 );
-        std::uniform_real_distribution<double> q_dist( 0.5, 1.5 );
-
-        for ( int i = 0; i < num_sources; i++ )
-        {
-            h_pos( i, 0 ) = src_dist( gen );
-            h_pos( i, 1 ) = src_dist( gen );
-            h_pos( i, 2 ) = src_dist( gen );
-            h_q( i, 0 ) = q_dist( gen );
-        }
-        for ( int i = num_sources; i < N; i++ )
-        {
-            h_pos( i, 0 ) = tgt_dist( gen );
-            h_pos( i, 1 ) = tgt_dist( gen );
-            h_pos( i, 2 ) = tgt_dist( gen );
-            h_q( i, 0 ) = 0.0;
-        }
-    }
-
-    AoSoA_t particles( "particles", N );
-    Cabana::deep_copy( particles, particles_h );
-
-    auto positions = Cabana::slice<Position>( particles );
-    auto charges = Cabana::slice<Charge>( particles );
-
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
-        MPI_COMM_WORLD, ncrit, max_depth, std::array<double, 6>{tolerance, tolerance, tolerance, tolerance, tolerance, tolerance}, tolerance );
-    builder.build( positions, N );
-
-    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
-        MPI_COMM_WORLD, replication_depth );
-    partitioner.partition( builder, particles, N );
-    int num_local = partitioner.num_local_particles();
-
-    positions = Cabana::slice<Position>( particles );
-    charges = Cabana::slice<Charge>( particles );
-    builder.build( positions, num_local );
-
-    CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
-        MPI_COMM_WORLD, get_test_mac_theta() );
-    comm_plan.build( builder.cells(),
-                     partitioner.cell_owner_map(), replication_depth );
-
-    UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> upward( MPI_COMM_WORLD );
-    upward.setup( builder.cells(), partitioner.cell_owner_map(),
-                  builder.particle_keys(), num_local );
-    upward.execute( charges, positions, comm_plan );
-
-    DownwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> downward(
-        MPI_COMM_WORLD );
-    downward.setup( upward, num_local,
-        TopologyChange::Changed );
-
-    auto potential = downward.allocate_potential( num_local );
-    auto gradient = downward.allocate_gradient( num_local );
-    Kokkos::deep_copy( potential, 0.0 );
-
-    downward.execute( upward.multipoles(), positions, potential, gradient,
-                      false, comm_plan );
-
-    // Copy positions, charges, and potential to host for comparison
-    Kokkos::View<double* [3], TEST_MEMSPACE> d_pos( "d_pos", num_local );
-    Kokkos::View<double*, TEST_MEMSPACE> d_crg( "d_crg", num_local );
-    Kokkos::parallel_for(
-        "CopyForRef", Kokkos::RangePolicy<TEST_EXECSPACE>( 0, num_local ),
-        KOKKOS_LAMBDA( int i ) {
-            d_pos( i, 0 ) = positions( i, 0 );
-            d_pos( i, 1 ) = positions( i, 1 );
-            d_pos( i, 2 ) = positions( i, 2 );
-            d_crg( i ) = charges( i, 0 );
-        } );
-    Kokkos::fence();
-
-    auto h_pos =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), d_pos );
-    auto h_crg =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), d_crg );
-    auto h_phi =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), potential );
-
-    // For each target particle (charge == 0), compare FMM potential to
-    // direct sum over all source particles (charge != 0).
-    double max_rel_err = 0.0;
-    int n_checked = 0;
-    for ( int p = 0; p < num_local; p++ )
-    {
-        if ( h_crg( p ) != 0.0 )
-            continue;
-
-        const double tx = h_pos( p, 0 );
-        const double ty = h_pos( p, 1 );
-        const double tz = h_pos( p, 2 );
-
-        double ref = 0.0;
-        for ( int s = 0; s < num_local; s++ )
-        {
-            if ( h_crg( s ) == 0.0 )
-                continue;
-            const double dx = tx - h_pos( s, 0 );
-            const double dy = ty - h_pos( s, 1 );
-            const double dz = tz - h_pos( s, 2 );
-            const double dist = std::sqrt( dx * dx + dy * dy + dz * dz );
-            if ( dist > 0.0 )
-                ref += h_crg( s ) / dist;
-        }
-
-        const double fmm = h_phi( p, 0 );
-        const double rel_err = ( std::abs( ref ) > 1e-14 )
-                                   ? std::abs( fmm - ref ) / std::abs( ref )
-                                   : std::abs( fmm - ref );
-
-        if ( rel_err > max_rel_err )
-            max_rel_err = rel_err;
-        n_checked++;
-    }
-
-    EXPECT_GT( n_checked, 0 )
-        << "No target particles found; check two-cluster placement";
-    EXPECT_LT( max_rel_err, error_tol )
-        << "FMM L2P deviates from direct Coulomb sum; "
-           "max relative error = "
-        << max_rel_err;
-}
-
-//---------------------------------------------------------------------------//
-/**
- * Verify that the FMM far-field potential approximates the direct Coulomb sum
- * for the two-cluster setup on multiple MPI ranks.
- *
- * The geometry and physics are the same as
- * testL2PApproximatesDirectSumSingleRank. This test is silently skipped on a
- * single rank; the single-rank case is covered by
- * testL2PApproximatesDirectSumSingleRank.
- *
- * After partitioning, exchange_multipoles_for_m2l communicates source cell
- * multipoles to the ranks that own target cells. Each rank evaluates L2P at
- * its local target particles. MPI_Gatherv collects all particle data on
- * rank 0, which computes the global reference and checks accuracy.
- *
- * Checks (on rank 0 only; all other ranks participate in the gather):
- *   1. At least one target particle exists in the gathered data.
- *   2. Max relative error over all target particles is below error_tol.
- */
-void testL2PApproximatesDirectSumMultiRank( int num_sources, int num_targets,
-                                            int ncrit, int max_depth,
-                                            double tolerance,
-                                            int replication_depth,
-                                            double error_tol )
-{
-    using namespace DownwardSweepTest;
-
-    int rank, nprocs;
-    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
-
-    if ( nprocs == 1 )
-        return;
-
-    const int N = num_sources + num_targets;
-
-    // Each rank generates a distinct set of particles in the two-cluster
-    // geometry so that the total source/target populations scale with nprocs.
-    AoSoA_ht particles_h( "particles_h", N );
-    {
-        auto h_pos = Cabana::slice<Position>( particles_h );
-        auto h_q = Cabana::slice<Charge>( particles_h );
-
-        std::mt19937 gen( 777 + rank );
-        std::uniform_real_distribution<double> src_dist( 0.0, 0.2 );
-        std::uniform_real_distribution<double> tgt_dist( 0.8, 1.0 );
-        std::uniform_real_distribution<double> q_dist( 0.5, 1.5 );
-
-        for ( int i = 0; i < num_sources; i++ )
-        {
-            h_pos( i, 0 ) = src_dist( gen );
-            h_pos( i, 1 ) = src_dist( gen );
-            h_pos( i, 2 ) = src_dist( gen );
-            h_q( i, 0 ) = q_dist( gen );
-        }
-        for ( int i = num_sources; i < N; i++ )
-        {
-            h_pos( i, 0 ) = tgt_dist( gen );
-            h_pos( i, 1 ) = tgt_dist( gen );
-            h_pos( i, 2 ) = tgt_dist( gen );
-            h_q( i, 0 ) = 0.0;
-        }
-    }
-
-    AoSoA_t particles( "particles", N );
-    Cabana::deep_copy( particles, particles_h );
-
-    auto positions = Cabana::slice<Position>( particles );
-    auto charges = Cabana::slice<Charge>( particles );
-
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
-        MPI_COMM_WORLD, ncrit, max_depth, std::array<double, 6>{tolerance, tolerance, tolerance, tolerance, tolerance, tolerance}, tolerance );
-    builder.build( positions, N );
-
-    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
-        MPI_COMM_WORLD, replication_depth );
-    partitioner.partition( builder, particles, N );
-    int num_local = partitioner.num_local_particles();
-
-    positions = Cabana::slice<Position>( particles );
-    charges = Cabana::slice<Charge>( particles );
-    builder.build( positions, num_local );
-
-    CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
-        MPI_COMM_WORLD, get_test_mac_theta() );
-    comm_plan.build( builder.cells(),
-                     partitioner.cell_owner_map(), replication_depth );
-
-    UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> upward( MPI_COMM_WORLD );
-    upward.setup( builder.cells(), partitioner.cell_owner_map(),
-                  builder.particle_keys(), num_local );
-    upward.execute( charges, positions, comm_plan );
-
-    DownwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> downward(
-        MPI_COMM_WORLD );
-    downward.setup( upward, num_local,
-        TopologyChange::Changed );
-
-    auto potential = downward.allocate_potential( num_local );
-    auto gradient = downward.allocate_gradient( num_local );
-    Kokkos::deep_copy( potential, 0.0 );
-
-    downward.execute( upward.multipoles(), positions, potential, gradient,
-                      false, comm_plan );
-
-    // Copy local data to host
-    Kokkos::View<double* [3], TEST_MEMSPACE> d_pos( "d_pos", num_local );
-    Kokkos::View<double*, TEST_MEMSPACE> d_crg( "d_crg", num_local );
-    Kokkos::parallel_for(
-        "CopyForRef", Kokkos::RangePolicy<TEST_EXECSPACE>( 0, num_local ),
-        KOKKOS_LAMBDA( int i ) {
-            d_pos( i, 0 ) = positions( i, 0 );
-            d_pos( i, 1 ) = positions( i, 1 );
-            d_pos( i, 2 ) = positions( i, 2 );
-            d_crg( i ) = charges( i, 0 );
-        } );
-    Kokkos::fence();
-
-    auto h_pos_l =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), d_pos );
-    auto h_crg_l =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), d_crg );
-    auto h_phi_l =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), potential );
-
-    // Pack each particle as (x, y, z, charge, potential) for gathering
-    std::vector<double> local_buf( 5 * num_local );
-    for ( int i = 0; i < num_local; i++ )
-    {
-        local_buf[5 * i + 0] = h_pos_l( i, 0 );
-        local_buf[5 * i + 1] = h_pos_l( i, 1 );
-        local_buf[5 * i + 2] = h_pos_l( i, 2 );
-        local_buf[5 * i + 3] = h_crg_l( i );
-        local_buf[5 * i + 4] = h_phi_l( i, 0 );
-    }
-
-    std::vector<int> all_num_local( nprocs, 0 );
-    MPI_Gather( &num_local, 1, MPI_INT, all_num_local.data(), 1, MPI_INT, 0,
-                MPI_COMM_WORLD );
-
-    int total_particles = 0;
-    std::vector<int> counts( nprocs, 0 ), displs( nprocs, 0 );
-    std::vector<double> gathered;
-
-    if ( rank == 0 )
-    {
-        for ( int r = 0; r < nprocs; r++ )
-        {
-            counts[r] = 5 * all_num_local[r];
-            total_particles += all_num_local[r];
-        }
-        for ( int r = 1; r < nprocs; r++ )
-            displs[r] = displs[r - 1] + counts[r - 1];
-        gathered.resize( 5 * total_particles );
-    }
-
-    MPI_Gatherv( local_buf.data(), 5 * num_local, MPI_DOUBLE, gathered.data(),
-                 counts.data(), displs.data(), MPI_DOUBLE, 0, MPI_COMM_WORLD );
-
-    if ( rank == 0 )
-    {
-        double max_rel_err = 0.0;
-        int n_checked = 0;
-
-        for ( int p = 0; p < total_particles; p++ )
-        {
-            if ( gathered[5 * p + 3] != 0.0 )
-                continue; // source particle — skip
-
-            const double tx = gathered[5 * p + 0];
-            const double ty = gathered[5 * p + 1];
-            const double tz = gathered[5 * p + 2];
-
-            double ref = 0.0;
-            for ( int s = 0; s < total_particles; s++ )
-            {
-                if ( gathered[5 * s + 3] == 0.0 )
-                    continue;
-                const double dx = tx - gathered[5 * s + 0];
-                const double dy = ty - gathered[5 * s + 1];
-                const double dz = tz - gathered[5 * s + 2];
-                const double dist = std::sqrt( dx * dx + dy * dy + dz * dz );
-                if ( dist > 0.0 )
-                    ref += gathered[5 * s + 3] / dist;
-            }
-
-            const double fmm = gathered[5 * p + 4];
-            const double rel_err = ( std::abs( ref ) > 1e-14 )
-                                       ? std::abs( fmm - ref ) / std::abs( ref )
-                                       : std::abs( fmm - ref );
-
-            if ( rel_err > max_rel_err )
-                max_rel_err = rel_err;
-            n_checked++;
-        }
-
-        EXPECT_GT( n_checked, 0 ) << "No target particles gathered on rank 0";
-        EXPECT_LT( max_rel_err, error_tol )
-            << "FMM L2P multi-rank deviates from direct Coulomb sum; "
-               "max relative error = "
-            << max_rel_err;
-    }
+    SweepFixture<TEST_MEMSPACE, TEST_EXECSPACE> fix(
+        { ncrit, max_depth, tolerance, replication_depth } );
+    generate_two_clusters( fix.particles, num_sources, num_targets,
+                           777 + rank, 0.0, 0.2, 0.8, 1.0 );
+    fix.setup();
+    expectMatchesDirectSum( fix, fix.solve(), error_tol, "two clusters" );
 }
 
 //---------------------------------------------------------------------------//
@@ -803,10 +489,10 @@ void testL2PApproximatesDirectSumMultiRank( int num_sources, int num_targets,
  *       interactions; overlap means the same source-target pair is being
  *       evaluated twice.
  *
- * These invariants catch the failure mode of the previous probe-point
- * neighbor finder: probes at ±2*hw misidentify adjacency on adaptive
- * trees, producing asymmetric "B in A's list but not A in B's list"
- * pairs and overlapping near/far classification.
+ * These invariants catch the failure mode of a probe-point neighbor finder:
+ * probes at ±2*hw misidentify adjacency on adaptive trees, producing
+ * asymmetric "B in A's list but not A in B's list" pairs and overlapping
+ * near/far classification.
  *
  * This test runs single-rank only so all cells are visible to the checks.
  */
@@ -815,42 +501,24 @@ void testM2LListInvariants( int num_particles, int ncrit, int max_depth,
 {
     using namespace DownwardSweepTest;
 
-    int rank, nprocs;
-    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    int nprocs;
     MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
 
     if ( nprocs != 1 )
         return;
 
-    AoSoA_t particles( "particles", num_particles );
-    generate_test_particles( particles, num_particles, rank );
+    SweepFixture<TEST_MEMSPACE, TEST_EXECSPACE> fix(
+        { ncrit, max_depth, tolerance, replication_depth } );
+    generate_uniform( fix.particles, num_particles );
+    fix.build_plan();
 
-    auto positions = Cabana::slice<Position>( particles );
-
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
-        MPI_COMM_WORLD, ncrit, max_depth, std::array<double, 6>{tolerance, tolerance, tolerance, tolerance, tolerance, tolerance}, tolerance );
-    builder.build( positions, num_particles );
-
-    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
-        MPI_COMM_WORLD, replication_depth );
-    partitioner.partition( builder, particles, num_particles );
-    int num_local = partitioner.num_local_particles();
-
-    positions = Cabana::slice<Position>( particles );
-    builder.build( positions, num_local );
-
-    CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
-        MPI_COMM_WORLD, get_test_mac_theta() );
-    comm_plan.build( builder.cells(),
-                     partitioner.cell_owner_map(), replication_depth );
-
-    const auto& ilists = comm_plan.m2l_interaction_lists();
-    const auto& p2p_lists = comm_plan.p2p_plan().neighbor_lists;
+    const auto& ilists = fix.comm_plan.m2l_interaction_lists();
+    const auto& p2p_lists = fix.comm_plan.p2p_plan().neighbor_lists;
 
     // Build a depth lookup from the cell list.
     std::unordered_map<MortonKey, int> depth_of;
     std::unordered_map<MortonKey, bool> is_leaf_of;
-    for ( const auto& ci : builder.cells() )
+    for ( const auto& ci : fix.builder.cells() )
     {
         depth_of[ci.key] = ci.depth;
         is_leaf_of[ci.key] = ci.is_leaf;
@@ -946,11 +614,11 @@ void testM2LListInvariants( int num_particles, int ncrit, int max_depth,
  * sparse target region in [0.6, 1.0]^3 (refines shallowly). Cells of
  * different sizes neighbor each other across the cluster boundary, so the
  * M2L interaction list at fine target/source cells must include coarser
- * cells from the opposite side. This is the regime where the previous
- * probe-point neighbor finder produced incorrect lists.
+ * cells from the opposite side. This is the regime where a probe-point
+ * neighbor finder produces incorrect lists.
  *
  * Same direct-sum reference and tolerance check as the uniform two-cluster
- * variants. Single-rank only.
+ * test. Single-rank only.
  */
 void testL2PApproximatesDirectSumAdaptive( int num_dense_sources,
                                            int num_sparse_targets, int ncrit,
@@ -960,142 +628,18 @@ void testL2PApproximatesDirectSumAdaptive( int num_dense_sources,
 {
     using namespace DownwardSweepTest;
 
-    int rank, nprocs;
-    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    int nprocs;
     MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
 
     if ( nprocs != 1 )
         return;
 
-    const int N = num_dense_sources + num_sparse_targets;
-
-    AoSoA_ht particles_h( "particles_h", N );
-    {
-        auto h_pos = Cabana::slice<Position>( particles_h );
-        auto h_q = Cabana::slice<Charge>( particles_h );
-
-        std::mt19937 gen( 31337 );
-        std::uniform_real_distribution<double> dense_dist( 0.0, 0.15 );
-        std::uniform_real_distribution<double> sparse_dist( 0.6, 1.0 );
-        std::uniform_real_distribution<double> q_dist( 0.5, 1.5 );
-
-        for ( int i = 0; i < num_dense_sources; i++ )
-        {
-            h_pos( i, 0 ) = dense_dist( gen );
-            h_pos( i, 1 ) = dense_dist( gen );
-            h_pos( i, 2 ) = dense_dist( gen );
-            h_q( i, 0 ) = q_dist( gen );
-        }
-        for ( int i = num_dense_sources; i < N; i++ )
-        {
-            h_pos( i, 0 ) = sparse_dist( gen );
-            h_pos( i, 1 ) = sparse_dist( gen );
-            h_pos( i, 2 ) = sparse_dist( gen );
-            h_q( i, 0 ) = 0.0;
-        }
-    }
-
-    AoSoA_t particles( "particles", N );
-    Cabana::deep_copy( particles, particles_h );
-
-    auto positions = Cabana::slice<Position>( particles );
-    auto charges = Cabana::slice<Charge>( particles );
-
-    TreeBuilder<TEST_MEMSPACE, TEST_EXECSPACE> builder(
-        MPI_COMM_WORLD, ncrit, max_depth, std::array<double, 6>{tolerance, tolerance, tolerance, tolerance, tolerance, tolerance}, tolerance );
-    builder.build( positions, N );
-
-    TreePartitioner<TEST_MEMSPACE, TEST_EXECSPACE> partitioner(
-        MPI_COMM_WORLD, replication_depth );
-    partitioner.partition( builder, particles, N );
-    int num_local = partitioner.num_local_particles();
-
-    positions = Cabana::slice<Position>( particles );
-    charges = Cabana::slice<Charge>( particles );
-    builder.build( positions, num_local );
-
-    CommunicationPlan<TEST_MEMSPACE, TEST_EXECSPACE> comm_plan(
-        MPI_COMM_WORLD, get_test_mac_theta() );
-    comm_plan.build( builder.cells(),
-                     partitioner.cell_owner_map(), replication_depth );
-
-    UpwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> upward( MPI_COMM_WORLD );
-    upward.setup( builder.cells(), partitioner.cell_owner_map(),
-                  builder.particle_keys(), num_local );
-    upward.execute( charges, positions, comm_plan );
-
-    DownwardSweep<TEST_MEMSPACE, TEST_EXECSPACE, Kernel> downward(
-        MPI_COMM_WORLD );
-    downward.setup( upward, num_local,
-        TopologyChange::Changed );
-
-    auto potential = downward.allocate_potential( num_local );
-    auto gradient = downward.allocate_gradient( num_local );
-    Kokkos::deep_copy( potential, 0.0 );
-
-    downward.execute( upward.multipoles(), positions, potential, gradient,
-                      false, comm_plan );
-
-    Kokkos::View<double* [3], TEST_MEMSPACE> d_pos( "d_pos", num_local );
-    Kokkos::View<double*, TEST_MEMSPACE> d_crg( "d_crg", num_local );
-    Kokkos::parallel_for(
-        "CopyForRefAdaptive",
-        Kokkos::RangePolicy<TEST_EXECSPACE>( 0, num_local ),
-        KOKKOS_LAMBDA( int i ) {
-            d_pos( i, 0 ) = positions( i, 0 );
-            d_pos( i, 1 ) = positions( i, 1 );
-            d_pos( i, 2 ) = positions( i, 2 );
-            d_crg( i ) = charges( i, 0 );
-        } );
-    Kokkos::fence();
-
-    auto h_pos =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), d_pos );
-    auto h_crg =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), d_crg );
-    auto h_phi =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), potential );
-
-    double max_rel_err = 0.0;
-    int n_checked = 0;
-    for ( int p = 0; p < num_local; p++ )
-    {
-        if ( h_crg( p ) != 0.0 )
-            continue;
-
-        const double tx = h_pos( p, 0 );
-        const double ty = h_pos( p, 1 );
-        const double tz = h_pos( p, 2 );
-
-        double ref = 0.0;
-        for ( int s = 0; s < num_local; s++ )
-        {
-            if ( h_crg( s ) == 0.0 )
-                continue;
-            const double dx = tx - h_pos( s, 0 );
-            const double dy = ty - h_pos( s, 1 );
-            const double dz = tz - h_pos( s, 2 );
-            const double dist = std::sqrt( dx * dx + dy * dy + dz * dz );
-            if ( dist > 0.0 )
-                ref += h_crg( s ) / dist;
-        }
-
-        const double fmm = h_phi( p, 0 );
-        const double rel_err = ( std::abs( ref ) > 1e-14 )
-                                   ? std::abs( fmm - ref ) / std::abs( ref )
-                                   : std::abs( fmm - ref );
-
-        if ( rel_err > max_rel_err )
-            max_rel_err = rel_err;
-        n_checked++;
-    }
-
-    EXPECT_GT( n_checked, 0 )
-        << "No target particles found in adaptive geometry";
-    EXPECT_LT( max_rel_err, error_tol )
-        << "FMM L2P deviates from direct Coulomb sum on adaptive tree; "
-           "max relative error = "
-        << max_rel_err;
+    SweepFixture<TEST_MEMSPACE, TEST_EXECSPACE> fix(
+        { ncrit, max_depth, tolerance, replication_depth } );
+    generate_two_clusters( fix.particles, num_dense_sources,
+                           num_sparse_targets, 31337, 0.0, 0.15, 0.6, 1.0 );
+    fix.setup();
+    expectMatchesDirectSum( fix, fix.solve(), error_tol, "adaptive tree" );
 }
 
 //---------------------------------------------------------------------------//
@@ -1112,16 +656,6 @@ TEST( DownwardSweep, testZeroChargesGiveZeroLocalsAndPotentialSmall )
     testZeroChargesGiveZeroLocalsAndPotential( 200, 16, 4, 0.1, 1 );
 }
 
-TEST( DownwardSweep, testLocalsAndPotentialNonzeroAfterExecuteBasic )
-{
-    testLocalsAndPotentialNonzeroAfterExecute( 1000, 32, 6, 0.1, 2 );
-}
-
-TEST( DownwardSweep, testLocalsAndPotentialNonzeroAfterExecuteSmall )
-{
-    testLocalsAndPotentialNonzeroAfterExecute( 200, 16, 4, 0.1, 1 );
-}
-
 TEST( DownwardSweep, testIdempotentExecutionBasic )
 {
     testIdempotentExecution( 1000, 32, 6, 0.1, 2 );
@@ -1132,24 +666,14 @@ TEST( DownwardSweep, testIdempotentExecutionSmall )
     testIdempotentExecution( 200, 16, 4, 0.1, 1 );
 }
 
-TEST( DownwardSweep, testL2PApproximatesDirectSumSingleRankBasic )
+TEST( DownwardSweep, testL2PApproximatesDirectSumBasic )
 {
-    testL2PApproximatesDirectSumSingleRank( 100, 100, 8, 5, 0.1, 2, 1e-3 );
+    testL2PApproximatesDirectSum( 100, 100, 8, 5, 0.1, 2, 1e-3 );
 }
 
-TEST( DownwardSweep, testL2PApproximatesDirectSumSingleRankSmall )
+TEST( DownwardSweep, testL2PApproximatesDirectSumSmall )
 {
-    testL2PApproximatesDirectSumSingleRank( 40, 40, 4, 4, 0.1, 1, 1e-3 );
-}
-
-TEST( DownwardSweep, testL2PApproximatesDirectSumMultiRankBasic )
-{
-    testL2PApproximatesDirectSumMultiRank( 100, 100, 8, 5, 0.1, 2, 1e-3 );
-}
-
-TEST( DownwardSweep, testL2PApproximatesDirectSumMultiRankSmall )
-{
-    testL2PApproximatesDirectSumMultiRank( 40, 40, 4, 4, 0.1, 1, 1e-3 );
+    testL2PApproximatesDirectSum( 40, 40, 4, 4, 0.1, 1, 1e-3 );
 }
 
 TEST( DownwardSweep, testM2LListInvariantsBasic )
@@ -1173,359 +697,130 @@ TEST( DownwardSweep, testL2PApproximatesDirectSumAdaptiveSmall )
 }
 
 //---------------------------------------------------------------------------//
-// DownwardSweepCaching: verify that build_interaction_list_device is a
-// no-op when the dirty flag is clear, and that invalidate_interaction_list
-// forces a rebuild. Both tests assert the second-solve answer matches the
-// first within tolerance for the existing P=6 problem.
+// DownwardSweepCaching.setupTopologyNoneKeepsList: execute() on a clean
+// interaction list and setup( ..., TopologyChange::None ) on an unchanged
+// tree keep the device interaction list (no rebuild), while
+// setup( ..., TopologyChange::Changed ) rebuilds it; None also keeps a dirty
+// flag that invalidate_interaction_list() set. Every solve gives the first
+// solve's potential (repeat_rel_tol).
+//
+// No rebuild of the unchanged tree calls KernelType::build_m2l_operators
+// again: the per-tree key -> op_idx map is rebuilt on the dirty flag, the
+// geometry-keyed operator cache is not. A cache that silently rebuilt
+// everything would be invisible in every other number this class exposes,
+// including a bit-for-bit comparison of the operator table, because it would
+// rebuild the same bits; a cached operator that did not match the tree
+// would move the potentials while the counters stayed silent.
 //---------------------------------------------------------------------------//
 
 namespace DownwardSweepTest
 {
-template <class TEST_MS, class TEST_ES, class KernelT = Kernel>
-struct CachingFixture
-{
-    using kernel = KernelT;
-    int num_particles = 1000;
-    int ncrit = 32;
-    int max_depth = 6;
-    double tolerance = 0.1;
-    int replication_depth = 2;
-
-    AoSoA_t particles{ "particles", 0 };
-    TreeBuilder<TEST_MS, TEST_ES> builder;
-    TreePartitioner<TEST_MS, TEST_ES> partitioner;
-    CommunicationPlan<TEST_MS, TEST_ES> comm_plan;
-    UpwardSweep<TEST_MS, TEST_ES, kernel> upward;
-    DownwardSweep<TEST_MS, TEST_ES, kernel> downward;
-    int num_local = 0;
-
-    // softening > 0 hands both sweeps that Plummer length before setup(), as
-    // a basis whose operators need it (CartesianTaylorBasis) requires; 0
-    // leaves the sweeps' unsoftened default. The root half-width is pushed
-    // as Solver::_push_root_half_width does; only a key_needs_level basis
-    // reads it.
-    explicit CachingFixture( double softening = 0.0 )
-        : builder( MPI_COMM_WORLD, ncrit, max_depth,
-                   std::array<double, 6>{ tolerance, tolerance, tolerance, tolerance, tolerance, tolerance },
-                   tolerance )
-        , partitioner( MPI_COMM_WORLD, replication_depth )
-        , comm_plan( MPI_COMM_WORLD, get_test_mac_theta() )
-        , upward( MPI_COMM_WORLD )
-        , downward( MPI_COMM_WORLD )
-    {
-        int rank;
-        MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-
-        particles = AoSoA_t( "particles", num_particles );
-        generate_test_particles( particles, num_particles, rank );
-
-        auto positions = Cabana::slice<Position>( particles );
-        builder.build( positions, num_particles );
-        partitioner.partition( builder, particles, num_particles );
-        num_local = partitioner.num_local_particles();
-
-        positions = Cabana::slice<Position>( particles );
-        builder.build( positions, num_local );
-
-        comm_plan.build( builder.cells(),
-                         partitioner.cell_owner_map(), replication_depth );
-
-        if ( softening > 0.0 )
-        {
-            M2LKernelParams kernel_params;
-            kernel_params.softening = softening;
-            upward.set_m2l_kernel_params( kernel_params );
-            downward.set_m2l_kernel_params( kernel_params );
-        }
-
-        upward.setup( builder.cells(), partitioner.cell_owner_map(),
-                      builder.particle_keys(), num_local );
-        upward.execute( Cabana::slice<Charge>( particles ),
-                        Cabana::slice<Position>( particles ), comm_plan );
-
-        downward.set_root_half_width( builder.root_half_width() );
-        downward.setup( upward, num_local,
-            TopologyChange::Changed );
-    }
-};
-
-template <class TEST_MS, class TEST_ES>
-void testSkipsRebuildWhenClean()
-{
-    CachingFixture<TEST_MS, TEST_ES> fix;
-
-    auto positions = Cabana::slice<Position>( fix.particles );
-
-    auto pot1 = fix.downward.allocate_potential( fix.num_local );
-    auto grad1 = fix.downward.allocate_gradient( fix.num_local );
-    Kokkos::deep_copy( pot1, 0.0 );
-    fix.downward.execute( fix.upward.multipoles(), positions, pot1, grad1,
-                          false, fix.comm_plan );
-
-    const int build_count_after_first =
-        fix.downward.interaction_list_build_count();
-    EXPECT_EQ( build_count_after_first, 1 );
-
-    auto pot2 = fix.downward.allocate_potential( fix.num_local );
-    auto grad2 = fix.downward.allocate_gradient( fix.num_local );
-    Kokkos::deep_copy( pot2, 0.0 );
-    fix.downward.execute( fix.upward.multipoles(), positions, pot2, grad2,
-                          false, fix.comm_plan );
-
-    EXPECT_EQ( fix.downward.interaction_list_build_count(),
-               build_count_after_first );
-
-    auto h1 = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), pot1 );
-    auto h2 = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), pot2 );
-    for ( int p = 0; p < fix.num_local; p++ )
-    {
-        const double a = h1( p, 0 );
-        const double b = h2( p, 0 );
-        const double scale = std::max( 1.0, std::abs( a ) );
-        EXPECT_NEAR( a, b, 1e-12 * scale );
-    }
-}
-
-template <class TEST_MS, class TEST_ES>
-void testRebuildsAfterInvalidate()
-{
-    CachingFixture<TEST_MS, TEST_ES> fix;
-
-    auto positions = Cabana::slice<Position>( fix.particles );
-
-    auto pot1 = fix.downward.allocate_potential( fix.num_local );
-    auto grad1 = fix.downward.allocate_gradient( fix.num_local );
-    Kokkos::deep_copy( pot1, 0.0 );
-    fix.downward.execute( fix.upward.multipoles(), positions, pot1, grad1,
-                          false, fix.comm_plan );
-
-    const int build_count_after_first =
-        fix.downward.interaction_list_build_count();
-    EXPECT_EQ( build_count_after_first, 1 );
-
-    // The persistent operator cache after the first build: one column per
-    // realized canonical key, and every one of them a miss, since the cache
-    // started empty.
-    const int cache_size_after_first = fix.downward.m2l_op_cache_size();
-    const long long keys_built_after_first =
-        fix.downward.m2l_op_keys_built_count();
-    EXPECT_GT( cache_size_after_first, 0 );
-    EXPECT_EQ( keys_built_after_first,
-               static_cast<long long>( cache_size_after_first ) );
-
-    fix.downward.invalidate_interaction_list();
-
-    auto pot2 = fix.downward.allocate_potential( fix.num_local );
-    auto grad2 = fix.downward.allocate_gradient( fix.num_local );
-    Kokkos::deep_copy( pot2, 0.0 );
-    fix.downward.execute( fix.upward.multipoles(), positions, pot2, grad2,
-                          false, fix.comm_plan );
-
-    EXPECT_EQ( fix.downward.interaction_list_build_count(),
-               build_count_after_first + 1 );
-
-    // THE OPERATOR CACHE IS THE POINT OF THIS ADDITION. The interaction list
-    // was rebuilt — the assertion above says so — but the tree did not change,
-    // so every canonical key the rebuild realized was already in the cache and
-    // KernelType::build_m2l_operators must not have been called again. A cache
-    // that silently rebuilt everything would be invisible in every other
-    // number this class exposes, including a bit-for-bit comparison of the
-    // operator table, because it would rebuild the same bits.
-    //
-    // This is where the split T9 introduced is actually measured: the per-tree
-    // key -> op_idx map is rebuilt on the dirty flag, the geometry-keyed
-    // operator cache is not.
-    EXPECT_EQ( fix.downward.m2l_op_keys_built_count(), keys_built_after_first );
-    EXPECT_EQ( fix.downward.m2l_op_cache_size(), cache_size_after_first );
-
-    int caching_rank = 0;
-    MPI_Comm_rank( MPI_COMM_WORLD, &caching_rank );
-    std::printf( "[downward-caching] rank %d builds=%d cache_keys=%d "
-                 "keys_built=%lld\n",
-                 caching_rank, fix.downward.interaction_list_build_count(),
-                 fix.downward.m2l_op_cache_size(),
-                 fix.downward.m2l_op_keys_built_count() );
-    std::fflush( stdout );
-
-    // ...and the potential is unchanged across the re-solve. Together with the
-    // zero-rebuild assertion above, this is the check that a PERSISTING cache
-    // has not gone stale: a cached operator that no longer matched the tree
-    // would move the field here while the counters stayed silent.
-    auto h1 = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), pot1 );
-    auto h2 = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), pot2 );
-    for ( int p = 0; p < fix.num_local; p++ )
-    {
-        const double a = h1( p, 0 );
-        const double b = h2( p, 0 );
-        const double scale = std::max( 1.0, std::abs( a ) );
-        EXPECT_NEAR( a, b, 1e-12 * scale );
-    }
-}
-
-// setup( ..., TopologyChange::None ) on an unchanged tree keeps the device
-// interaction list (no rebuild) and gives the same potential as
-// setup( ..., TopologyChange::Changed ), which rebuilds it. None also keeps a
-// dirty flag that is already set. The potentials are compared bit for bit on
-// Kokkos::Serial and to 1e-12 relative elsewhere, as the caching tests above.
 template <class TEST_MS, class TEST_ES>
 void testSetupTopologyNoneKeepsList()
 {
-    CachingFixture<TEST_MS, TEST_ES> fix;
-    auto positions = Cabana::slice<Position>( fix.particles );
+    SweepFixture<TEST_MS, TEST_ES> fix;
+    generate_uniform( fix.particles, 1000 );
+    fix.setup();
 
-    double rel_tol = 1e-12;
-#ifdef KOKKOS_ENABLE_SERIAL
-    if ( std::is_same<TEST_ES, Kokkos::Serial>::value )
-        rel_tol = 0.0;
-#endif
-
-    auto solve = [&]()
-    {
-        auto pot = fix.downward.allocate_potential( fix.num_local );
-        auto grad = fix.downward.allocate_gradient( fix.num_local );
-        Kokkos::deep_copy( pot, 0.0 );
-        fix.downward.execute( fix.upward.multipoles(), positions, pot, grad,
-                              false, fix.comm_plan );
-        return Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), pot );
-    };
+    const double rel_tol = repeat_rel_tol<TEST_ES>();
     auto expect_same = [&]( const auto& ref, const auto& got,
                             const char* what )
     {
-        int n_diff = 0;
-        for ( int p = 0; p < fix.num_local; p++ )
-        {
-            const double a = ref( p, 0 );
-            const double b = got( p, 0 );
-            const double tol = rel_tol * std::max( 1.0, std::abs( a ) );
-            if ( !( std::abs( a - b ) <= tol ) )
-                n_diff++;
-        }
-        EXPECT_EQ( n_diff, 0 ) << what << ": potentials differ from the "
-                                          "first solve's";
+        EXPECT_LE( max_rel_diff( ref, got, fix.num_local ), rel_tol )
+            << what << ": potentials differ from the first solve's";
     };
 
-    const auto pot_ref = solve();
+    const auto pot_ref = fix.solve();
     EXPECT_EQ( fix.downward.interaction_list_build_count(), 1 );
 
+    // The operator cache after the first build: one column per realized
+    // canonical key, and every one of them a miss, since the cache started
+    // empty.
+    const int cache_size = fix.downward.m2l_op_cache_size();
+    const long long keys_built = fix.downward.m2l_op_keys_built_count();
+    EXPECT_GT( cache_size, 0 );
+    EXPECT_EQ( keys_built, static_cast<long long>( cache_size ) );
+
+    const auto pot_clean = fix.solve();
+    EXPECT_EQ( fix.downward.interaction_list_build_count(), 1 )
+        << "execute() rebuilt a clean interaction list";
+    expect_same( pot_ref, pot_clean, "Clean" );
+
     fix.downward.setup( fix.upward, fix.num_local, TopologyChange::None );
-    const auto pot_none = solve();
+    const auto pot_none = fix.solve();
     EXPECT_EQ( fix.downward.interaction_list_build_count(), 1 )
         << "setup( None ) rebuilt the interaction list";
     expect_same( pot_ref, pot_none, "None" );
 
     fix.downward.setup( fix.upward, fix.num_local, TopologyChange::Changed );
-    const auto pot_changed = solve();
+    const auto pot_changed = fix.solve();
     EXPECT_EQ( fix.downward.interaction_list_build_count(), 2 )
         << "setup( Changed ) did not rebuild the interaction list";
     expect_same( pot_ref, pot_changed, "Changed" );
 
     fix.downward.invalidate_interaction_list();
     fix.downward.setup( fix.upward, fix.num_local, TopologyChange::None );
-    const auto pot_dirty = solve();
+    const auto pot_dirty = fix.solve();
     EXPECT_EQ( fix.downward.interaction_list_build_count(), 3 )
         << "setup( None ) cleared a dirty flag";
     expect_same( pot_ref, pot_dirty, "None after invalidate" );
+
+    EXPECT_EQ( fix.downward.m2l_op_keys_built_count(), keys_built );
+    EXPECT_EQ( fix.downward.m2l_op_cache_size(), cache_size );
+
+    int rank = 0;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    std::printf( "[downward-caching] rank %d builds=%d cache_keys=%d "
+                 "keys_built=%lld\n",
+                 rank, fix.downward.interaction_list_build_count(),
+                 fix.downward.m2l_op_cache_size(),
+                 fix.downward.m2l_op_keys_built_count() );
+    std::fflush( stdout );
 }
 
 // set_cell_occupancy() on a complete-octant tree with empty cells: the
-// compacted lists give the potentials of the built lists (bit for bit on
-// Kokkos::Serial, 1e-12 relative elsewhere) with fewer pairs and no rebuild,
-// and m2l_interaction_list() still reports the build. Failure direction: an
-// occupancy that marks one occupied source cell empty changes the field, and
-// restoring the true occupancy recompacts from the built lists.
+// compacted lists give the potentials of the built lists (repeat_rel_tol)
+// with fewer pairs and no rebuild, and m2l_interaction_list() still reports
+// the build. Failure direction: an occupancy that marks one occupied source
+// cell empty changes the field, and restoring the true occupancy recompacts
+// from the built lists.
 template <class TEST_MS, class TEST_ES>
 void testOccupancyCompaction()
 {
     int rank = 0;
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
 
-    const int num_particles = 1000;
-    const int ncrit = 32;
-    const int max_depth = 6;
-    const double tol = 0.1;
-    const int replication_depth = 2;
-
-    TreeBuilder<TEST_MS, TEST_ES> builder(
-        MPI_COMM_WORLD, ncrit, max_depth,
-        std::array<double, 6>{ tol, tol, tol, tol, tol, tol }, tol, false,
-        TREE_BALANCE_OFF, /*complete_octants=*/true );
-    TreePartitioner<TEST_MS, TEST_ES> partitioner( MPI_COMM_WORLD,
-                                                   replication_depth );
-    CommunicationPlan<TEST_MS, TEST_ES> comm_plan( MPI_COMM_WORLD,
-                                                   get_test_mac_theta() );
-    UpwardSweep<TEST_MS, TEST_ES, Kernel> upward( MPI_COMM_WORLD );
-    DownwardSweep<TEST_MS, TEST_ES, Kernel> downward( MPI_COMM_WORLD );
+    TreeParams params;
+    params.complete_octants = true;
+    SweepFixture<TEST_MS, TEST_ES> fix( params );
+    auto& downward = fix.downward;
 
     // Most particles in one corner of the box and a few in the opposite one,
     // so the complete-octant tree has empty leaves between them.
-    AoSoA_t particles( "particles", num_particles );
-    {
-        AoSoA_ht particles_h( "particles_h", num_particles );
-        auto h_pos = Cabana::slice<Position>( particles_h );
-        auto h_q = Cabana::slice<Charge>( particles_h );
-        std::mt19937 gen( 42 + rank );
-        std::uniform_real_distribution<double> near( 0.0, 0.3 );
-        std::uniform_real_distribution<double> far( 0.7, 1.0 );
-        std::uniform_real_distribution<double> q_dist( 0.1, 1.0 );
-        for ( int i = 0; i < num_particles; i++ )
-        {
-            auto& dist = ( i % 20 == 0 ) ? far : near;
-            for ( int d = 0; d < 3; d++ )
-                h_pos( i, d ) = dist( gen );
-            h_q( i, 0 ) = q_dist( gen );
-        }
-        Cabana::deep_copy( particles, particles_h );
-    }
+    std::mt19937 gen( 42 + rank );
+    std::uniform_real_distribution<double> near( 0.0, 0.3 );
+    std::uniform_real_distribution<double> far( 0.7, 1.0 );
+    std::uniform_real_distribution<double> q_dist( 0.1, 1.0 );
+    CanopyTest::fill_particles( fix.particles, 1000,
+                                [&]( auto& h, int i )
+                                {
+                                    auto x = Cabana::slice<Position>( h );
+                                    auto& dist = ( i % 20 == 0 ) ? far : near;
+                                    for ( int d = 0; d < 3; d++ )
+                                        x( i, d ) = dist( gen );
+                                    Cabana::slice<Charge>( h )( i, 0 ) =
+                                        q_dist( gen );
+                                } );
+    fix.setup();
+    const int num_local = fix.num_local;
 
-    auto positions = Cabana::slice<Position>( particles );
-    builder.build( positions, num_particles );
-    partitioner.partition( builder, particles, num_particles );
-    const int num_local = partitioner.num_local_particles();
-    positions = Cabana::slice<Position>( particles );
-    builder.build( positions, num_local );
-    comm_plan.build( builder.cells(),
-                     partitioner.cell_owner_map(), replication_depth );
-    upward.setup( builder.cells(), partitioner.cell_owner_map(),
-                  builder.particle_keys(), num_local );
-    upward.execute( Cabana::slice<Charge>( particles ),
-                    Cabana::slice<Position>( particles ), comm_plan );
-    downward.set_root_half_width( builder.root_half_width() );
-    downward.setup( upward, num_local, TopologyChange::Changed );
-
-    const std::vector<CellInfo> cells = builder.cells();
+    const std::vector<CellInfo> cells = fix.builder.cells();
     int n_empty = 0;
     for ( const auto& c : cells )
         n_empty += c.global_count == 0 ? 1 : 0;
     ASSERT_GT( n_empty, 0 ) << "the complete-octant tree has no empty cell";
 
-    double rel_tol = 1e-12;
-#ifdef KOKKOS_ENABLE_SERIAL
-    if ( std::is_same<TEST_ES, Kokkos::Serial>::value )
-        rel_tol = 0.0;
-#endif
-
-    auto solve = [&]()
-    {
-        auto pot = downward.allocate_potential( num_local );
-        auto grad = downward.allocate_gradient( num_local );
-        Kokkos::deep_copy( pot, 0.0 );
-        downward.execute( upward.multipoles(),
-                          Cabana::slice<Position>( particles ), pot, grad,
-                          false, comm_plan );
-        return Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), pot );
-    };
-    auto max_rel_diff = [&]( const auto& ref, const auto& got )
-    {
-        double m = 0.0;
-        for ( int p = 0; p < num_local; p++ )
-        {
-            const double a = ref( p, 0 );
-            const double b = got( p, 0 );
-            const double r = std::abs( a - b ) / std::max( 1.0, std::abs( a ) );
-            m = std::isnan( r ) ? HUGE_VAL : std::max( m, r );
-        }
-        return m;
-    };
+    const double rel_tol = repeat_rel_tol<TEST_ES>();
     struct Extents
     {
         std::size_t ns_t, ns_o, ns_s, ns_op, sh_t, sh_o, sh_s, sh_op, fb_t,
@@ -1550,7 +845,7 @@ void testOccupancyCompaction()
     };
 
     // P0: no occupancy, the built lists.
-    const auto pot0 = solve();
+    const auto pot0 = fix.solve();
     ASSERT_EQ( downward.interaction_list_build_count(), 1 );
     const Extents ext0 = extents();
     const long long total0 = downward.total_m2l_pair_count();
@@ -1559,7 +854,7 @@ void testOccupancyCompaction()
     // P1: the true occupancy.
     downward.set_cell_occupancy( cells );
     EXPECT_EQ( downward.num_empty_cells(), n_empty );
-    const auto pot1 = solve();
+    const auto pot1 = fix.solve();
     EXPECT_EQ( downward.interaction_list_build_count(), 1 )
         << "set_cell_occupancy rebuilt the interaction list";
     EXPECT_TRUE( same_extents( ext0, extents() ) )
@@ -1567,7 +862,7 @@ void testOccupancyCompaction()
     EXPECT_EQ( downward.total_m2l_pair_count(), total0 );
     const long long active1 = downward.active_m2l_pair_count();
     EXPECT_LE( active1, total0 );
-    const double p1_rel = max_rel_diff( pot0, pot1 );
+    const double p1_rel = max_rel_diff( pot0, pot1, num_local );
     EXPECT_LE( p1_rel, rel_tol ) << "compaction changed the potential";
 
     long long sums[2] = { total0, active1 };
@@ -1596,8 +891,8 @@ void testOccupancyCompaction()
     std::vector<CellInfo> cells_bad = cells;
     cells_bad[bad_cell].global_count = 0;
     downward.set_cell_occupancy( cells_bad );
-    const auto pot2 = solve();
-    double p2_rel = max_rel_diff( pot0, pot2 );
+    const auto pot2 = fix.solve();
+    double p2_rel = max_rel_diff( pot0, pot2, num_local );
     MPI_Allreduce( MPI_IN_PLACE, &p2_rel, 1, MPI_DOUBLE, MPI_MAX,
                    MPI_COMM_WORLD );
     EXPECT_GT( p2_rel, 1e-6 )
@@ -1605,9 +900,9 @@ void testOccupancyCompaction()
 
     // P3: the true occupancy again, recompacted from the built lists.
     downward.set_cell_occupancy( cells );
-    const auto pot3 = solve();
+    const auto pot3 = fix.solve();
     EXPECT_EQ( downward.active_m2l_pair_count(), active1 );
-    const double p3_rel = max_rel_diff( pot1, pot3 );
+    const double p3_rel = max_rel_diff( pot1, pot3, num_local );
     EXPECT_LE( p3_rel, rel_tol )
         << "recompaction did not restore the true-occupancy potential";
     EXPECT_EQ( downward.interaction_list_build_count(), 1 );
@@ -1615,19 +910,6 @@ void testOccupancyCompaction()
     std::vector<CellInfo> cells_short( cells.begin(), cells.end() - 1 );
     EXPECT_THROW( downward.set_cell_occupancy( cells_short ),
                   std::invalid_argument );
-
-    const std::size_t ib = sizeof( int );
-    std::printf(
-        "[occupancy-compaction] rank %d empty_cells %d cells %zu "
-        "total_pairs %lld active_pairs %lld global_total %lld "
-        "global_active %lld p1_rel %.3e p2_rel %.3e p3_rel %.3e "
-        "bad_cell %d built_bytes ns %zu sh %zu fb %zu\n",
-        rank, n_empty, cells.size(), total0, active1, sums[0], sums[1],
-        p1_rel, p2_rel, p3_rel, bad_cell,
-        ( ext0.ns_t + ext0.ns_o + ext0.ns_s + ext0.ns_op ) * ib,
-        ( ext0.sh_t + ext0.sh_o + ext0.sh_s + ext0.sh_op ) * ib,
-        ( ext0.fb_t + ext0.fb_s ) * ib );
-    std::fflush( stdout );
 }
 } // namespace DownwardSweepTest
 
@@ -1641,18 +923,6 @@ TEST( DownwardSweepCaching, occupancyCompaction )
 {
     DownwardSweepTest::testOccupancyCompaction<TEST_MEMSPACE,
                                                TEST_EXECSPACE>();
-}
-
-TEST( DownwardSweepCaching, skipsRebuildWhenClean )
-{
-    DownwardSweepTest::testSkipsRebuildWhenClean<TEST_MEMSPACE,
-                                                 TEST_EXECSPACE>();
-}
-
-TEST( DownwardSweepCaching, rebuildsAfterInvalidate )
-{
-    DownwardSweepTest::testRebuildsAfterInvalidate<TEST_MEMSPACE,
-                                                   TEST_EXECSPACE>();
 }
 
 //---------------------------------------------------------------------------//
@@ -1711,7 +981,9 @@ int countOpTableMismatches( const DS& a, const DS& b )
 template <class TEST_MS, class TEST_ES>
 void testOpTableCacheLifecycle()
 {
-    CachingFixture<TEST_MS, TEST_ES> fix;
+    SweepFixture<TEST_MS, TEST_ES> fix;
+    generate_uniform( fix.particles, 1000 );
+    fix.setup();
     using DS = DownwardSweep<TEST_MS, TEST_ES, Kernel>;
 
     DS& device_path = fix.downward;
@@ -1998,10 +1270,10 @@ inline int countInteractionListDiffs( const HostInteractionList& a,
 template <class TEST_MS, class TEST_ES, class KernelT>
 void testCsrMatchesPlan( double softening, const char* basis )
 {
-    CachingFixture<TEST_MS, TEST_ES, KernelT> fix( softening );
+    SweepFixture<TEST_MS, TEST_ES, KernelT> fix;
+    generate_uniform( fix.particles, 1000 );
+    fix.setup( softening );
     auto& sweep = fix.downward;
-    int rank = 0;
-    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
 
     auto build_and_compare = [&]( const char* cap )
     {
@@ -2031,19 +1303,9 @@ void testCsrMatchesPlan( double softening, const char* basis )
         swap_in( swapped.ns_offsets, swapped.ns_sources, swapped.ns_op_idx );
         swap_in( swapped.sh_offsets, swapped.sh_sources, swapped.sh_op_idx );
         ASSERT_TRUE( found ) << stage << ": no row with two pairs";
-        const int swapped_diffs =
-            countInteractionListDiffs( actual, swapped, stage, false );
-        EXPECT_GT( swapped_diffs, 0 ) << stage;
-
-        std::printf( "[csr-matches-plan] rank %d %s: ns_targets=%zu "
-                     "ns_pairs=%zu sh_targets=%zu sh_pairs=%zu "
-                     "fallback=%zu keys=%zu swapped_diffs=%d\n",
-                     rank, stage.c_str(), expected.ns_targets.size(),
-                     expected.ns_sources.size(), expected.sh_targets.size(),
-                     expected.sh_sources.size(),
-                     expected.fallback_targets.size(),
-                     sweep.m2l_realized_keys().size(), swapped_diffs );
-        std::fflush( stdout );
+        EXPECT_GT( countInteractionListDiffs( actual, swapped, stage, false ),
+                   0 )
+            << stage;
     };
 
     build_and_compare( "default cap" );
@@ -2085,18 +1347,18 @@ namespace DownwardSweepTest
 template <class TEST_MS, class TEST_ES, class KernelT>
 void testEmissionsOnlyListMatches( double softening, const char* basis )
 {
-    CachingFixture<TEST_MS, TEST_ES, KernelT> fix( softening );
+    SweepFixture<TEST_MS, TEST_ES, KernelT> fix;
+    generate_uniform( fix.particles, 1000 );
+    fix.setup( softening );
     auto& sweep = fix.downward;
-    int rank = 0;
-    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
     ASSERT_EQ( fix.comm_plan.built_m2l_list_storage(),
                M2LListStorage::Materialized );
 
     CommunicationPlan<TEST_MS, TEST_ES> lean_plan( MPI_COMM_WORLD,
                                                    get_test_mac_theta() );
     lean_plan.set_m2l_list_storage( M2LListStorage::EmissionsOnly );
-    lean_plan.build( fix.builder.cells(),
-                     fix.partitioner.cell_owner_map(), fix.replication_depth );
+    lean_plan.build( fix.builder.cells(), fix.partitioner.cell_owner_map(),
+                     fix.p.replication_depth );
     ASSERT_EQ( lean_plan.built_m2l_list_storage(),
                M2LListStorage::EmissionsOnly );
 
@@ -2123,12 +1385,6 @@ void testEmissionsOnlyListMatches( double softening, const char* basis )
         EXPECT_EQ(
             countInteractionListDiffs( full_list, lean_list, stage, true ),
             0 );
-        std::printf( "[emissions-only-list] rank %d %s: ns_pairs=%zu "
-                     "sh_pairs=%zu fallback=%zu\n",
-                     rank, stage.c_str(), lean_list.ns_sources.size(),
-                     lean_list.sh_sources.size(),
-                     lean_list.fallback_targets.size() );
-        std::fflush( stdout );
     };
 
     build_and_compare( "default cap" );
@@ -2154,32 +1410,6 @@ TEST( DownwardSweepCaching, emissionsOnlyListMatches )
 }
 
 //---------------------------------------------------------------------------//
-
-namespace DownwardSweepTest
-{
-template <class TEST_MEMSPACE_, class TEST_EXECSPACE_>
-void testLayoutTagIsLayoutRight()
-{
-    using DS = DownwardSweep<TEST_MEMSPACE_, TEST_EXECSPACE_, Kernel>;
-    using US = UpwardSweep<TEST_MEMSPACE_, TEST_EXECSPACE_, Kernel>;
-    static_assert(
-        std::is_same<typename DS::coeff_view_type::array_layout,
-                     Kokkos::LayoutRight>::value,
-        "DownwardSweep::coeff_view_type must be LayoutRight" );
-    static_assert(
-        std::is_same<typename US::coeff_view_type::array_layout,
-                     Kokkos::LayoutRight>::value,
-        "UpwardSweep::coeff_view_type must be LayoutRight" );
-}
-} // namespace DownwardSweepTest
-
-TEST( DownwardSweepLayout, layoutTagIsLayoutRight )
-{
-    DownwardSweepTest::testLayoutTagIsLayoutRight<TEST_MEMSPACE,
-                                                  TEST_EXECSPACE>();
-}
-
-//---------------------------------------------------------------------------//
 // DownwardSweepTwoScale: the non-uniform fixture the tree-opt measurements
 // are taken on (T1 of tasks/tree-opt.md).
 //
@@ -2198,68 +1428,15 @@ TEST( DownwardSweepLayout, layoutTagIsLayoutRight )
 
 namespace DownwardSweepTest
 {
-
-// Geometry of the two-scale draw, in DOMAIN units on [0,1)^3.
-//
-// The blob is a cube of half-width TWO_SCALE_BLOB_HALF_WIDTH centred on
-// TWO_SCALE_BLOB_CENTER. Its edge, 2 * 0.01 = 0.02, is shorter than a cell at
-// depth 5 (width 2^-5 = 0.031), so with ncrit = 8 the refinement inside it
-// does not terminate until depth 7-8 -- while the uniform halo, a few hundred
-// particles over the whole domain, reaches ncrit at depth 2-4. That spread is
-// the fixture's reason for existing; testTwoScaleTreeHasShallowAndDeepLeaves
-// asserts it rather than trusting it.
-constexpr double TWO_SCALE_BLOB_CENTER = 0.15;
-constexpr double TWO_SCALE_BLOB_HALF_WIDTH = 0.01;
-// Particles in the blob, as a fraction of the per-rank count.
-constexpr double TWO_SCALE_BLOB_FRACTION = 0.875;
-// The skirt (A1 of tasks/tree-opt.md): a sparse cube about the blob centre,
-// half-width 0.04, so the cells beside the blob at depth 5 (width ~0.0375)
-// are occupied, with a few particles each, and stop as leaves against the
-// blob's depth 7-8 leaves. Without it those cells are empty, so they are not
-// in the cell list, and no shallow leaf TOUCHES a deep one: the touching-leaf
-// level difference was 1 at np 2, 5 and 6. The remainder of the per-rank
-// count, after blob and skirt, is the halo.
-constexpr double TWO_SCALE_SKIRT_HALF_WIDTH = 0.04;
-constexpr double TWO_SCALE_SKIRT_FRACTION = 0.05;
-
-// Two-scale positions in [0, 1)^3 with strictly positive charges in
-// [0.1, 1.0], seeded per rank so each rank draws a different halo while the
-// blob stays in the same corner for all of them.
-void generate_two_scale_particles( AoSoA_t& particles, int num_particles,
-                                   int rank )
-{
-    AoSoA_ht particles_h( "particles_h", num_particles );
-    auto h_pos = Cabana::slice<Position>( particles_h );
-    auto h_q = Cabana::slice<Charge>( particles_h );
-
-    std::mt19937 gen( 42 + rank * 7919 );
-    std::uniform_real_distribution<double> halo_dist( 0.0, 1.0 );
-    std::uniform_real_distribution<double> blob_dist(
-        TWO_SCALE_BLOB_CENTER - TWO_SCALE_BLOB_HALF_WIDTH,
-        TWO_SCALE_BLOB_CENTER + TWO_SCALE_BLOB_HALF_WIDTH );
-    std::uniform_real_distribution<double> skirt_dist(
-        TWO_SCALE_BLOB_CENTER - TWO_SCALE_SKIRT_HALF_WIDTH,
-        TWO_SCALE_BLOB_CENTER + TWO_SCALE_SKIRT_HALF_WIDTH );
-    std::uniform_real_distribution<double> q_dist( 0.1, 1.0 );
-
-    const int num_blob =
-        static_cast<int>( TWO_SCALE_BLOB_FRACTION * num_particles );
-    const int num_skirt =
-        static_cast<int>( TWO_SCALE_SKIRT_FRACTION * num_particles );
-
-    for ( int i = 0; i < num_particles; i++ )
-    {
-        auto& dist = i < num_blob               ? blob_dist
-                     : i < num_blob + num_skirt ? skirt_dist
-                                                : halo_dist;
-        for ( int d = 0; d < 3; d++ )
-            h_pos( i, d ) = dist( gen );
-        h_q( i, 0 ) = q_dist( gen );
-    }
-
-    particles.resize( num_particles );
-    Cabana::deep_copy( particles, particles_h );
-}
+// The two-scale draw is CanopyTest::generate_two_scale: a blob whose
+// refinement does not terminate until depth 7-8 at ncrit 8, beside a halo
+// that reaches ncrit at depth 2-4. That spread is the fixture's reason for
+// existing; testTwoScaleTreeHasShallowAndDeepLeaves asserts it rather than
+// trusting it. The skirt (A1 of tasks/tree-opt.md) occupies the cells beside
+// the blob at depth 5, so they stop as leaves against the blob's depth 7-8
+// leaves; without it those cells are empty, not in the cell list, and no
+// shallow leaf TOUCHES a deep one (touching-leaf level difference 1 at np 2,
+// 5 and 6).
 
 // Geometry of the graded draw (B0b of tasks/tree-opt.md), in DOMAIN units:
 // r = R_MIN * (R_MAX / R_MIN)^u, u ~ U(0,1), isotropic about the centre.
@@ -2271,17 +1448,13 @@ constexpr double TWO_SCALE_GRADED_CENTER = 0.5;
 constexpr double TWO_SCALE_GRADED_R_MAX = 0.45;
 constexpr double TWO_SCALE_GRADED_R_MIN = TWO_SCALE_GRADED_R_MAX / 64.0;
 
-// Graded positions, charges as generate_two_scale_particles, seeded per
-// rank. A position outside [0, 1)^3 is REJECTED and redrawn, not clamped:
-// clamping would pile particles onto the box faces. At the constants above
-// the sphere lies inside the box, so the rejection never fires.
+// Graded positions, charges in [0.1, 1.0], seeded 42 + 7919 * rank. A
+// position outside [0, 1)^3 is REJECTED and redrawn, not clamped: clamping
+// would pile particles onto the box faces. At the constants above the sphere
+// lies inside the box, so the rejection never fires.
 void generate_graded_particles( AoSoA_t& particles, int num_particles,
                                 int rank )
 {
-    AoSoA_ht particles_h( "particles_h", num_particles );
-    auto h_pos = Cabana::slice<Position>( particles_h );
-    auto h_q = Cabana::slice<Charge>( particles_h );
-
     std::mt19937 gen( 42 + rank * 7919 );
     std::uniform_real_distribution<double> u_dist( 0.0, 1.0 );
     std::uniform_real_distribution<double> cos_dist( -1.0, 1.0 );
@@ -2289,39 +1462,39 @@ void generate_graded_particles( AoSoA_t& particles, int num_particles,
                                                      2.0 * std::acos( -1.0 ) );
     std::uniform_real_distribution<double> q_dist( 0.1, 1.0 );
 
-    for ( int i = 0; i < num_particles; i++ )
-    {
-        double x[3];
-        bool inside = false;
-        while ( !inside )
+    CanopyTest::fill_particles(
+        particles, num_particles,
+        [&]( auto& h, int i )
         {
-            const double r =
-                TWO_SCALE_GRADED_R_MIN *
-                std::pow( TWO_SCALE_GRADED_R_MAX / TWO_SCALE_GRADED_R_MIN,
-                          u_dist( gen ) );
-            const double ct = cos_dist( gen );
-            const double st = std::sqrt( 1.0 - ct * ct );
-            const double phi = phi_dist( gen );
-            x[0] = TWO_SCALE_GRADED_CENTER + r * st * std::cos( phi );
-            x[1] = TWO_SCALE_GRADED_CENTER + r * st * std::sin( phi );
-            x[2] = TWO_SCALE_GRADED_CENTER + r * ct;
-            inside = true;
+            double x[3];
+            bool inside = false;
+            while ( !inside )
+            {
+                const double r =
+                    TWO_SCALE_GRADED_R_MIN *
+                    std::pow( TWO_SCALE_GRADED_R_MAX / TWO_SCALE_GRADED_R_MIN,
+                              u_dist( gen ) );
+                const double ct = cos_dist( gen );
+                const double st = std::sqrt( 1.0 - ct * ct );
+                const double phi = phi_dist( gen );
+                x[0] = TWO_SCALE_GRADED_CENTER + r * st * std::cos( phi );
+                x[1] = TWO_SCALE_GRADED_CENTER + r * st * std::sin( phi );
+                x[2] = TWO_SCALE_GRADED_CENTER + r * ct;
+                inside = true;
+                for ( int d = 0; d < 3; d++ )
+                    inside = inside && x[d] >= 0.0 && x[d] < 1.0;
+            }
+            auto pos = Cabana::slice<Position>( h );
             for ( int d = 0; d < 3; d++ )
-                inside = inside && x[d] >= 0.0 && x[d] < 1.0;
-        }
-        for ( int d = 0; d < 3; d++ )
-            h_pos( i, d ) = x[d];
-        h_q( i, 0 ) = q_dist( gen );
-    }
-
-    particles.resize( num_particles );
-    Cabana::deep_copy( particles, particles_h );
+                pos( i, d ) = x[d];
+            Cabana::slice<Charge>( h )( i, 0 ) = q_dist( gen );
+        } );
 }
 
 // Which draw TwoScaleFixture builds its tree over.
 enum class TwoScaleDraw
 {
-    TwoScale, // generate_two_scale_particles: T1's fixture
+    TwoScale, // CanopyTest::generate_two_scale: T1's fixture
     Graded    // generate_graded_particles: B0b's cross-level-dense tree
 };
 
@@ -2330,29 +1503,27 @@ inline const char* to_string( TwoScaleDraw draw )
     return draw == TwoScaleDraw::Graded ? "graded" : "two-scale";
 }
 
-// The fixture: a built tree, partition, communication plan and upward sweep
-// over the selected draw (two-scale by default), with the downward sweep set
-// up and ready to execute. Same shape as CachingFixture above, and the same two-phase build
-// (global tree, partition, rebuild on the local particles).
+// A SweepFixture over the selected draw (two-scale by default), set up.
 //
 // TEMPLATED ON THE FAR-FIELD TYPE, not fixed to this file's `Kernel`, because
 // B0 reads its numbers out of this same fixture for both CartesianTaylorBasis
-// and LaplaceKernel and the two must be the same tree. The particle AoSoA is
-// shared with the rest of the file, so a far-field type with a different
-// component count would silently mis-size the charge slice; the static_assert
-// makes that a compile error instead.
+// and LaplaceKernel and the two must be the same tree.
 //
 // THE COLUMN CAP IS LEFT AT ITS DEFAULT, deliberately. An uncapped sweep can
 // refuse a pair a column for exactly one reason, representability, so a
 // non-zero range_guard reading here is unambiguous and count_cap must be 0.
+//
+// Tree: ncrit 8 (leaf capacity, global count), max_depth 8 (the blob reaches
+// 7-8 at this ncrit), bounding-box padding 0.1, replication depth 2. The MAC
+// angle defaults to 0.3, tighter than the solver's 0.5 on purpose: a tighter
+// theta descends further before admitting a pair, which is what puts admitted
+// pairs at the deep end of the tree where an offset can exceed
+// M2L_KEY_OFFSET_MAX = 32 half-widths at that depth.
+// tree_balance_max_level_delta: TreeBuilder's balancing knob, in levels; off
+// by default. Only A2's cases set it.
 template <class TEST_MS, class TEST_ES, class FarField = Kernel>
-struct TwoScaleFixture
+struct TwoScaleFixture : SweepFixture<TEST_MS, TEST_ES, FarField>
 {
-    using kernel = FarField;
-    static_assert( FarField::num_components == Kernel::num_components,
-                   "TwoScaleFixture: the far-field type's component count "
-                   "must match the particle AoSoA's charge extent" );
-
     // GLOBAL particle count, split across ranks below -- NOT per rank. The
     // tree is built from the global set, so a per-rank count would make the
     // tree deeper and the blob's interaction list larger at every added rank:
@@ -2360,50 +1531,24 @@ struct TwoScaleFixture
     // finished at 300 s by np 5. A fixed global count also makes the rank
     // counts comparable to each other, which is the whole point of reading
     // B0/A1/C1's numbers per (nprocs, rank) off one fixture.
-    int num_particles_global = 1200;
-    int ncrit = 8;          // leaf capacity, in particles (global count)
-    int max_depth = 8;      // depth cap; the blob reaches 7-8 at this ncrit
-    double tolerance = 0.1; // tree bounding-box padding, domain units
-    int replication_depth = 2;
-    // MAC opening angle, dimensionless; a constructor argument because it
-    // reaches comm_plan in the initializer list. The default 0.3 is tighter
-    // than the solver's 0.5 on purpose: a tighter theta descends further
-    // before admitting a pair, which is what puts admitted pairs at the deep
-    // end of the tree where an offset can exceed M2L_KEY_OFFSET_MAX = 32
-    // half-widths at that depth.
-    double mac_theta;
-    TwoScaleDraw draw;
+    static constexpr int num_particles_global = 1200;
     // Plummer softening LENGTH eps, domain units; the kernel's b is eps^2.
     // Positive because CartesianTaylorBasis aborts on b <= 0. It moves no
     // integer key and no interaction-list entry, and nothing here asserts
     // accuracy, so its value is otherwise arbitrary.
-    double softening = 1.0e-3;
+    static constexpr double softening = 1.0e-3;
 
-    AoSoA_t particles{ "particles", 0 };
-    TreeBuilder<TEST_MS, TEST_ES> builder;
-    TreePartitioner<TEST_MS, TEST_ES> partitioner;
-    CommunicationPlan<TEST_MS, TEST_ES> comm_plan;
-    UpwardSweep<TEST_MS, TEST_ES, kernel> upward;
-    DownwardSweep<TEST_MS, TEST_ES, kernel> downward;
-    int num_local = 0;
+    TwoScaleDraw draw;
 
-    // tree_balance_max_level_delta: TreeBuilder's balancing knob, in levels;
-    // off by default. Only A2's cases set it.
     explicit TwoScaleFixture( TwoScaleDraw draw_in = TwoScaleDraw::TwoScale,
-                              double mac_theta_in = 0.3,
+                              double mac_theta = 0.3,
                               bool quantize_root_half_width = false,
                               int tree_balance_max_level_delta =
                                   TREE_BALANCE_OFF )
-        : mac_theta( mac_theta_in )
+        : SweepFixture<TEST_MS, TEST_ES, FarField>(
+              { 8, 8, 0.1, 2, mac_theta, quantize_root_half_width,
+                tree_balance_max_level_delta } )
         , draw( draw_in )
-        , builder( MPI_COMM_WORLD, ncrit, max_depth,
-                   std::array<double, 6>{ tolerance, tolerance, tolerance, tolerance, tolerance, tolerance },
-                   tolerance, quantize_root_half_width,
-                   tree_balance_max_level_delta )
-        , partitioner( MPI_COMM_WORLD, replication_depth )
-        , comm_plan( MPI_COMM_WORLD, mac_theta )
-        , upward( MPI_COMM_WORLD )
-        , downward( MPI_COMM_WORLD )
     {
         int rank, nprocs;
         MPI_Comm_rank( MPI_COMM_WORLD, &rank );
@@ -2414,66 +1559,12 @@ struct TwoScaleFixture
         const int num_particles = num_particles_global / nprocs +
                                   ( rank < num_particles_global % nprocs );
 
-        particles = AoSoA_t( "particles", num_particles );
         if ( draw == TwoScaleDraw::Graded )
-            generate_graded_particles( particles, num_particles, rank );
+            generate_graded_particles( this->particles, num_particles, rank );
         else
-            generate_two_scale_particles( particles, num_particles, rank );
-        num_local = num_particles;
-
-        // Both sweeps get the same parameters, the upward one before setup():
-        // it builds the aux tables the downward sweep borrows.
-        M2LKernelParams kernel_params;
-        kernel_params.softening = softening;
-        upward.set_m2l_kernel_params( kernel_params );
-        downward.set_m2l_kernel_params( kernel_params );
-
-        rebuild_with( builder );
-    }
-
-    // Build the tree over the current particles with `tree`, partition, and
-    // set both sweeps up on it, keeping the downward sweep and its operator
-    // cache as Solver keeps its own across a rebuild. The constructor runs
-    // this with `builder`; B2's retention case runs it again with a builder
-    // whose bounding-box padding differs.
-    void rebuild_with( TreeBuilder<TEST_MS, TEST_ES>& tree )
-    {
-        auto positions = Cabana::slice<Position>( particles );
-        tree.build( positions, num_local );
-        partitioner.partition( tree, particles, num_local );
-        num_local = partitioner.num_local_particles();
-
-        positions = Cabana::slice<Position>( particles );
-        tree.build( positions, num_local );
-
-        comm_plan.build( tree.cells(),
-                         partitioner.cell_owner_map(), replication_depth );
-
-        // As Solver::_push_root_half_width: a key_needs_level basis builds
-        // its operators from the per-depth widths this sets.
-        downward.set_root_half_width( tree.root_half_width() );
-
-        upward.setup( tree.cells(), partitioner.cell_owner_map(),
-                      tree.particle_keys(), num_local );
-        upward.execute( Cabana::slice<Charge>( particles ),
-                        Cabana::slice<Position>( particles ), comm_plan );
-
-        downward.invalidate_interaction_list();
-        downward.setup( upward, num_local,
-            TopologyChange::Changed );
-    }
-
-    // Run one solve, which is what populates every counter below: the
-    // per-reason fallback tallies are set by build_interaction_list_device(),
-    // which execute() drives.
-    void solve()
-    {
-        auto positions = Cabana::slice<Position>( particles );
-        auto pot = downward.allocate_potential( num_local );
-        auto grad = downward.allocate_gradient( num_local );
-        Kokkos::deep_copy( pot, 0.0 );
-        downward.execute( upward.multipoles(), positions, pot, grad, false,
-                          comm_plan );
+            CanopyTest::generate_two_scale<Position, Charge>(
+                this->particles, num_particles, rank );
+        this->setup( softening );
     }
 };
 
@@ -2718,7 +1809,7 @@ long long reportTwoScaleDdDuplicates( const char* basis, const Fixture& fix,
     }
     std::printf( "[dd-hist] draw %s theta %.2f basis %s nprocs %d rank %d "
                  "admitted %lld cross_level %lld outside %lld hist [%s]\n",
-                 to_string( fix.draw ), fix.mac_theta, basis, nprocs, rank,
+                 to_string( fix.draw ), fix.p.mac_theta, basis, nprocs, rank,
                  admitted, cross_level, outside, hist_str.c_str() );
     std::fflush( stdout );
 
@@ -2797,9 +1888,9 @@ void testGradedDdDuplicates()
 
             // Leaves per depth of the global tree, so the log shows how many
             // depths the draw actually spans.
-            std::vector<int> leaves( ct.max_depth + 1, 0 );
+            std::vector<int> leaves( ct.p.max_depth + 1, 0 );
             for ( const auto& c : ct.builder.cells() )
-                if ( c.is_leaf && c.depth >= 0 && c.depth <= ct.max_depth )
+                if ( c.is_leaf && c.depth >= 0 && c.depth <= ct.p.max_depth )
                     ++leaves[c.depth];
             int leaf_depths = 0;
             std::string leaf_str;
@@ -2905,10 +1996,10 @@ void testRootWidthQuantizationRetainsCache()
         const int unique1 = fix.downward.m2l_n_unique_ops();
 
         TreeBuilder<TEST_MS, TEST_ES> wider(
-            MPI_COMM_WORLD, fix.ncrit, fix.max_depth,
+            MPI_COMM_WORLD, fix.p.ncrit, fix.p.max_depth,
             std::array<double, 6>{ arm.tol2, arm.tol2, arm.tol2, arm.tol2,
                                    arm.tol2, arm.tol2 },
-            fix.tolerance, arm.quantize );
+            fix.p.tolerance, arm.quantize );
         fix.rebuild_with( wider );
         fix.solve();
         const double w2 = fix.downward.root_half_width();
@@ -3129,9 +2220,7 @@ template <class Fixture>
 std::set<MortonKey> balance_global_occupancy( Fixture& fix,
                                               const CellInfo& root )
 {
-    int nprocs;
-    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
-    const int max_depth = fix.max_depth;
+    const int max_depth = fix.p.max_depth;
     auto particles_h = Cabana::create_mirror_view_and_copy(
         Kokkos::HostSpace(), fix.particles );
     auto pos = Cabana::slice<Position>( particles_h );
@@ -3158,18 +2247,43 @@ std::set<MortonKey> balance_global_occupancy( Fixture& fix,
     std::sort( local_keys.begin(), local_keys.end() );
     local_keys.erase( std::unique( local_keys.begin(), local_keys.end() ),
                       local_keys.end() );
-    int n_local_keys = static_cast<int>( local_keys.size() );
-    std::vector<int> counts( nprocs ), displs( nprocs, 0 );
-    MPI_Allgather( &n_local_keys, 1, MPI_INT, counts.data(), 1, MPI_INT,
-                   MPI_COMM_WORLD );
-    for ( int r = 1; r < nprocs; ++r )
-        displs[r] = displs[r - 1] + counts[r - 1];
-    std::vector<MortonKey> all_keys( displs[nprocs - 1] + counts[nprocs - 1] );
-    static_assert( sizeof( MortonKey ) == sizeof( std::uint64_t ) );
-    MPI_Allgatherv( local_keys.data(), n_local_keys, MPI_UINT64_T,
-                    all_keys.data(), counts.data(), displs.data(),
-                    MPI_UINT64_T, MPI_COMM_WORLD );
+    const auto all_keys = CanopyTest::allgatherv( local_keys );
     return std::set<MortonKey>( all_keys.begin(), all_keys.end() );
+}
+
+// `cells` as a BalanceTree; returns the root cell, or nullptr if absent.
+inline const CellInfo* balance_tree_of( const std::vector<CellInfo>& cells,
+                                        BalanceTree& tree )
+{
+    const CellInfo* root = nullptr;
+    for ( const auto& c : cells )
+    {
+        tree[c.key] = c.is_leaf;
+        if ( c.key == ROOT_KEY )
+            root = &c;
+    }
+    return root;
+}
+
+// `sig`, with an FNV-1a digest of the cells' keys, counts and leaf flags
+// appended, is the same on every rank.
+inline void expectSameOnAllRanks( std::vector<long long> sig,
+                                  const std::vector<CellInfo>& cells,
+                                  const std::string& what )
+{
+    std::uint64_t digest = 1469598103934665603ULL;
+    for ( const auto& c : cells )
+        for ( std::uint64_t v :
+              { std::uint64_t( c.key ), std::uint64_t( c.global_count ),
+                std::uint64_t( c.is_leaf ) } )
+            digest = ( digest ^ v ) * 1099511628211ULL;
+    sig.push_back( static_cast<long long>( digest >> 1 ) );
+    std::vector<long long> sig_min( sig.size() ), sig_max( sig.size() );
+    MPI_Allreduce( sig.data(), sig_min.data(), static_cast<int>( sig.size() ),
+                   MPI_LONG_LONG, MPI_MIN, MPI_COMM_WORLD );
+    MPI_Allreduce( sig.data(), sig_max.data(), static_cast<int>( sig.size() ),
+                   MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD );
+    EXPECT_EQ( sig_min, sig_max ) << what;
 }
 
 template <class TEST_MS, class TEST_ES>
@@ -3193,21 +2307,18 @@ void testTwoScaleBalanceCost()
         // different tree.
         TwoScaleFixture<TEST_MS, TEST_ES> fix( draw, 0.3 );
         const auto& cells = fix.builder.cells();
-        const int max_depth = fix.max_depth;
+        const int max_depth = fix.p.max_depth;
 
         BalanceTree tree;
+        const CellInfo* root = balance_tree_of( cells, tree );
+        ASSERT_NE( root, nullptr );
         std::vector<int> per_depth( max_depth + 1, 0 );
         long long n_leaves = 0;
-        const CellInfo* root = nullptr;
         for ( const auto& c : cells )
         {
-            tree[c.key] = c.is_leaf;
             ++per_depth[c.depth];
             n_leaves += c.is_leaf;
-            if ( c.key == ROOT_KEY )
-                root = &c;
         }
-        ASSERT_NE( root, nullptr );
 
         const std::set<MortonKey> occupied =
             balance_global_occupancy( fix, *root );
@@ -3295,22 +2406,9 @@ void testTwoScaleBalanceCost()
         std::fflush( stdout );
 
         // The cell list is the global tree, so every figure above is the same
-        // on every rank. Compare each rank's against the min and max over
-        // ranks; a cell-list digest covers what the figures do not.
-        std::uint64_t digest = 1469598103934665603ULL;
-        auto mix = [&]( std::uint64_t v )
-        {
-            digest = ( digest ^ v ) * 1099511628211ULL;
-        };
-        for ( const auto& c : cells )
-        {
-            mix( c.key );
-            mix( static_cast<std::uint64_t>( c.global_count ) );
-            mix( c.is_leaf );
-        }
+        // on every rank; a cell-list digest covers what the figures do not.
         std::vector<long long> sig = { n_cells, n_leaves, n_pairs, ld_gt1,
                                        ld_min, ld_max,
-                                       static_cast<long long>( digest >> 1 ),
                                        static_cast<long long>(
                                            occupied.size() ) };
         sig.insert( sig.end(), hist.begin(), hist.end() );
@@ -3320,16 +2418,10 @@ void testTwoScaleBalanceCost()
             sig.push_back( cost[i].passes );
             sig.push_back( cost[i].stuck );
         }
-        std::vector<long long> sig_min( sig.size() ), sig_max( sig.size() );
-        MPI_Allreduce( sig.data(), sig_min.data(),
-                       static_cast<int>( sig.size() ), MPI_LONG_LONG,
-                       MPI_MIN, MPI_COMM_WORLD );
-        MPI_Allreduce( sig.data(), sig_max.data(),
-                       static_cast<int>( sig.size() ), MPI_LONG_LONG,
-                       MPI_MAX, MPI_COMM_WORLD );
-        EXPECT_EQ( sig_min, sig_max )
-            << "draw " << to_string( draw ) << ": ranks disagree on the "
-            << "global tree or on a figure computed from it";
+        expectSameOnAllRanks( sig, cells,
+                              std::string( "draw " ) + to_string( draw ) +
+                                  ": ranks disagree on the global tree or "
+                                  "on a figure computed from it" );
 
         EXPECT_EQ( occupancy_mismatch, 0 )
             << "draw " << to_string( draw ) << ": the particle walk does not "
@@ -3364,114 +2456,51 @@ void testTwoScaleBalanceCost()
                "apart (ld_hist [" << hist_str << "])";
     }
 }
-// Partition imbalance per balance constraint, as TreePartitioner's
-// [Canopy diag] line computes it: max over ranks of the constraint's load,
-// times nprocs, over its total (1 is perfect). [0] is the leaf particle
-// count, [1 + b] the cell count of partitioner.bands()[b]. Vertices are the
-// partition's: leaves, and cells deeper than replication_depth. `unowned`
-// counts vertices with no owner in cell_owner_map().
+
+// Vertices of the partition (leaves, and cells deeper than replication_depth)
+// with no owner in cell_owner_map().
 template <class Fixture>
-std::vector<double> balance_band_imbalance( const Fixture& fix,
-                                            long long& unowned )
+long long balance_unowned( const Fixture& fix )
 {
     int nprocs;
     MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
-    const auto& bands = fix.partitioner.bands();
     const auto& owners = fix.partitioner.cell_owner_map();
-    const int ncon = 1 + static_cast<int>( bands.size() );
-    std::vector<double> load( static_cast<std::size_t>( ncon ) * nprocs, 0.0 );
-    unowned = 0;
+    long long unowned = 0;
     for ( const auto& c : fix.builder.cells() )
     {
-        if ( !c.is_leaf && c.depth <= fix.replication_depth )
+        if ( !c.is_leaf && c.depth <= fix.p.replication_depth )
             continue;
         auto it = owners.find( c.key );
-        if ( it == owners.end() || it->second < 0 || it->second >= nprocs )
-        {
-            ++unowned;
-            continue;
-        }
-        const int r = it->second;
-        if ( c.is_leaf )
-            load[r] += c.global_count;
-        for ( std::size_t b = 0; b < bands.size(); ++b )
-            if ( c.depth >= bands[b].depth_lo && c.depth <= bands[b].depth_hi )
-                load[( 1 + b ) * nprocs + r] += 1.0;
+        unowned +=
+            it == owners.end() || it->second < 0 || it->second >= nprocs;
     }
-    std::vector<double> imb( ncon, 0.0 );
-    for ( int k = 0; k < ncon; ++k )
-    {
-        double mx = 0.0, sum = 0.0;
-        for ( int r = 0; r < nprocs; ++r )
-        {
-            mx = std::max( mx, load[static_cast<std::size_t>( k ) * nprocs + r] );
-            sum += load[static_cast<std::size_t>( k ) * nprocs + r];
-        }
-        imb[k] = sum > 0.0 ? mx * nprocs / sum : 0.0;
-    }
-    return imb;
-}
-
-template <class Fixture>
-std::string balance_band_string( const Fixture& fix,
-                                 const std::vector<double>& imb )
-{
-    std::string out = "bands [";
-    const auto& bands = fix.partitioner.bands();
-    for ( std::size_t b = 0; b < bands.size(); ++b )
-        out += ( b ? "," : "" ) + std::to_string( bands[b].depth_lo ) + "-" +
-               std::to_string( bands[b].depth_hi );
-    out += "] imbalance [";
-    for ( std::size_t k = 0; k < imb.size(); ++k )
-    {
-        char buf[32];
-        std::snprintf( buf, sizeof( buf ), "%s%.4f", k ? "," : "", imb[k] );
-        out += buf;
-    }
-    return out + "]";
+    return unowned;
 }
 
 // A2 of tasks/tree-opt.md: the balancing pass at the end of TreeBuilder::build()
 // on T1's draw at max_level_delta 1. It must build exactly the tree A1's model
 // predicts from the knob-off tree in this binary (balance_simulate: the same
 // keys and leaf flags, so the same cell count, and the same passes), with no
-// touching leaves more than 1 level apart. range_guard and the partition's
-// per-band imbalance are recorded knob-off against knob 1, not asserted: a
-// touching-leaf balance does not bound a pair across empty space, where T1's
-// refusals come from (tree-opt-progress-log.md A1).
+// touching leaves more than 1 level apart. Range-guard refusals are not
+// asserted: a touching-leaf balance does not bound a pair across empty space,
+// where T1's refusals come from (tree-opt-progress-log.md A1).
 template <class TEST_MS, class TEST_ES>
 void testTwoScaleBalancePass()
 {
-    int rank, nprocs;
-    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
-    MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
     constexpr int delta = 1;
 
     TwoScaleFixture<TEST_MS, TEST_ES> off( TwoScaleDraw::TwoScale, 0.3 );
     off.solve();
-    const long long rg_off = off.downward.m2l_n_fallback_pairs_range_guard();
-    long long unowned_off = 0;
-    const auto imb_off = balance_band_imbalance( off, unowned_off );
-
     TwoScaleFixture<TEST_MS, TEST_ES> on( TwoScaleDraw::TwoScale, 0.3, false,
                                           delta );
     on.solve();
-    const long long rg_on = on.downward.m2l_n_fallback_pairs_range_guard();
-    long long unowned_on = 0;
-    const auto imb_on = balance_band_imbalance( on, unowned_on );
 
-    const int max_depth = off.max_depth;
+    const int max_depth = off.p.max_depth;
     const auto& cells_off = off.builder.cells();
     const auto& cells_on = on.builder.cells();
 
     BalanceTree tree_off;
-    const CellInfo* root = nullptr;
-    for ( const auto& c : cells_off )
-    {
-        tree_off[c.key] = c.is_leaf;
-        if ( c.key == ROOT_KEY )
-            root = &c;
-    }
+    const CellInfo* root = balance_tree_of( cells_off, tree_off );
     ASSERT_NE( root, nullptr );
     const std::set<MortonKey> occupied = balance_global_occupancy( off, *root );
     BalanceTree model = tree_off;
@@ -3533,37 +2562,13 @@ void testTwoScaleBalancePass()
     const long long n_on = static_cast<long long>( cells_on.size() );
     const long long n_model = static_cast<long long>( model.size() );
 
-    std::printf( "[a2-balance] nprocs %d rank %d delta %d cells_before %lld "
-                 "cells_after %lld model_cells %lld added %lld mult %.4f "
-                 "passes %d model_passes %d stuck %lld ld_max_before %d "
-                 "ld_max_after %d range_guard_off %lld range_guard_on %lld\n",
-                 nprocs, rank, delta, n_off, n_on, n_model, st.cells_added,
-                 double( n_on ) / double( n_off ), st.passes, cost.passes,
-                 st.stuck, ld_max_off, ld_max_on, rg_off, rg_on );
-    std::printf( "[a2-band] nprocs %d rank %d off %s on %s\n", nprocs, rank,
-                 balance_band_string( off, imb_off ).c_str(),
-                 balance_band_string( on, imb_on ).c_str() );
-    std::fflush( stdout );
-
     // The figures are global, so equal on every rank; a digest of the
     // balanced cell list covers the rest.
-    std::uint64_t digest = 1469598103934665603ULL;
-    for ( const auto& c : cells_on )
-        for ( std::uint64_t v :
-              { std::uint64_t( c.key ), std::uint64_t( c.global_count ),
-                std::uint64_t( c.is_leaf ) } )
-            digest = ( digest ^ v ) * 1099511628211ULL;
-    std::vector<long long> sig = { n_off,       n_on,       n_model,
-                                   st.cells_added, st.passes, st.stuck,
-                                   ld_max_off,  ld_max_on,
-                                   static_cast<long long>( digest >> 1 ) };
-    std::vector<long long> sig_min( sig.size() ), sig_max( sig.size() );
-    MPI_Allreduce( sig.data(), sig_min.data(), static_cast<int>( sig.size() ),
-                   MPI_LONG_LONG, MPI_MIN, MPI_COMM_WORLD );
-    MPI_Allreduce( sig.data(), sig_max.data(), static_cast<int>( sig.size() ),
-                   MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD );
-    EXPECT_EQ( sig_min, sig_max )
-        << "ranks disagree on the balanced cell list or a figure from it";
+    expectSameOnAllRanks( { n_off, n_on, n_model, st.cells_added, st.passes,
+                            st.stuck, ld_max_off, ld_max_on },
+                          cells_on,
+                          "ranks disagree on the balanced cell list or a "
+                          "figure from it" );
 
     // Without a pair 2+ levels apart there is nothing to balance (R7).
     EXPECT_GE( ld_max_off, 2 );
@@ -3587,8 +2592,8 @@ void testTwoScaleBalancePass()
     EXPECT_EQ( unoccupied, 0 ) << "the pass created empty cells";
     EXPECT_EQ( changed, 0 ) << "the pass moved or dropped a knob-off cell";
     EXPECT_EQ( off_leaf, 0 ) << "particles keyed to a non-leaf after the pass";
-    EXPECT_EQ( unowned_off, 0 );
-    EXPECT_EQ( unowned_on, 0 );
+    EXPECT_EQ( balance_unowned( off ), 0 );
+    EXPECT_EQ( balance_unowned( on ), 0 );
 }
 } // namespace DownwardSweepTest
 

@@ -58,8 +58,8 @@ echo "=================="
 
 cd ${CANOPY_BUILD}
 
-# -V so the per-rank "[laplace-solve]", "[far-field-contract]" and
-# "[downward-caching]" measurement lines reach this log even when every rank
+# -V so the per-rank "[laplace-solve]" and "[downward-caching]" measurement
+# lines reach this log even when every rank
 # count passes. They carry n_unique_ops per rank, fallback_pairs, the extents,
 # the cross-rank and direct-sum deviations, and the operator-cache counters.
 echo "### LaplaceSolve ###"

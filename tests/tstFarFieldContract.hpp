@@ -160,6 +160,7 @@
 // the guard is what rejected the basis.
 // ===========================================================================
 
+#include "CanopyTest_Common.hpp"
 #include "CanopyTest_MonopoleBasis.hpp"
 
 #include "Canopy_CartesianTaylorBasis.hpp"
@@ -181,10 +182,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <map>
-#include <random>
 #include <set>
 #include <type_traits>
 #include <unordered_map>
@@ -198,15 +196,6 @@ using namespace Canopy;
 
 namespace FarFieldContractTest
 {
-
-// Read CANOPY_MAC_THETA so the test can be rerun at a different MAC without
-// rebuilding, matching tests/tstDownwardSweep.hpp.
-inline double get_test_mac_theta()
-{
-    if ( const char* s = std::getenv( "CANOPY_MAC_THETA" ) )
-        return std::atof( s );
-    return 0.5;
-}
 
 enum FieldIdx
 {
@@ -233,32 +222,6 @@ using Basis = CanopyTest::MonopoleBasis<double, BASIS_ORDER, BASIS_NCOMPS>;
 
 using DataTypes = Cabana::MemberTypes<double[3], double[Basis::num_components]>;
 using AoSoA_t = Cabana::AoSoA<DataTypes, TEST_MEMSPACE>;
-using AoSoA_ht = Cabana::AoSoA<DataTypes, Kokkos::HostSpace>;
-
-// Random positions in [0,1)^3 and strictly positive per-component charges, so
-// every cell's monopole is non-zero and a dropped interaction-list entry
-// cannot cancel against another.
-void generate_test_particles( AoSoA_t& particles, int num_particles, int rank )
-{
-    AoSoA_ht particles_h( "particles_h", num_particles );
-    auto h_pos = Cabana::slice<Position>( particles_h );
-    auto h_q = Cabana::slice<Charge>( particles_h );
-
-    std::mt19937 gen( 42 + rank );
-    std::uniform_real_distribution<double> pos_dist( 0.0, 1.0 );
-    std::uniform_real_distribution<double> q_dist( 0.1, 1.0 );
-
-    for ( int i = 0; i < num_particles; i++ )
-    {
-        h_pos( i, 0 ) = pos_dist( gen );
-        h_pos( i, 1 ) = pos_dist( gen );
-        h_pos( i, 2 ) = pos_dist( gen );
-        for ( int c = 0; c < Basis::num_components; c++ )
-            h_q( i, c ) = q_dist( gen );
-    }
-
-    Cabana::deep_copy( particles, particles_h );
-}
 
 // In-repo FNV-1a over the tree's key sequence, used only to assert that every
 // rank built the same global tree in the same order. That is what lets the
@@ -289,12 +252,6 @@ struct ContractFixture
 {
     using basis = Basis;
 
-    int num_particles;
-    int ncrit;
-    int max_depth;
-    double tolerance;
-    int replication_depth;
-
     AoSoA_t particles{ "particles", 0 };
     TreeBuilder<TEST_MS, TEST_ES> builder;
     TreePartitioner<TEST_MS, TEST_ES> partitioner;
@@ -308,27 +265,26 @@ struct ContractFixture
     typename DownwardSweep<TEST_MS, TEST_ES, basis>::gradient_view_type
         gradient;
 
-    ContractFixture( int num_particles_, int ncrit_, int max_depth_,
-                     double tolerance_, int replication_depth_ )
-        : num_particles( num_particles_ )
-        , ncrit( ncrit_ )
-        , max_depth( max_depth_ )
-        , tolerance( tolerance_ )
-        , replication_depth( replication_depth_ )
-        , builder( MPI_COMM_WORLD, ncrit_, max_depth_,
-                   std::array<double, 6>{ tolerance_, tolerance_, tolerance_,
-                                          tolerance_, tolerance_, tolerance_ },
-                   tolerance_ )
-        , partitioner( MPI_COMM_WORLD, replication_depth_ )
-        , comm_plan( MPI_COMM_WORLD, get_test_mac_theta() )
+    ContractFixture( int num_particles, int ncrit, int max_depth,
+                     double tolerance, int replication_depth )
+        : builder( MPI_COMM_WORLD, ncrit, max_depth,
+                   std::array<double, 6>{ tolerance, tolerance, tolerance,
+                                          tolerance, tolerance, tolerance },
+                   tolerance )
+        , partitioner( MPI_COMM_WORLD, replication_depth )
+        , comm_plan( MPI_COMM_WORLD, CanopyTest::get_test_mac_theta() )
         , upward( MPI_COMM_WORLD )
         , downward( MPI_COMM_WORLD )
     {
         int rank;
         MPI_Comm_rank( MPI_COMM_WORLD, &rank );
 
-        particles = AoSoA_t( "particles", num_particles );
-        generate_test_particles( particles, num_particles, rank );
+        // Strictly positive per-component charges, so every cell's monopole
+        // is non-zero and a dropped interaction-list entry cannot cancel
+        // against another.
+        CanopyTest::generate_uniform_charged<Position, Charge,
+                                             Basis::num_components>(
+            particles, num_particles, 42 + rank, 0.1, 1.0 );
 
         auto positions = Cabana::slice<Position>( particles );
         builder.build( positions, num_particles );
@@ -449,8 +405,6 @@ void testLocalsMatchHostReference( int num_particles_per_rank, int ncrit,
     constexpr int NCS = NC * NSETS;
 
     std::vector<double> D( static_cast<std::size_t>( n_cells ) * NCS, 0.0 );
-    long long n_pairs_local = 0;
-    std::size_t n_targets_local = 0;
 
     for ( const auto& kv : fix.comm_plan.m2l_interaction_lists() )
     {
@@ -460,8 +414,6 @@ void testLocalsMatchHostReference( int num_particles_per_rank, int ncrit,
             continue;
         const int t_idx = tit->second;
         const int d_t = cells[t_idx].depth;
-        n_targets_local++;
-        n_pairs_local += static_cast<long long>( kv.second.size() );
 
         for ( int c = 0; c < NC; c++ )
             for ( int st = 0; st < NSETS; st++ )
@@ -567,14 +519,11 @@ void testLocalsMatchHostReference( int num_particles_per_rank, int ncrit,
     // over the flat slot range, not over (component, set).
     std::vector<double> L_ref( static_cast<std::size_t>( n_cells ) * NCS,
                                0.0 );
-    int n_shared_cells = 0;
     for ( int i : by_depth )
     {
         auto pit = key_to_idx.find( parent_key( cells[i].key ) );
         const bool is_shared =
             ( owner_of_cell( cells[i].key ) == OWNER_SHARED );
-        if ( is_shared )
-            n_shared_cells++;
 
         for ( int slot = 0; slot < NCS; slot++ )
         {
@@ -618,15 +567,8 @@ void testLocalsMatchHostReference( int num_particles_per_rank, int ncrit,
            "sets_per_component; the sweep and the basis disagree on how many "
            "sets the locals view carries";
 
-    // The verdict is EXPECT_DOUBLE_EQ (4 ULP), as T6 specifies. Bit-identity
-    // is the stronger claim the reference is built to support, so it is
-    // counted separately and reported in the provenance line below rather
-    // than asserted: a run that passes with not_bit_identical > 0 means the
-    // exactness argument in this file's header has a hole, even though the
-    // gate held. Only the first few non-identical slots get a full message,
-    // so a systematic failure does not bury the log.
+    // The verdict is EXPECT_DOUBLE_EQ (4 ULP), as T6 specifies.
     int n_checked = 0;
-    int n_not_bit_identical = 0;
     double max_abs_ref = 0.0;
     // How far apart the two sets are on the cells this rank checks. Set 1
     // accumulates T^2*M where set 0 accumulates T*M, so this is strictly
@@ -636,7 +578,6 @@ void testLocalsMatchHostReference( int num_particles_per_rank, int ncrit,
     // through m2l_set_operator. This is the assertion that makes the second
     // set load-bearing rather than decorative.
     double max_set_delta = 0.0;
-    double max_shared_set_delta = 0.0;
     for ( int i = 0; i < n_cells; i++ )
     {
         const int owner = owner_of_cell( cells[i].key );
@@ -651,9 +592,6 @@ void testLocalsMatchHostReference( int num_particles_per_rank, int ncrit,
                 const double d = std::abs(
                     h_L( i, 0, Basis::comp_set_slot( c, st ) ) - set0 );
                 max_set_delta = std::max( max_set_delta, d );
-                if ( owner == OWNER_SHARED )
-                    max_shared_set_delta =
-                        std::max( max_shared_set_delta, d );
             }
         }
 
@@ -666,22 +604,11 @@ void testLocalsMatchHostReference( int num_particles_per_rank, int ncrit,
                 const double got = h_L( i, 0, slot );
                 max_abs_ref = std::max( max_abs_ref, std::abs( ref ) );
                 n_checked++;
-
-                if ( ref == got )
-                {
-                    EXPECT_DOUBLE_EQ( got, ref );
-                    continue;
-                }
-                n_not_bit_identical++;
-                if ( n_not_bit_identical <= 8 )
-                    EXPECT_DOUBLE_EQ( got, ref )
-                        << "locals() disagrees with the host reference at "
-                           "cell "
-                        << i << " (key " << cells[i].key << ", depth "
-                        << cells[i].depth << ", owner " << owner
-                        << ") component " << c << " set " << st;
-                else
-                    EXPECT_DOUBLE_EQ( got, ref );
+                EXPECT_DOUBLE_EQ( got, ref )
+                    << "locals() disagrees with the host reference at cell "
+                    << i << " (key " << cells[i].key << ", depth "
+                    << cells[i].depth << ", owner " << owner << ") component "
+                    << c << " set " << st;
             }
     }
 
@@ -717,10 +644,6 @@ void testLocalsMatchHostReference( int num_particles_per_rank, int ncrit,
            "T^2*M and set 0 accumulates T*M over the same interaction list, "
            "so they cannot agree unless the sets have been aliased onto one "
            "slot or set 1 has been replaced by a copy of set 0";
-
-    double global_max_shared_set_delta = 0.0;
-    MPI_Allreduce( &max_shared_set_delta, &global_max_shared_set_delta, 1,
-                   MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
 
     // ----------------------------------------------------------------------
     // SLOT COVERAGE — the shared-cell slot map is a bijection onto the full
@@ -760,32 +683,6 @@ void testLocalsMatchHostReference( int num_particles_per_rank, int ncrit,
     EXPECT_EQ( 0, fix.downward.shared_slot_unwritten() )
         << "a shared-cell slot in range was never written: the slot map is "
            "not onto, so that set's M2L delta is not summed across ranks";
-
-    // Provenance for the job log. total_fallback_pair_count() is printed, not
-    // asserted: MonopoleBasis::m2l_translate reconstructs the same integer key
-    // and calls the same m2l_operator_entry as the fused path, so a pair that
-    // routes to the fallback lands on the same bits and the reference does not
-    // need to know. A non-zero count is still worth seeing.
-    std::printf( "[far-field-contract] nprocs=%d rank=%d cells=%d "
-                 "targets=%zu ilist_pairs=%lld m2l_pairs=%lld "
-                 "fallback_pairs=%lld shared_cells=%d checked=%d "
-                 "not_bit_identical=%d max_abs_ref=%.17e "
-                 "sets=%d locals_ext=(%zu,%zu,%zu) "
-                 "slot_expected=%lld snap_writes=%lld pack_writes=%lld "
-                 "unpack_writes=%lld slot_aliased=%lld slot_unwritten=%lld "
-                 "max_set_delta=%.17e max_shared_set_delta=%.17e\n",
-                 nprocs, rank, n_cells, n_targets_local, n_pairs_local,
-                 fix.downward.total_m2l_pair_count(),
-                 fix.downward.total_fallback_pair_count(), n_shared_cells,
-                 n_checked, n_not_bit_identical, global_max_ref, NSETS,
-                 h_L.extent( 0 ), h_L.extent( 1 ), h_L.extent( 2 ),
-                 slot_expected, fix.downward.shared_snapshot_writes(),
-                 fix.downward.shared_pack_writes(),
-                 fix.downward.shared_unpack_writes(),
-                 fix.downward.shared_slot_aliased(),
-                 fix.downward.shared_slot_unwritten(), global_max_set_delta,
-                 global_max_shared_set_delta );
-    std::fflush( stdout );
 }
 
 //---------------------------------------------------------------------------//
@@ -882,9 +779,8 @@ void testL2PReturnsTheLocal( int num_particles_per_rank, int ncrit,
 // from every depth-2 pair, and (dd, ii, jj, kk) determines max_d by accident.
 // Dropping ncrit to 4 puts real populations at depths 3 and 4, whose
 // same-depth offset shells overlap depth 2's, and the collision appears. The
-// key-multiplicity diagnostic below reports it, so a later configuration
-// change that quietly flattens the tree again is visible in the log rather
-// than only in a failure.
+// key-multiplicity assertion below fails if a later configuration change
+// flattens the tree again.
 //
 // This costs nothing in operator VALUES, which is why it can be asserted
 // alongside a bit-exact gate: m2l_operator_entry ignores max_d, so the extra
@@ -989,8 +885,7 @@ void testLevelReachesTheKey( int num_particles_per_rank, int ncrit,
                              int max_depth, double tolerance,
                              int replication_depth )
 {
-    int rank, nprocs;
-    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    int nprocs;
     MPI_Comm_size( MPI_COMM_WORLD, &nprocs );
 
     expectKeyTraitsAgree<Basis>( "MonopoleBasis" );
@@ -1120,19 +1015,6 @@ void testLevelReachesTheKey( int num_particles_per_rank, int ncrit,
     // path rather than producing a wrong answer.
     EXPECT_EQ( 0, fix.downward.total_fallback_pair_count() );
     EXPECT_EQ( 0, downward_blind.total_fallback_pair_count() );
-
-    std::printf( "[far-field-contract] level-reaches-key nprocs=%d rank=%d "
-                 "cells=%d n_unique_ops_with_level=%d n_unique_ops_without=%d "
-                 "level_carrying_keys=%d multi_level_offsets=%zu "
-                 "max_levels_at_one_offset=%zu fallback_with=%lld "
-                 "fallback_without=%lld\n",
-                 nprocs, rank,
-                 static_cast<int>( fix.builder.cells().size() ), n_with_level,
-                 n_without_level, n_level_carrying, n_multi_level_offsets,
-                 max_levels_at_one_offset,
-                 fix.downward.total_fallback_pair_count(),
-                 downward_blind.total_fallback_pair_count() );
-    std::fflush( stdout );
 }
 
 } // namespace FarFieldContractTest
